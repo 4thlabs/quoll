@@ -107,7 +107,9 @@ A `Policy` says how long a value is used once it is loaded.
   both, the value is expired: a read waits for a new load. `stale` is zero by default. `Duration::MAX` keeps the value
   for ever.
 - **`.warm()`**: the value is reloaded `fresh` after each load ends, with no reader, from its first load on.
-- A `fresh` of zero keeps nothing: only the readers that come during a load share it.
+- A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
+  `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it. With a `stale`, it is kept for
+  its `stale`.
 - `warm()` needs a `fresh` above zero. It panics otherwise, and does not compile in a `const`.
 
 `expire_after` takes one `Policy` for every value of the cache. A builder without it keeps its values until they are
@@ -331,6 +333,9 @@ fn main() {
   status and its text.
 - Any other error, or a panic, is answered 502 with the status alone, as an internal error is. The server logs it,
   with its sources, through `tracing`. Its text never reaches the response, as it may hold a URL with its key.
+- The error of an api with `#[error(F)]`, a `quoll::Error<F>`, is converted in the load with
+  `.map_err(<quoll::Error>::from)`, so that it keeps its status, its headers and its text. Unconverted, it is a 502 that
+  is logged, and whose text is never sent.
 
 ```rust
 use quoll_cache::Cache;

@@ -10,7 +10,9 @@ use std::time::Duration;
 /// - [`.warm()`](Policy::warm): the value is reloaded `fresh` after each load ends, with no reader, from its first
 ///   load on.
 ///
-/// A `fresh` of zero keeps nothing: only the readers that come during a load share it.
+/// A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
+/// `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it. With a `stale`, it is kept for
+/// its `stale`.
 ///
 /// ```
 /// use std::time::Duration;
