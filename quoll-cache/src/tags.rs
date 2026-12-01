@@ -130,6 +130,7 @@ where
 
 impl<T> Tags<T> {
     /// Tags that no cache joined yet.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             members: Arc::default(),

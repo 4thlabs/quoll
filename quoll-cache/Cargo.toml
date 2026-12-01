@@ -18,10 +18,12 @@ tokio = { version = "1.50", features = ["rt", "sync", "time"] }
 tracing = "0.1"
 
 [dev-dependencies]
+# The bytes a cache allocates, which a test counts through the global allocator.
+cap = "0.1"
 # Readers of one key, run together.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-# `test-util` pauses the time of the tests.
-tokio = { version = "1.50", features = ["macros", "rt", "sync", "test-util", "time"] }
+# `test-util` pauses the time of the tests; `rt-multi-thread` runs loads side by side.
+tokio = { version = "1.50", features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 # The `WARN` of a failure no reader waits for, which a test reads.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 

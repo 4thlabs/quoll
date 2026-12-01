@@ -33,6 +33,7 @@ pub struct CacheBuilder<S, X, G> {
 impl Cache<()> {
     /// A builder with no source, whose caches keep their values until they are invalidated or evicted, 10 000 keys at
     /// most, and join no tags.
+    #[must_use]
     pub fn builder() -> CacheBuilder<(), Policy, NoTags> {
         CacheBuilder {
             capacity: CAPACITY,

@@ -4,6 +4,8 @@ use std::fmt;
 
 use tokio::sync::watch;
 
+use crate::slot::Told;
+
 /// The values that the loads of one key keep, from [`Cache::changes`](crate::Cache::changes): each one that differs
 /// from the one before it, by `PartialEq`.
 ///
@@ -24,11 +26,11 @@ use tokio::sync::watch;
 /// # let _ = follow;
 /// ```
 pub struct Changes<V> {
-    told: watch::Receiver<Option<V>>,
+    told: watch::Receiver<Told<V>>,
 }
 
 impl<V> Changes<V> {
-    pub(crate) fn new(told: watch::Receiver<Option<V>>) -> Self {
+    pub(crate) fn new(told: watch::Receiver<Told<V>>) -> Self {
         Self { told }
     }
 }
@@ -40,8 +42,8 @@ impl<V: Clone> Changes<V> {
         loop {
             self.told.changed().await.ok()?;
 
-            if let Some(value) = self.told.borrow_and_update().clone() {
-                return Some(value);
+            if let Some((_, value)) = &*self.told.borrow_and_update() {
+                return Some(value.clone());
             }
         }
     }
