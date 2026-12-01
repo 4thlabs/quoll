@@ -35,6 +35,12 @@ use crate::{Changes, Error, Refresh};
 /// A value has at most one load running. The readers that come during it wait for it, and share what it gives. The
 /// load runs in a task of its own: a reader that leaves stops nothing, and what the load gives is kept.
 ///
+/// A load runs on the Tokio runtime of the call that starts it, else on the runtime the cache last ran a load on. Only
+/// a [`get`](Cache::get) that must load panics with neither. A `refresh`, a `refresh_after` or an invalidation with
+/// neither never panics: its load waits for the key's next call. A runtime that stops ends the load running on it and
+/// the refresh queued after it, with an [`Error`]. The value kept stays, and the window and the warm reloads go on
+/// from the key's next call.
+///
 /// A cache holds 10 000 keys at most, or the bound of [`max_capacity`](crate::CacheBuilder::max_capacity). A new key
 /// past the bound evicts the key least recently read, with its value and its warm reloads.
 pub struct Cache<V, K: Shape = One> {
@@ -106,7 +112,8 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
     ///
     /// # Panics
     ///
-    /// Outside a tokio runtime.
+    /// With "quoll-cache: get must be called within a Tokio runtime", as `tokio::spawn` does, when it must load and no
+    /// Tokio runtime runs here, nor ran a load of this cache before.
     pub async fn get(&self) -> Result<V, Error> {
         self.family.get(()).await
     }
@@ -116,20 +123,12 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
     ///
     /// Awaited, the [`Refresh`] gives the value of a load that started after the call, or that load's error. Dropped,
     /// the load runs all the same. The refreshes that come while a load runs share one load after it.
-    ///
-    /// # Panics
-    ///
-    /// Outside a tokio runtime.
     pub fn refresh(&self) -> Refresh<V> {
         Refresh::new(self.family.refresh(()))
     }
 
     /// Starts a load once `window` has passed. The `refresh_after` calls that come meanwhile join it, so that the
     /// events of a burst give one load. The value invalidated during the window is not loaded.
-    ///
-    /// # Panics
-    ///
-    /// Outside a tokio runtime.
     pub fn refresh_after(&self, window: Duration) {
         self.family.refresh_after((), window);
     }
@@ -144,7 +143,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
     }
 
     /// Drops the value and its warm reloads: the next read waits for a new load. A load running now still answers its
-    /// readers, and keeps nothing.
+    /// readers, and keeps nothing. A refresh queued after that load still loads, and keeps its value.
     pub fn invalidate(&self) {
         self.family.invalidate_all();
     }
@@ -160,7 +159,8 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     ///
     /// # Panics
     ///
-    /// Outside a tokio runtime.
+    /// With "quoll-cache: get must be called within a Tokio runtime", as `tokio::spawn` does, when it must load and no
+    /// Tokio runtime runs here, nor ran a load of this cache before.
     pub async fn get(&self, key: K) -> Result<V, Error> {
         self.family.get(key).await
     }
@@ -170,20 +170,12 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     ///
     /// Awaited, the [`Refresh`] gives the value of a load that started after the call, or that load's error. Dropped,
     /// the load runs all the same.
-    ///
-    /// # Panics
-    ///
-    /// Outside a tokio runtime.
     pub fn refresh(&self, key: K) -> Refresh<V> {
         Refresh::new(self.family.refresh(key))
     }
 
     /// Starts a load of `key` once `window` has passed. The `refresh_after` calls of the key that come meanwhile join
     /// it. The key invalidated during the window is not loaded.
-    ///
-    /// # Panics
-    ///
-    /// Outside a tokio runtime.
     pub fn refresh_after(&self, key: K, window: Duration) {
         self.family.refresh_after(key, window);
     }
@@ -198,7 +190,7 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     }
 
     /// Drops the value of `key` and its warm reloads: its next read waits for a new load. A load of it running now
-    /// still answers its readers, and keeps nothing.
+    /// still answers its readers, and keeps nothing. A refresh queued after that load still loads, and keeps its value.
     pub fn invalidate(&self, key: &K) {
         self.family.invalidate(key);
     }

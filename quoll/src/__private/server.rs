@@ -1129,13 +1129,14 @@ fn answer(error: &Error) -> (StatusCode, Option<&str>) {
 
             (StatusCode::INTERNAL_SERVER_ERROR, None)
         }
-        Repr::Internal(source) => {
+        Repr::Internal { status, source } => {
             tracing::error!(
                 error = &**source as &dyn StdError,
-                "internal error, answered 500"
+                "internal error, answered {}",
+                status.as_u16()
             );
 
-            (StatusCode::INTERNAL_SERVER_ERROR, None)
+            (*status, None)
         }
         Repr::Upstream { status, .. } => {
             tracing::error!(%status, "another api answered an error, answered 502");
@@ -1213,7 +1214,7 @@ pub(crate) struct Logged;
 /// tracing caches whether a callsite is enabled across every subscriber, and a test running beside another, with none,
 /// may find it cached as disabled and log nothing.
 #[cfg(test)]
-fn logged_by<R>(f: impl FnOnce() -> R) -> (String, R) {
+pub(crate) fn logged_by<R>(f: impl FnOnce() -> R) -> (String, R) {
     use std::cell::RefCell;
     use std::sync::Once;
 

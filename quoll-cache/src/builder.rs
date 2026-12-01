@@ -9,8 +9,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 
 use crate::cache::Shape;
-use crate::family::{CAPACITY, Family};
-use crate::slot::{Chooser, Loader};
+use crate::family::{CAPACITY, Chooser, Family, Loader};
 use crate::{Cache, Error, Expiry, Join, NoTags, Policy, Tags};
 
 /// The settings of a cache, from [`Cache::builder`].

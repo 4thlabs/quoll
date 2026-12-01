@@ -866,7 +866,7 @@ async fn changes_end_at_once_when_the_value_is_invalidated_during_a_load() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refresh_queued_at_an_invalidation_still_loads() {
+async fn a_refresh_queued_at_an_invalidation_still_loads_and_is_kept() {
     let source = Source::new(5 * SECOND);
     let value = cached(Policy::fresh(60 * SECOND), &source);
 
@@ -882,6 +882,12 @@ async fn a_refresh_queued_at_an_invalidation_still_loads() {
         Some(2),
         "a load that started after the call"
     );
+    assert_eq!(
+        value.get().await.ok(),
+        Some(2),
+        "kept by the key's new entry"
+    );
+    assert_eq!(source.loads(), 2);
 }
 
 #[tokio::test(start_paused = true)]

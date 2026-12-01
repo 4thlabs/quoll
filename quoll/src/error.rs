@@ -108,8 +108,12 @@ pub(crate) enum Repr<E> {
         kind: Option<String>,
         members: serde_json::Map<String, serde_json::Value>,
     },
-    /// A failure of the server's own: a 500, whose source is logged, never sent.
-    Internal(Arc<dyn StdError + Send + Sync>),
+    /// A failure of the server's own, whose source is logged, never sent: a 500, or a 502 for a cached value that
+    /// could not be loaded.
+    Internal {
+        status: StatusCode,
+        source: Arc<dyn StdError + Send + Sync>,
+    },
     /// What another API answered: its status, the answer with its detail when the body is an `E`, its body as it
     /// came, none for an error a fake builds, and its message, which the detail gives. A handler returning it answers
     /// 502, so that the other API's status is not passed on as this one's.
@@ -177,7 +181,15 @@ impl Error {
         #[cfg(feature = "client")]
         let error = client::without_query(error);
 
-        Self::of(Repr::Internal(Arc::from(error)))
+        Self::internal_of(StatusCode::INTERNAL_SERVER_ERROR, error)
+    }
+
+    /// A failure of the server's own, answered `status` alone: the server logs `error` and never sends it.
+    pub(crate) fn internal_of(status: StatusCode, error: Box<dyn StdError + Send + Sync>) -> Self {
+        Self::of(Repr::Internal {
+            status,
+            source: Arc::from(error),
+        })
     }
 
     /// The error, as an error of the shape `F`: an error of a status, with its `type` and its members, an internal one
@@ -394,7 +406,7 @@ impl<E> Error<E> {
                 kind,
                 members,
             },
-            Repr::Internal(source) => Repr::Internal(source),
+            Repr::Internal { status, source } => Repr::Internal { status, source },
             Repr::Upstream {
                 status,
                 answer,
@@ -432,7 +444,8 @@ impl<E> Error<E> {
     }
 
     /// The status of the error, `Some(status)` exactly when its [kind](Error::kind) is
-    /// `ErrorKind::Status(status)`: the one given, 500 for an internal error, or the status another API answered.
+    /// `ErrorKind::Status(status)`: the one given, 500 for an internal error, 502 for a cached value that could not
+    /// be loaded, or the status another API answered.
     ///
     /// A call of the client that got no answer to read has none: its kind says what went wrong, a connection
     /// refused, [`ErrorKind::Connect`], a deadline passed, [`ErrorKind::Timeout`], an answer that is not the route's
@@ -460,10 +473,9 @@ impl<E> Error<E> {
     /// ```
     pub fn kind(&self) -> ErrorKind {
         match &self.0.repr {
-            Repr::Problem { status, .. } | Repr::Upstream { status, .. } => {
-                ErrorKind::Status(*status)
-            }
-            Repr::Internal(_) => ErrorKind::Status(StatusCode::INTERNAL_SERVER_ERROR),
+            Repr::Problem { status, .. }
+            | Repr::Upstream { status, .. }
+            | Repr::Internal { status, .. } => ErrorKind::Status(*status),
             Repr::Failed { kind, .. } => *kind,
         }
     }
@@ -488,7 +500,7 @@ impl<E> Error<E> {
     pub fn response(&self) -> Option<&Response<E>> {
         match &self.0.repr {
             Repr::Upstream { answer, .. } => answer.as_ref(),
-            Repr::Problem { .. } | Repr::Internal(_) | Repr::Failed { .. } => None,
+            Repr::Problem { .. } | Repr::Internal { .. } | Repr::Failed { .. } => None,
         }
     }
 
@@ -498,7 +510,7 @@ impl<E> Error<E> {
     pub fn body(&self) -> Option<&[u8]> {
         match &self.0.repr {
             Repr::Upstream { body, .. } => body.as_deref(),
-            Repr::Problem { .. } | Repr::Internal(_) | Repr::Failed { .. } => None,
+            Repr::Problem { .. } | Repr::Internal { .. } | Repr::Failed { .. } => None,
         }
     }
 
@@ -650,10 +662,10 @@ impl<E: fmt::Debug> fmt::Debug for Error<E> {
                     .field("members", &members.keys().collect::<Vec<_>>());
                 out
             }
-            Repr::Internal(source) => {
+            Repr::Internal { status, source } => {
                 let mut out = f.debug_struct("Internal");
 
-                out.field("source", source);
+                out.field("status", status).field("source", source);
                 out
             }
             Repr::Upstream {
@@ -701,7 +713,7 @@ impl<E> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0.repr {
             Repr::Problem { status, detail, .. } => write!(f, "{detail} ({})", status.as_u16()),
-            Repr::Internal(_) => f.write_str("internal error"),
+            Repr::Internal { .. } => f.write_str("internal error"),
             Repr::Upstream {
                 status, message, ..
             } => {
@@ -720,7 +732,7 @@ impl<E> fmt::Display for Error<E> {
 impl<E: fmt::Debug> StdError for Error<E> {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match &self.0.repr {
-            Repr::Internal(source)
+            Repr::Internal { source, .. }
             | Repr::Failed {
                 source: Some(source),
                 ..

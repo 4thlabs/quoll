@@ -6,7 +6,7 @@ use std::future::IntoFuture;
 use futures_util::future::BoxFuture;
 
 use crate::Error;
-use crate::slot::{Done, outcome};
+use crate::table::{Done, outcome};
 
 /// The load that [`Cache::refresh`](crate::Cache::refresh) starts.
 ///

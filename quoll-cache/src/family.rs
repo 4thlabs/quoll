@@ -1,47 +1,49 @@
-//! The slots of a cache, one per key, at most `capacity` keys, the least recently read evicted first.
+//! The keys of a cache, at most `capacity` of them, the least recently read evicted first.
+//!
+//! One table holds every key's state, under one lock (see [`crate::table`]), and one worker per busy key acts on it
+//! (see [`crate::worker`]). Every change from outside goes through [`Family::with_entry`]: the entry found or made,
+//! changed, then settled, which gives its key a worker when it has work and none. The worker is spawned once the lock
+//! is released, on the current runtime, else on the last one the cache spawned a worker on, else the work waits in
+//! the entry for the key's next call.
 //!
 //! The map grows as keys come, so that a cache of one value holds one key's room. The bound is kept by hand rather
-//! than by the map, so that a key whose load runs is never evicted: its readers and a new read would get two loads.
-//! Past the bound while every older key loads, the map holds more keys until the next one comes.
+//! than by the map, so that a key whose load runs is never evicted.
 
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use lru::LruCache;
+use futures_util::future::BoxFuture;
+use tokio::time::Instant;
 
-use crate::slot::{Chooser, Done, Loader, Slot};
-use crate::{Changes, Error};
+use crate::table::{Done, Entry, Found, Settle, Table, Touch, outcome};
+use crate::{Changes, Error, Policy};
 
 /// The keys a cache holds when its builder gives no other bound.
 pub(crate) const CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).expect("not zero");
 
-/// The slots of a family, least recently read first.
-type Slots<K, V> = LruCache<K, Arc<Slot<K, V>>>;
+/// What loads the value of a key.
+pub(crate) type Loader<K, V> = Arc<dyn Fn(K) -> BoxFuture<'static, Result<V, Error>> + Send + Sync>;
 
-/// The slots of the keys `K`, each loaded and kept by the family's loader and chooser.
+/// The policy of a value, chosen once it is loaded, from its key and the value.
+pub(crate) type Chooser<K, V> = Arc<dyn Fn(&K, &V) -> Policy + Send + Sync>;
+
+/// The keys `K`, each loaded and kept by the family's loader and chooser.
 pub(crate) struct Family<K, V> {
     inner: Arc<Inner<K, V>>,
 }
 
-/// A family that does not keep its slots alive, for what invalidates it from outside: its tags.
+/// A family that does not keep its keys alive, for what invalidates it from outside: its tags.
 pub(crate) struct WeakFamily<K, V> {
     inner: Weak<Inner<K, V>>,
 }
 
-struct Inner<K, V> {
-    chooser: Chooser<K, V>,
-    loader: Loader<K, V>,
+pub(crate) struct Inner<K, V> {
+    pub(crate) chooser: Chooser<K, V>,
+    pub(crate) loader: Loader<K, V>,
     capacity: NonZeroUsize,
-    slots: Mutex<Slots<K, V>>,
-}
-
-/// Whether finding a slot counts as a read of its key, which keeps it from eviction.
-#[derive(Clone, Copy)]
-enum Touch {
-    Read,
-    Other,
+    table: Mutex<Table<K, V>>,
 }
 
 impl<K, V> Family<K, V>
@@ -59,77 +61,65 @@ where
                 chooser,
                 loader,
                 capacity,
-                slots: Mutex::new(LruCache::unbounded()),
+                table: Mutex::new(Table::new()),
             }),
         }
     }
 
     pub(crate) async fn get(&self, key: K) -> Result<V, Error> {
-        self.slot(&key, Touch::Read).read(key).await
+        let now = Instant::now();
+        let (found, waits) = self.with_entry(&key, Touch::Read, |entry| entry.read(now));
+
+        match found {
+            // The user's `Clone` runs out of the lock.
+            Found::Ready(kept) => Ok(kept.value.clone()),
+            Found::Wait(done) => {
+                // As `tokio::spawn` does, so that the cause shows at the first try.
+                assert!(
+                    !waits,
+                    "quoll-cache: get must be called within a Tokio runtime"
+                );
+
+                outcome(done).await
+            }
+        }
     }
 
     pub(crate) fn refresh(&self, key: K) -> Done<V> {
-        self.slot(&key, Touch::Other).refresh(key)
+        self.with_entry(&key, Touch::Other, Entry::refresh).0
     }
 
     pub(crate) fn refresh_after(&self, key: K, window: Duration) {
-        self.slot(&key, Touch::Other).refresh_after(key, window);
+        // A window past the end of the clock never ends: it loads nothing.
+        let Some(end) = Instant::now().checked_add(window) else {
+            return;
+        };
+
+        self.with_entry(&key, Touch::Other, |entry| entry.refresh_after(end));
     }
 
     pub(crate) fn changes(&self, key: &K) -> Changes<V>
     where
         V: PartialEq,
     {
-        self.slot(key, Touch::Other).changes()
+        Changes::new(self.with_entry(key, Touch::Other, Entry::changes).0)
     }
 
     pub(crate) fn invalidate(&self, key: &K) {
-        let slot = self.inner.lock().pop(key);
-
-        if let Some(slot) = slot {
-            slot.leave();
-        }
+        self.remove(|_| vec![key.clone()]);
     }
 
     pub(crate) fn invalidate_all(&self) {
-        let slots = {
-            let mut slots = self.inner.lock();
-            let mut taken = Vec::with_capacity(slots.len());
-
-            while let Some((_, slot)) = slots.pop_lru() {
-                taken.push(slot);
-            }
-
-            taken
-        };
-
-        for slot in slots {
-            slot.leave();
-        }
+        self.remove(Table::keys);
     }
 
     /// Invalidates each key that `predicate` holds. The predicate is the user's code: it runs out of the lock, on a
     /// copy of the keys.
     pub(crate) fn invalidate_where(&self, predicate: impl Fn(&K) -> bool) {
-        let keys: Vec<K> = self
-            .inner
-            .lock()
-            .iter()
-            .map(|(key, _)| key.clone())
-            .collect();
+        let keys = self.inner.lock().keys();
         let invalidated: Vec<K> = keys.into_iter().filter(|key| predicate(key)).collect();
-        let slots: Vec<_> = {
-            let mut slots = self.inner.lock();
 
-            invalidated
-                .iter()
-                .filter_map(|key| slots.pop(key))
-                .collect()
-        };
-
-        for slot in slots {
-            slot.leave();
-        }
+        self.remove(|_| invalidated);
     }
 
     pub(crate) fn downgrade(&self) -> WeakFamily<K, V> {
@@ -138,51 +128,56 @@ where
         }
     }
 
-    /// The slot of `key`, made when it has none, which may evict the key least recently read.
-    fn slot(&self, key: &K, touch: Touch) -> Arc<Slot<K, V>> {
-        let mut slots = self.inner.lock();
-        let found = match touch {
-            Touch::Read => slots.get(key),
-            Touch::Other => slots.peek(key),
+    /// Runs `change` on the entry of `key`, made when it has none, then gives the key a worker if it needs one: the
+    /// one way the state of a key changes from outside its worker. Also gives whether the key's work waits for a
+    /// runtime, as none runs here and the cache never spawned a worker before.
+    fn with_entry<R>(
+        &self,
+        key: &K,
+        touch: Touch,
+        change: impl FnOnce(&mut Entry<V>) -> R,
+    ) -> (R, bool) {
+        let mut dropped = Vec::new();
+        let (result, settled) = {
+            let mut table = self.inner.lock();
+            let entry = table.entry(key, touch, self.inner.capacity, &mut dropped);
+            let result = change(entry);
+
+            (result, table.settle(key, &self.inner))
         };
 
-        if let Some(slot) = found {
-            return Arc::clone(slot);
+        // The user's values, evicted, dropped out of the lock.
+        drop(dropped);
+
+        match settled {
+            Settle::Idle => (result, false),
+            Settle::Spawn(spawn) => {
+                spawn.spawn();
+                (result, false)
+            }
+            Settle::Waits => (result, true),
         }
-
-        let slot = Slot::new(
-            Arc::clone(&self.inner.chooser),
-            Arc::clone(&self.inner.loader),
-        );
-        slots.put(key.clone(), Arc::clone(&slot));
-
-        let evicted = Self::evict(&mut slots, self.inner.capacity, key);
-
-        drop(slots);
-        for evicted in evicted {
-            evicted.leave();
-        }
-
-        slot
     }
 
-    /// Evicts the keys least recently read past `capacity`, but `new` and the keys whose load runs.
-    fn evict(slots: &mut Slots<K, V>, capacity: NonZeroUsize, new: &K) -> Vec<Arc<Slot<K, V>>> {
-        let mut evicted = Vec::new();
+    /// Removes the keys that `chosen` gives, under the lock, then drops what they held and spawns the workers of the
+    /// loads they had asked for, out of it.
+    fn remove(&self, chosen: impl FnOnce(&Table<K, V>) -> Vec<K>) {
+        let mut dropped = Vec::new();
+        let mut spawns = Vec::new();
 
-        while slots.len() > capacity.get() {
-            // The iterator goes from the key read last to the key read first.
-            let oldest = slots
-                .iter()
-                .rev()
-                .find(|(key, slot)| *key != new && !slot.is_loading())
-                .map(|(key, _)| key.clone());
-            let Some(oldest) = oldest else { break };
+        {
+            let mut table = self.inner.lock();
 
-            evicted.extend(slots.pop(&oldest));
+            for key in chosen(&table) {
+                table.remove(&key, &self.inner, &mut dropped, &mut spawns);
+            }
         }
 
-        evicted
+        // What follows the changes of each key removed ends with its entry.
+        drop(dropped);
+        for spawn in spawns {
+            spawn.spawn();
+        }
     }
 }
 
@@ -194,10 +189,10 @@ impl<K, V> WeakFamily<K, V> {
 }
 
 impl<K, V> Inner<K, V> {
-    fn lock(&self) -> MutexGuard<'_, Slots<K, V>> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Table<K, V>> {
         // The user's code that runs under the lock is the `Hash`, `Eq` and `Clone` of a key, before any change of the
-        // keys: a panic in it leaves them as they were.
-        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+        // table: a panic in it leaves the table as it was.
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

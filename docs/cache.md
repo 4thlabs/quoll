@@ -173,7 +173,16 @@ fn main() {
 - `get` gives the value: at once while it is fresh or stale, else once a load ends.
 - A value has at most one load running. The readers that come during it wait for it, and share what it gives.
 - A load runs in a task of its own. A reader that leaves stops nothing: the load ends, and what it loads is kept.
-- `get` and the loads run in a tokio runtime.
+
+### Runtimes
+
+- A load runs on the Tokio runtime of the call that starts it, else on the runtime the cache last ran a load on.
+- A `get` that must load with neither panics, as `tokio::spawn` does: "quoll-cache: get must be called within a
+  Tokio runtime".
+- `refresh`, `refresh_after` and the invalidations never panic. With neither runtime, their load waits in the cache
+  for the key's next call.
+- A runtime that stops ends the load running on it and the refresh queued after it. Their readers get an `Error`
+  that is not a panic. The value kept stays, and the window and the warm reloads go on from the key's next call.
 
 ## Events
 
@@ -264,6 +273,7 @@ fn main() {
 
 - `invalidate()`, or `invalidate(&key)`, drops a value and its warm reloads. The next read waits for a new load.
 - A load running at an invalidation still answers its readers, and keeps nothing.
+- A refresh queued after that load still loads, as the first load of the key once invalidated, and its value is kept.
 - `invalidate_entries_if(predicate)` invalidates each key for which `predicate` is true. `invalidate_all()`
   invalidates every key.
 
@@ -315,7 +325,10 @@ fn main() {
 - A warm value whose reload fails is tried again `fresh` after. There is no other backoff.
 - A load that panics gives each reader that waits for it an `Error` whose `is_panic()` is true. The kept value stays,
   and the next read loads again.
-- In a quoll handler, `?` turns an `Error` into a `quoll::Error`: the one the load gave, when it was one, else a 502.
+- In a quoll handler, `?` turns an `Error` into a `quoll::Error`. The one the load gave, when it was one, keeps its
+  status and its text.
+- Any other error, or a panic, is answered 502 with the status alone, as an internal error is. The server logs it,
+  with its sources, through `tracing`. Its text never reaches the response, as it may hold a URL with its key.
 
 ```rust
 use quoll_cache::Cache;
@@ -337,6 +350,8 @@ async fn main() {
 - A cache holds 10 000 keys at most. `max_capacity(n)` sets another bound.
 - A new key past the bound evicts the key least recently read, with its value and its warm reloads.
 - The bound counts keys, not bytes.
+- A key costs no task while it has nothing to do. A warm key, or one that waits for its window, costs one task, which
+  sleeps.
 
 ## Tests
 
@@ -439,4 +454,5 @@ fn main() {
 
 - The feature `server` depends on `quoll-cache`.
 - `quoll::Error` is `Clone`, its sources in an `Arc`, as the readers of one load share its error.
-- `From<quoll_cache::Error> for quoll::Error`: the error the load gave, when it was a `quoll::Error`, else a 502.
+- `From<quoll_cache::Error> for quoll::Error`: the error the load gave, when it was a `quoll::Error`. Any other is a
+  502 of the server's own, logged with its sources and answered with its status alone.
