@@ -182,6 +182,12 @@ where
 }
 
 impl<K, V> WeakFamily<K, V> {
+    /// Whether a cache still holds the family. It never upgrades: the last cache dropped meanwhile drops it in its own
+    /// thread, not in the caller's.
+    pub(crate) fn is_alive(&self) -> bool {
+        self.inner.strong_count() > 0
+    }
+
     /// The family, while a cache still holds it.
     pub(crate) fn upgrade(&self) -> Option<Family<K, V>> {
         self.inner.upgrade().map(|inner| Family { inner })

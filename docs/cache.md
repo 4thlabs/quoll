@@ -325,6 +325,8 @@ fn main() {
 - A warm value whose reload fails is tried again `fresh` after. There is no other backoff.
 - A load that panics gives each reader that waits for it an `Error` whose `is_panic()` is true. The kept value stays,
   and the next read loads again.
+- A panic in the `PartialEq` or the `Drop` of a value, after its load, is caught and logged at `WARN`. The key goes on
+  loading.
 - In a quoll handler, `?` turns an `Error` into a `quoll::Error`. The one the load gave, when it was one, keeps its
   status and its text.
 - Any other error, or a panic, is answered 502 with the status alone, as an internal error is. The server logs it,

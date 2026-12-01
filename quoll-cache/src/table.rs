@@ -49,8 +49,8 @@ pub(crate) type Told<V> = Option<Arc<Kept<V>>>;
 pub(crate) async fn outcome<V: Clone>(mut done: Done<V>) -> Result<V, Error> {
     let ended = match done.wait_for(Option::is_some).await {
         Ok(ended) => ended.clone().expect("waited for an outcome"),
-        // A worker sends the outcome of each load it starts, a panic caught: only one dropped with its runtime does
-        // not.
+        // A worker sends the outcome of each load it starts, a panic caught: only one dropped before its end, with
+        // its runtime or its cache, does not.
         Err(_) => return Err(Error::dropped()),
     };
 
@@ -374,6 +374,8 @@ where
                 None => return Settle::Waits,
             },
         };
+        // The key's `Clone` is the user's code: a panic in it leaves no worker record without its task.
+        let key = key.clone();
         let id = self.ids;
         let wake = Arc::new(Notify::new());
 
@@ -384,7 +386,7 @@ where
             until: None,
         });
 
-        Settle::Spawn(Spawn::new(handle, inner, key.clone(), id, wake))
+        Settle::Spawn(Spawn::new(handle, inner, key, id, wake))
     }
 
     /// What the worker `worker` of `key` does next.
@@ -468,6 +470,14 @@ where
                 replaced: None,
             };
         };
+
+        // A value read for no time at all is not kept: only the readers of its load share it.
+        if kept.policy.usable_for().is_zero() {
+            return Finished {
+                tell: None,
+                replaced: entry.kept.take(),
+            };
+        }
 
         Finished {
             replaced: entry.kept.replace(kept),

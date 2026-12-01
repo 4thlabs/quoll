@@ -118,7 +118,8 @@ where
     V: Clone + Send + Sync + 'static,
 {
     fn alive(&self) -> bool {
-        self.family.upgrade().is_some()
+        // Under the lock of the members: an upgrade there could drop the last cache, and the user's values with it.
+        self.family.is_alive()
     }
 
     fn invalidate_where(&self, predicate: &dyn Fn(&T) -> bool) {
