@@ -1,0 +1,227 @@
+//! A cache: one value, or a value per key.
+
+use std::fmt;
+use std::hash::Hash;
+use std::time::Duration;
+
+use crate::family::Family;
+use crate::{Changes, Error, Refresh};
+
+/// One value, `Cache<V>`, or a value per key, `Cache<V, K>`, each loaded by the cache's load and kept by its policy.
+///
+/// [`Cache::builder`] gives a builder, whose [`build`](crate::CacheBuilder::build) makes a cache. Nothing loads when
+/// the cache is built: the first read loads the value and waits for it. A read gives a clone of the value: a value
+/// that is costly to clone may be an `Arc`. A clone of a `Cache` is a handle on the same values.
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use quoll_cache::{Cache, Policy};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), quoll_cache::Error> {
+/// let minute = Cache::builder().expire_after(Policy::fresh(Duration::from_secs(60)));
+/// let config: Cache<String> =
+///     minute.build(|(), _| async { Ok::<_, String>("debug = false".to_owned()) });
+/// let lengths: Cache<usize, String> =
+///     minute.build(|(), word: String| async move { Ok::<_, String>(word.len()) });
+///
+/// assert_eq!(config.get().await?, "debug = false");
+/// assert_eq!(lengths.get("quoll".to_owned()).await?, 5);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A value has at most one load running. The readers that come during it wait for it, and share what it gives. The
+/// load runs in a task of its own: a reader that leaves stops nothing, and what the load gives is kept.
+///
+/// A cache holds 10 000 keys at most, or the bound of [`max_capacity`](crate::CacheBuilder::max_capacity). A new key
+/// past the bound evicts the key least recently read, with its value and its warm reloads.
+pub struct Cache<V, K: Shape = One> {
+    pub(crate) family: Family<K::Inner, V>,
+}
+
+/// The key of a cache of one value, `Cache<V>`: there is none. It is neither `Hash` nor `Eq`, so it is no [`Key`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct One;
+
+/// A key of a cache of a value per key, `Cache<V, K>`: any type that is `Clone`, `Eq` and `Hash`.
+pub trait Key: Clone + Eq + Hash + Send + Sync + 'static {}
+
+impl<T: Clone + Eq + Hash + Send + Sync + 'static> Key for T {}
+
+/// Whether a cache keeps one value, [`One`], or a value per key, a [`Key`].
+pub trait Shape: Clone + Send + Sync + 'static + sealed::Sealed {
+    /// The key of the cache's map: `()` for one value.
+    #[doc(hidden)]
+    type Inner: Clone + Eq + Hash + Send + Sync + 'static;
+
+    #[doc(hidden)]
+    fn from_inner(inner: Self::Inner) -> Self;
+
+    #[doc(hidden)]
+    fn as_outer(inner: &Self::Inner) -> &Self;
+}
+
+pub(crate) mod sealed {
+    /// Only this crate implements [`Shape`](super::Shape) and [`Join`](crate::Join).
+    pub trait Sealed {}
+}
+
+impl sealed::Sealed for One {}
+
+impl Shape for One {
+    type Inner = ();
+
+    fn from_inner((): ()) -> Self {
+        One
+    }
+
+    fn as_outer((): &()) -> &Self {
+        &One
+    }
+}
+
+impl<K: Key> sealed::Sealed for K {}
+
+impl<K: Key> Shape for K {
+    type Inner = K;
+
+    fn from_inner(inner: K) -> Self {
+        inner
+    }
+
+    fn as_outer(inner: &K) -> &Self {
+        inner
+    }
+}
+
+impl<V: Clone + Send + Sync + 'static> Cache<V> {
+    /// The value: at once while it is fresh or stale, else once a load ends. A stale read starts a reload in the
+    /// background.
+    ///
+    /// # Errors
+    ///
+    /// The error of the load this read waited for, or its panic.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime.
+    pub async fn get(&self) -> Result<V, Error> {
+        self.family.get(()).await
+    }
+
+    /// Says that the value changed: a load starts now, or once the running one ends, as that one may have read before
+    /// the change. Readers get the kept value meanwhile.
+    ///
+    /// Awaited, the [`Refresh`] gives the value of a load that started after the call, or that load's error. Dropped,
+    /// the load runs all the same. The refreshes that come while a load runs share one load after it.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime.
+    pub fn refresh(&self) -> Refresh<V> {
+        Refresh::new(self.family.refresh(()))
+    }
+
+    /// Starts a load once `window` has passed. The `refresh_after` calls that come meanwhile join it, so that the
+    /// events of a burst give one load. The value invalidated during the window is not loaded.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime.
+    pub fn refresh_after(&self, window: Duration) {
+        self.family.refresh_after((), window);
+    }
+
+    /// Follows the value: each value a load keeps from now on, when it differs from the one before it.
+    pub fn changes(&self) -> Changes<V>
+    where
+        V: PartialEq,
+    {
+        self.family.changes(&())
+    }
+
+    /// Drops the value and its warm reloads: the next read waits for a new load. A load running now still answers its
+    /// readers, and keeps nothing.
+    pub fn invalidate(&self) {
+        self.family.invalidate_all();
+    }
+}
+
+impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
+    /// The value of `key`: at once while it is fresh or stale, else once a load ends. A stale read starts a reload in
+    /// the background.
+    ///
+    /// # Errors
+    ///
+    /// The error of the load this read waited for, or its panic.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime.
+    pub async fn get(&self, key: K) -> Result<V, Error> {
+        self.family.get(key).await
+    }
+
+    /// Says that the value of `key` changed, kept or not: a load starts now, or once the running one ends. Readers get
+    /// the kept value meanwhile.
+    ///
+    /// Awaited, the [`Refresh`] gives the value of a load that started after the call, or that load's error. Dropped,
+    /// the load runs all the same.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime.
+    pub fn refresh(&self, key: K) -> Refresh<V> {
+        Refresh::new(self.family.refresh(key))
+    }
+
+    /// Starts a load of `key` once `window` has passed. The `refresh_after` calls of the key that come meanwhile join
+    /// it. The key invalidated during the window is not loaded.
+    ///
+    /// # Panics
+    ///
+    /// Outside a tokio runtime.
+    pub fn refresh_after(&self, key: K, window: Duration) {
+        self.family.refresh_after(key, window);
+    }
+
+    /// Follows the value of `key`: each value a load keeps from now on, when it differs from the one before it.
+    pub fn changes(&self, key: K) -> Changes<V>
+    where
+        V: PartialEq,
+    {
+        self.family.changes(&key)
+    }
+
+    /// Drops the value of `key` and its warm reloads: its next read waits for a new load. A load of it running now
+    /// still answers its readers, and keeps nothing.
+    pub fn invalidate(&self, key: &K) {
+        self.family.invalidate(key);
+    }
+
+    /// Invalidates each key for which `predicate` is true, as [`invalidate`](Cache::invalidate) does.
+    pub fn invalidate_entries_if(&self, predicate: impl Fn(&K) -> bool) {
+        self.family.invalidate_where(predicate);
+    }
+
+    /// Invalidates every key, as [`invalidate`](Cache::invalidate) does.
+    pub fn invalidate_all(&self) {
+        self.family.invalidate_all();
+    }
+}
+
+impl<V, K: Shape> Clone for Cache<V, K> {
+    fn clone(&self) -> Self {
+        Self {
+            family: self.family.clone(),
+        }
+    }
+}
+
+impl<V, K: Shape> fmt::Debug for Cache<V, K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cache").finish_non_exhaustive()
+    }
+}

@@ -20,6 +20,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 server = [
     "dep:axum",
     "dep:futures-util",
+    # The values a handler keeps, whose error goes up into a `quoll::Error` with `?`.
+    "dep:quoll-cache",
     "dep:serde_html_form",
     "dep:tokio",
     # The files of a page.
@@ -71,6 +73,7 @@ percent-encoding = "2"
 # The values of a stream result written as results, with no box of their own.
 pin-project-lite = "0.2"
 quoll-macros = { version = "0.12.0", path = "../quoll-macros" }
+quoll-cache = { version = "0.12.0", path = "../quoll-cache", optional = true }
 # TLS through rustls with the platform's roots, and the system's proxy settings, as reqwest's defaults have them.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"], optional = true }
 reqwest-middleware = { version = "0.5", optional = true }
