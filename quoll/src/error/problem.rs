@@ -177,9 +177,9 @@ impl Error {
 
 impl<E> Error<E> {
     /// The problem quoll's server answers for this error: its status, and the `type`, the detail and the members a
-    /// handler gave when they are sent, an error's status, `4xx` or `5xx`; 500 for an internal error and for a
-    /// status that is not an error's, 502 for what another API answered, and 500 or 502 for a call that got no
-    /// answer. Nothing is logged.
+    /// handler gave when they are sent, an error's status, `4xx` or `5xx`; an internal error's own status, 500, or
+    /// 502 for a cached value that could not be loaded; 500 for a status that is not an error's, 502 for what another
+    /// API answered, and 500 or 502 for a call that got no answer. Nothing is logged.
     pub(crate) fn answer(&self) -> Answer<'_> {
         let (status, sent) = match &self.0.repr {
             Repr::Problem {

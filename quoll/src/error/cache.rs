@@ -1,5 +1,7 @@
 //! The error of a value that `quoll-cache` could not load, as a handler returns it with `?`.
 
+use std::error::Error as StdError;
+
 use http::StatusCode;
 
 use super::Error;
@@ -9,7 +11,8 @@ use super::Error;
 ///
 /// Any other error, or a panic, is a failure of the server's own, as [`Error::internal`] is, answered 502: the server
 /// logs it, with its sources, and never sends it. The caller sees the status alone, as the load's error may hold a
-/// URL, a key or a query that is not the caller's to read.
+/// URL, a key or a query that is not the caller's to read. With the `client` feature, the log shows the URL of each
+/// reqwest error in it without its credentials, its query and its fragment, as for [`Error::internal`].
 ///
 /// ```
 /// use quoll_cache::Cache;
@@ -27,9 +30,32 @@ impl From<quoll_cache::Error> for Error {
     fn from(error: quoll_cache::Error) -> Self {
         match error.downcast_ref::<Error>() {
             Some(error) => error.clone(),
-            None => Error::internal_of(StatusCode::BAD_GATEWAY, Box::new(error)),
+            None => Error::internal_of(StatusCode::BAD_GATEWAY, logged(error)),
         }
     }
+}
+
+/// What the server logs of `error`. Its readers share it, so that the URLs of its reqwest errors are taken out of a
+/// copy of its messages, rather than out of the error itself as [`Error::internal`] does.
+fn logged(error: quoll_cache::Error) -> Box<dyn StdError + Send + Sync> {
+    #[cfg(feature = "client")]
+    {
+        // The cache's error shows the load's error, its message and its sources, but hides its type.
+        let hidden = error
+            .downcast_ref::<reqwest::Error>()
+            .map(|hidden| hidden as &(dyn StdError + 'static))
+            .or_else(|| {
+                error
+                    .downcast_ref::<reqwest_middleware::Error>()
+                    .map(|hidden| hidden as &(dyn StdError + 'static))
+            });
+
+        if let Some(copy) = crate::__private::client::stripped_copy(&error, hidden) {
+            return copy;
+        }
+    }
+
+    Box::new(error)
 }
 
 #[cfg(test)]
@@ -102,6 +128,37 @@ mod tests {
             log.contains("connection refused"),
             "with its sources: {log}"
         );
+    }
+
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    async fn a_reqwest_error_is_logged_without_its_query() {
+        let url = "http://127.0.0.1:1/today?city=paris&key=s3cret";
+        let direct: Cache<String> = Cache::builder()
+            .build(move |(), _| async move { reqwest::get(url).await?.text().await });
+        let chained: Cache<String> = Cache::builder().build(move |(), _| async move {
+            let client = reqwest_middleware::ClientBuilder::new(reqwest::Client::new()).build();
+
+            client
+                .get(url)
+                .send()
+                .await?
+                .text()
+                .await
+                .map_err(reqwest_middleware::Error::from)
+        });
+
+        for error in [direct.get().await, chained.get().await] {
+            let error = Error::from(error.unwrap_err());
+            let (log, response) = logged_by(|| error.into_response());
+
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert!(log.contains("http://127.0.0.1:1/today"), "{log}");
+            assert!(
+                !log.contains("s3cret") && !log.contains("city=paris"),
+                "{log}"
+            );
+        }
     }
 
     #[tokio::test]

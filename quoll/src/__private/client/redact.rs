@@ -5,6 +5,12 @@ use std::error::Error as StdError;
 
 use reqwest::Url;
 
+#[cfg(feature = "server")]
+mod shared;
+
+#[cfg(feature = "server")]
+pub(crate) use shared::stripped_copy;
+
 /// `url` without its credentials, its query and its fragment: `http://localhost:8080/api/notes`.
 pub(crate) fn redacted(url: &Url) -> String {
     format!("{}{}", url.origin().ascii_serialization(), url.path())

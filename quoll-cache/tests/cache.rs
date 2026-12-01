@@ -1068,3 +1068,130 @@ fn a_load_dropped_with_its_runtime_frees_its_key() {
         assert_eq!(value.refresh().await.ok(), Some(1));
     });
 }
+
+/// Whether the clones of a [`Fragile`] key panic.
+static FRAGILE: AtomicBool = AtomicBool::new(false);
+
+/// A key whose `Clone` panics while [`FRAGILE`] is set.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Fragile(u32);
+
+impl Clone for Fragile {
+    fn clone(&self) -> Self {
+        assert!(!FRAGILE.load(Ordering::SeqCst), "the key's clone broke");
+        Self(self.0)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_whose_clone_panics_leaves_its_key_working() {
+    let source = Source::new(Duration::ZERO);
+    let cache: Cache<u64, Fragile> = Cache::builder()
+        .source(&source)
+        .expire_after(Policy::fresh(60 * SECOND))
+        .build(|source: Arc<Source>, _| source.load());
+
+    cache.get(Fragile(1)).await.unwrap();
+
+    let key = Fragile(1);
+
+    FRAGILE.store(true, Ordering::SeqCst);
+
+    let refreshed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cache.refresh(key)));
+
+    FRAGILE.store(false, Ordering::SeqCst);
+    assert!(refreshed.is_err(), "the clone for its worker panicked");
+
+    let again = timeout(SECOND, cache.refresh(Fragile(1))).await;
+
+    assert_eq!(
+        again.ok().and_then(Result::ok),
+        Some(1),
+        "the key gets a worker"
+    );
+}
+
+/// A value whose `PartialEq`, and whose `Drop` of the version 1, panic once `breaks` is set.
+#[derive(Debug, Clone)]
+struct Touchy {
+    version: u64,
+    breaks: Arc<AtomicBool>,
+}
+
+impl PartialEq for Touchy {
+    fn eq(&self, other: &Self) -> bool {
+        assert!(!self.breaks.load(Ordering::SeqCst), "the comparison broke");
+        self.version == other.version
+    }
+}
+
+impl Drop for Touchy {
+    fn drop(&mut self) {
+        if self.version == 1 && self.breaks.load(Ordering::SeqCst) && !std::thread::panicking() {
+            panic!("the drop broke");
+        }
+    }
+}
+
+/// One `Touchy` value, of the version that `source` holds when its load starts.
+fn touchy(source: &Arc<(AtomicU64, Arc<AtomicBool>)>) -> Cache<Touchy> {
+    Cache::builder().source(source).build(
+        |source: Arc<(AtomicU64, Arc<AtomicBool>)>, _| async move {
+            Ok::<_, String>(Touchy {
+                version: source.0.load(Ordering::SeqCst),
+                breaks: Arc::clone(&source.1),
+            })
+        },
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drop_that_panics_leaves_the_load_answered() {
+    let breaks = Arc::new(AtomicBool::new(false));
+    let source = Arc::new((AtomicU64::new(1), Arc::clone(&breaks)));
+    let value = touchy(&source);
+
+    value.get().await.unwrap();
+    breaks.store(true, Ordering::SeqCst);
+    source.0.store(2, Ordering::SeqCst);
+    assert_eq!(
+        value.refresh().await.map(|value| value.version).ok(),
+        Some(2),
+        "the value 1 it replaced panicked as it was dropped"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_comparison_that_panics_still_tells_the_change() {
+    let breaks = Arc::new(AtomicBool::new(false));
+    let source = Arc::new((AtomicU64::new(1), Arc::clone(&breaks)));
+    let value = touchy(&source);
+
+    value.get().await.unwrap();
+
+    let mut changes = value.changes();
+
+    breaks.store(true, Ordering::SeqCst);
+    source.0.store(2, Ordering::SeqCst);
+    value.refresh().await.unwrap();
+
+    let told = timeout(SECOND, changes.next()).await;
+
+    assert_eq!(told.ok().flatten().map(|value| value.version), Some(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresh_of_zero_keeps_nothing() {
+    let marker = Arc::new(());
+    let value: Cache<Arc<()>> = Cache::builder()
+        .source(&marker)
+        .expire_after(Policy::fresh(Duration::ZERO))
+        .build(|marker: Arc<()>, _| async move { Ok::<_, String>(marker) });
+
+    drop(value.get().await.unwrap());
+    assert_eq!(
+        Arc::strong_count(&marker),
+        2,
+        "the test's and the cache's source"
+    );
+}

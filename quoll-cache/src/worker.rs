@@ -5,14 +5,15 @@
 //! left to do. There is no other task. An idle key costs none, and a warm key one that sleeps.
 //!
 //! The table decides each step, under the lock. The loader and the expiry are the user's code, and run out of it,
-//! where a panic is caught. So do the tells to what follows the changes, whose comparison is the user's code too.
+//! where a panic is caught. So do the tells to what follows the changes, whose comparison is the user's code too, and
+//! the `Drop` of a value replaced, where a panic is caught as well.
 //! As the loads of a key run in turn, a key's values are kept and told in the order its loads start.
 //!
 //! A worker's future owns one [`Guard`]. Dropped before its end, with its runtime, the guard clears the worker's
 //! record and its load. The key's next call then starts a new worker. The guard never spawns.
 
 use std::hash::Hash;
-use std::panic::AssertUnwindSafe;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Weak};
 
 use futures_util::FutureExt;
@@ -141,7 +142,7 @@ where
         },
     };
 
-    drop(finished.replaced);
+    dropped(finished.replaced);
 
     if let Err(error) = &outcome
         && ends.receiver_count() == 0
@@ -157,15 +158,34 @@ where
         return;
     };
 
+    let mut before = None;
+
     tell.told.send_if_modified(|told| match told {
         // A later load told its value first: this one is older.
         Some(last) if last.id > kept.id => false,
-        Some(before) if (tell.same)(&before.value, &kept.value) => false,
+        Some(last) if !differ(tell.same, &last.value, &kept.value) => false,
         _ => {
-            *told = Some(kept);
+            before = told.replace(kept);
             true
         }
     });
+    dropped(before);
+}
+
+/// Drops `value`, out of every lock. The user's `Drop` of a value may panic: it is caught, so that the key keeps its
+/// worker.
+fn dropped<V>(value: Option<Arc<Kept<V>>>) {
+    if panic::catch_unwind(AssertUnwindSafe(|| drop(value))).is_err() {
+        tracing::warn!("the drop of a cached value panicked");
+    }
+}
+
+/// Whether `before` and `after` differ, by the user's `PartialEq`. A panic in it is caught, and counts as a change.
+fn differ<V>(same: fn(&V, &V) -> bool, before: &V, after: &V) -> bool {
+    panic::catch_unwind(AssertUnwindSafe(|| !same(before, after))).unwrap_or_else(|_| {
+        tracing::warn!("the comparison of two cached values panicked");
+        true
+    })
 }
 
 impl<K, V> Drop for Guard<K, V>
