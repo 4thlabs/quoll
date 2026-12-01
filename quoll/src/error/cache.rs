@@ -14,6 +14,42 @@ use super::Error;
 /// URL, a key or a query that is not the caller's to read. With the `client` feature, the log shows the URL of each
 /// reqwest error in it without its credentials, its query and its fragment, as for [`Error::internal`].
 ///
+/// The error of an api with `#[error(F)]`, a `quoll::Error<F>`, is not a `quoll::Error`: a load that returns one
+/// converts it with `.map_err(<quoll::Error>::from)`, so that it keeps its status, its headers and its text, as `?`
+/// does outside a cache. The brackets name the `quoll::Error` of problems, which a load's error type does not say.
+/// Unconverted, it is a 502 that is logged, and whose text is never sent.
+///
+/// ```
+/// use http::StatusCode;
+/// use quoll_cache::Cache;
+///
+/// /// The error shape of another API, as its contract says with `#[error(Refusal)]`.
+/// #[derive(Debug, serde::Deserialize)]
+/// struct Refusal {
+///     message: String,
+/// }
+///
+/// impl std::fmt::Display for Refusal {
+///     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+///         f.write_str(&self.message)
+///     }
+/// }
+///
+/// /// The call of that API's client.
+/// async fn readme() -> Result<String, quoll::Error<Refusal>> {
+///     Err(quoll::Error::answered(StatusCode::NOT_FOUND, Refusal { message: "no such repo".into() }))
+/// }
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// let repo: Cache<String> =
+///     Cache::builder().build(|(), _| async { readme().await.map_err(<quoll::Error>::from) });
+/// let error = quoll::Error::from(repo.get().await.unwrap_err());
+///
+/// assert_eq!(error.status(), Some(StatusCode::NOT_FOUND));
+/// # }
+/// ```
+///
 /// ```
 /// use quoll_cache::Cache;
 ///
@@ -159,6 +195,65 @@ mod tests {
                 "{log}"
             );
         }
+    }
+
+    /// The error shape of an api with `#[error(GitHubError)]`.
+    #[derive(Debug, serde::Deserialize)]
+    struct GitHubError {
+        message: String,
+    }
+
+    impl std::fmt::Display for GitHubError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.message)
+        }
+    }
+
+    /// What a client of that api gives for a private repository.
+    async fn fetch_repo() -> Result<String, Error<GitHubError>> {
+        Err(private_repo())
+    }
+
+    /// The error of that api for a private repository.
+    fn private_repo() -> Error<GitHubError> {
+        let message = "the repository secret-repo is private".to_owned();
+
+        Error::answered(StatusCode::NOT_FOUND, GitHubError { message })
+            .with_header("x-github-request-id", "7")
+    }
+
+    #[tokio::test]
+    async fn an_error_of_another_shape_converted_in_the_load_keeps_its_status() {
+        let repo: Cache<String> =
+            Cache::builder().build(|(), _| async { fetch_repo().await.map_err(<Error>::from) });
+        let error = <Error>::from(repo.get().await.unwrap_err());
+        let outside = <Error>::from(private_repo());
+
+        assert_eq!(error.status(), Some(StatusCode::NOT_FOUND));
+        assert_eq!(error.to_string(), outside.to_string());
+        assert_eq!(
+            error
+                .headers()
+                .get("x-github-request-id")
+                .map(|id| id.as_bytes()),
+            Some(&b"7"[..])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_of_another_shape_left_as_it_is_is_a_502_never_sent() {
+        let repo: Cache<String> = Cache::builder().build(|(), _| fetch_repo());
+        let error = <Error>::from(repo.get().await.unwrap_err());
+
+        assert_eq!(error.status(), Some(StatusCode::BAD_GATEWAY));
+
+        let (log, response) = logged_by(|| error.into_response());
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        assert!(!String::from_utf8_lossy(&body).contains("secret-repo"));
+        assert!(log.contains("secret-repo"), "logged: {log}");
     }
 
     #[tokio::test]
