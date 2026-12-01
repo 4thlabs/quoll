@@ -1,0 +1,491 @@
+//! The state of a cache's keys: one table, under the family's one lock, and the only place a key's state lives.
+//!
+//! An [`Entry`] holds all of a key's state: the kept value, the running load, the load asked for (`next`), the end of
+//! a `refresh_after` window, what follows the changes, and the record of its worker. A window and a warm reload are
+//! deadlines in the entry, not tasks. What a key does next is decided here, under the lock: membership, loading and
+//! eviction are never decided apart.
+//!
+//! The entry's worker acts on it (see [`crate::worker`]). A key has a worker only while it has something to do. An
+//! entry dropped, by an invalidation, an eviction or its cache, wakes its worker, which then finds the entry gone and
+//! exits.
+
+use std::hash::Hash;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use lru::LruCache;
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
+
+use crate::family::Inner;
+use crate::worker::Spawn;
+use crate::{Error, Policy};
+
+/// A value a load kept, shared by the readers, the entry and what follows the changes: the user's `Clone` of the
+/// value runs in each reader, out of every lock.
+pub(crate) struct Kept<V> {
+    /// The id of the load that kept it, in the order the loads of the cache start.
+    pub(crate) id: u64,
+    pub(crate) value: V,
+    /// When its load ended: its freshness counts from then.
+    at: Instant,
+    policy: Policy,
+}
+
+/// What a load gave: its value, or its error, a panic caught.
+pub(crate) type Outcome<V> = Result<Arc<Kept<V>>, Error>;
+
+/// Where a load sends its outcome, for its readers.
+pub(crate) type Ends<V> = watch::Sender<Option<Outcome<V>>>;
+
+/// The end of a load, which its readers wait for.
+pub(crate) type Done<V> = watch::Receiver<Option<Outcome<V>>>;
+
+/// The values told to what follows the changes.
+pub(crate) type Told<V> = Option<Arc<Kept<V>>>;
+
+/// Waits for the load of `done` to end, and gives what it gave.
+pub(crate) async fn outcome<V: Clone>(mut done: Done<V>) -> Result<V, Error> {
+    let ended = match done.wait_for(Option::is_some).await {
+        Ok(ended) => ended.clone().expect("waited for an outcome"),
+        // A worker sends the outcome of each load it starts, a panic caught: only one dropped with its runtime does
+        // not.
+        Err(_) => return Err(Error::dropped()),
+    };
+
+    ended.map(|kept| kept.value.clone())
+}
+
+/// What follows the changes of a value: the last value told, and how two values compare.
+pub(crate) struct Tell<V> {
+    pub(crate) told: watch::Sender<Told<V>>,
+    pub(crate) same: fn(&V, &V) -> bool,
+}
+
+/// The table of a family: its keys, least recently read first.
+pub(crate) struct Table<K, V> {
+    entries: LruCache<K, Entry<V>>,
+    /// The ids of the loads and of the workers, unique in the cache: an orphan's ids never match a new entry's.
+    ids: u64,
+    /// The runtime of the last worker spawned, for a call from a thread with no runtime.
+    handle: Option<Handle>,
+}
+
+/// All the state of one key.
+pub(crate) struct Entry<V> {
+    kept: Option<Arc<Kept<V>>>,
+    /// When the last load ended, whatever it gave: a warm value is reloaded `fresh` after it.
+    tried: Option<Instant>,
+    loading: Option<Loading<V>>,
+    /// The load asked for, by a refresh or a read, which the worker starts once it is free.
+    next: Option<Ends<V>>,
+    /// The end of a `refresh_after` window.
+    window: Option<Instant>,
+    worker: Option<Worker>,
+    tell: Option<Arc<Tell<V>>>,
+}
+
+/// The load that runs.
+struct Loading<V> {
+    id: u64,
+    done: Done<V>,
+}
+
+/// The record of a key's worker.
+struct Worker {
+    id: u64,
+    wake: Arc<Notify>,
+    /// Until when it sleeps, while it does.
+    until: Option<Instant>,
+}
+
+/// Whether finding an entry counts as a read of its key, which keeps it from eviction.
+#[derive(Clone, Copy)]
+pub(crate) enum Touch {
+    Read,
+    Other,
+}
+
+/// What a read finds.
+pub(crate) enum Found<V> {
+    /// A value to give at once.
+    Ready(Arc<Kept<V>>),
+    /// A load to wait for.
+    Wait(Done<V>),
+}
+
+/// What a change of an entry leaves its key with.
+#[must_use = "a worker runs once it is spawned"]
+pub(crate) enum Settle<K, V> {
+    /// Nothing to do, or a worker to do it.
+    Idle,
+    /// A worker to spawn, once the lock is released.
+    Spawn(Spawn<K, V>),
+    /// Something to do, and no runtime to do it on: it waits in the entry for the key's next call.
+    Waits,
+}
+
+/// What a worker does next.
+pub(crate) enum Step<V> {
+    /// Runs the load `id`, which sends its outcome to `ends`.
+    Load { id: u64, ends: Ends<V> },
+    /// Sleeps until then, or until it is woken.
+    Sleep(Instant),
+    /// Exits: its key has nothing left to do, or is no longer its own.
+    Exit,
+}
+
+/// What the end of a load gives back out of the lock.
+pub(crate) struct Finished<V> {
+    /// What follows the changes, to tell the value kept.
+    pub(crate) tell: Option<Arc<Tell<V>>>,
+    /// The value replaced, which the user's `Drop` drops out of the lock.
+    pub(crate) replaced: Option<Arc<Kept<V>>>,
+}
+
+impl<V> Kept<V> {
+    pub(crate) fn new(id: u64, value: V, at: Instant, policy: Policy) -> Self {
+        Self {
+            id,
+            value,
+            at,
+            policy,
+        }
+    }
+}
+
+impl<V> Entry<V> {
+    fn new() -> Self {
+        Self {
+            kept: None,
+            tried: None,
+            loading: None,
+            next: None,
+            window: None,
+            worker: None,
+            tell: None,
+        }
+    }
+
+    /// The value at once while it is fresh or stale, a stale one asking for a reload, else the load to wait for.
+    pub(crate) fn read(&mut self, now: Instant) -> Found<V> {
+        let Some(kept) = self.kept.clone() else {
+            return Found::Wait(self.join());
+        };
+        let age = now.saturating_duration_since(kept.at);
+
+        if age < kept.policy.fresh_for() {
+            return Found::Ready(kept);
+        }
+
+        if age < kept.policy.usable_for() {
+            // A running load reloads it already.
+            if self.loading.is_none() {
+                self.next.get_or_insert_with(|| watch::Sender::new(None));
+            }
+
+            return Found::Ready(kept);
+        }
+
+        Found::Wait(self.join())
+    }
+
+    /// Asks for a load, which starts once the running one ends, and gives its end.
+    pub(crate) fn refresh(&mut self) -> Done<V> {
+        self.next
+            .get_or_insert_with(|| watch::Sender::new(None))
+            .subscribe()
+    }
+
+    /// Asks for a load at `end`, unless a window already waits: then this call joins it.
+    pub(crate) fn refresh_after(&mut self, end: Instant) {
+        self.window.get_or_insert(end);
+    }
+
+    /// What follows the values the loads keep from now on, starting from the value kept.
+    pub(crate) fn changes(&mut self) -> watch::Receiver<Told<V>>
+    where
+        V: PartialEq,
+    {
+        let kept = self.kept.clone();
+
+        self.tell
+            .get_or_insert_with(|| {
+                Arc::new(Tell {
+                    told: watch::Sender::new(kept),
+                    same: V::eq,
+                })
+            })
+            .told
+            .subscribe()
+    }
+
+    /// The end of the running load, else of the load asked for.
+    fn join(&mut self) -> Done<V> {
+        match &self.loading {
+            Some(loading) => loading.done.clone(),
+            None => self.refresh(),
+        }
+    }
+
+    /// When a warm value is reloaded: `fresh` after its last load ended, whatever that load gave.
+    fn warm_due(&self) -> Option<Instant> {
+        let kept = self.kept.as_ref().filter(|kept| kept.policy.is_warm())?;
+
+        // Fresh past the end of the clock: never due.
+        self.tried?.checked_add(kept.policy.fresh_for())
+    }
+
+    /// When the key has something to do: now for a load asked for, else the window's end or the warm reload.
+    fn due(&self, now: Instant) -> Option<Instant> {
+        if self.next.is_some() {
+            return Some(now);
+        }
+
+        [self.window, self.warm_due()].into_iter().flatten().min()
+    }
+}
+
+impl<V> Drop for Entry<V> {
+    fn drop(&mut self) {
+        // Out of its table: its worker, if it sleeps, wakes to find it gone, and exits now rather than at its deadline.
+        if let Some(worker) = &self.worker {
+            worker.wake.notify_one();
+        }
+    }
+}
+
+impl<K, V> Table<K, V>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: LruCache::unbounded(),
+            ids: 0,
+            handle: None,
+        }
+    }
+
+    /// The entry of `key`, made when it has none, which may evict the keys least recently read past `capacity`: they
+    /// go to `dropped`, for the caller to drop out of the lock.
+    pub(crate) fn entry(
+        &mut self,
+        key: &K,
+        touch: Touch,
+        capacity: NonZeroUsize,
+        dropped: &mut Vec<Entry<V>>,
+    ) -> &mut Entry<V> {
+        let found = match touch {
+            Touch::Read => self.entries.get(key).is_some(),
+            Touch::Other => self.entries.contains(key),
+        };
+
+        if !found {
+            self.entries.put(key.clone(), Entry::new());
+            self.evict(key, capacity, dropped);
+        }
+
+        self.entries.peek_mut(key).expect("found or made above")
+    }
+
+    /// Evicts the keys least recently read past `capacity`, but `new` and the keys whose load runs or is asked for:
+    /// their readers and a new read would get two loads. Past the bound while every older key loads, the table holds
+    /// more keys until the next one comes.
+    fn evict(&mut self, new: &K, capacity: NonZeroUsize, dropped: &mut Vec<Entry<V>>) {
+        while self.entries.len() > capacity.get() {
+            // The iterator goes from the key read last to the key read first.
+            let oldest = self
+                .entries
+                .iter()
+                .rev()
+                .find(|(key, entry)| *key != new && entry.loading.is_none() && entry.next.is_none())
+                .map(|(key, _)| key.clone());
+            let Some(oldest) = oldest else { break };
+
+            dropped.extend(self.entries.pop(&oldest));
+        }
+    }
+
+    /// Removes `key`, for an invalidation: its value, its window, its warm reloads and what follows its changes go to
+    /// `dropped`. Its running load becomes an orphan, which answers its readers and keeps nothing. A load asked for
+    /// still runs: it is the first load of the key's new entry, which keeps it.
+    pub(crate) fn remove(
+        &mut self,
+        key: &K,
+        inner: &Arc<Inner<K, V>>,
+        dropped: &mut Vec<Entry<V>>,
+        spawns: &mut Vec<Spawn<K, V>>,
+    ) {
+        let Some(mut removed) = self.entries.pop(key) else {
+            return;
+        };
+
+        // The orphan's readers hold their own receivers: the entry's is not one, so that a failure no reader waits
+        // for is still logged.
+        removed.loading = None;
+        if let Some(next) = removed.next.take() {
+            let mut entry = Entry::new();
+
+            entry.next = Some(next);
+            self.entries.put(key.clone(), entry);
+            if let Settle::Spawn(spawn) = self.settle(key, inner) {
+                spawns.push(spawn);
+            }
+        }
+
+        dropped.push(removed);
+    }
+
+    /// The keys, for an invalidation that chooses among them.
+    pub(crate) fn keys(&self) -> Vec<K> {
+        self.entries.iter().map(|(key, _)| key.clone()).collect()
+    }
+
+    /// Gives `key` a worker when it has something to do and none, or wakes its worker when it sleeps past what is now
+    /// due. The one place a worker is made: it is spawned once the lock is released.
+    pub(crate) fn settle(&mut self, key: &K, inner: &Arc<Inner<K, V>>) -> Settle<K, V> {
+        let now = Instant::now();
+        let Some(entry) = self.entries.peek_mut(key) else {
+            return Settle::Idle;
+        };
+        let Some(due) = entry.due(now) else {
+            return Settle::Idle;
+        };
+
+        if let Some(worker) = &mut entry.worker {
+            if worker.until.is_some_and(|until| due < until) {
+                worker.until = None;
+                worker.wake.notify_one();
+            }
+
+            return Settle::Idle;
+        }
+
+        let handle = match Handle::try_current() {
+            Ok(handle) => {
+                self.handle = Some(handle.clone());
+                handle
+            }
+            Err(_) => match &self.handle {
+                Some(handle) => handle.clone(),
+                None => return Settle::Waits,
+            },
+        };
+        let id = self.ids;
+        let wake = Arc::new(Notify::new());
+
+        self.ids += 1;
+        entry.worker = Some(Worker {
+            id,
+            wake: Arc::clone(&wake),
+            until: None,
+        });
+
+        Settle::Spawn(Spawn::new(handle, inner, key.clone(), id, wake))
+    }
+
+    /// What the worker `worker` of `key` does next.
+    pub(crate) fn step(&mut self, key: &K, worker: u64) -> Step<V> {
+        let now = Instant::now();
+        let Some(entry) = self
+            .entries
+            .peek_mut(key)
+            .filter(|entry| entry.worker.as_ref().is_some_and(|own| own.id == worker))
+        else {
+            // Invalidated or evicted: an orphan.
+            return Step::Exit;
+        };
+        let ends = if let Some(next) = entry.next.take() {
+            Some(next)
+        } else if entry.window.is_some_and(|end| end <= now) {
+            entry.window = None;
+            Some(watch::Sender::new(None))
+        } else if entry.warm_due().is_some_and(|due| due <= now) {
+            Some(watch::Sender::new(None))
+        } else {
+            None
+        };
+
+        if let Some(ends) = ends {
+            let id = self.ids;
+
+            self.ids += 1;
+            entry.loading = Some(Loading {
+                id,
+                done: ends.subscribe(),
+            });
+
+            return Step::Load { id, ends };
+        }
+
+        match entry.due(now) {
+            Some(until) => {
+                if let Some(own) = &mut entry.worker {
+                    own.until = Some(until);
+                }
+
+                Step::Sleep(until)
+            }
+            None => {
+                entry.worker = None;
+                Step::Exit
+            }
+        }
+    }
+
+    /// Keeps what the load `load` of `key` gave, when it is still the entry's load: invalidated or evicted while it
+    /// ran, it keeps nothing.
+    pub(crate) fn finish(
+        &mut self,
+        key: &K,
+        load: u64,
+        kept: Option<Arc<Kept<V>>>,
+        now: Instant,
+    ) -> Finished<V> {
+        let entry = self.entries.peek_mut(key).filter(|entry| {
+            entry
+                .loading
+                .as_ref()
+                .is_some_and(|loading| loading.id == load)
+        });
+        let Some(entry) = entry else {
+            return Finished {
+                tell: None,
+                replaced: None,
+            };
+        };
+
+        entry.loading = None;
+        entry.tried = Some(now);
+
+        // Nothing is kept of a failed load: the value before it stays.
+        let Some(kept) = kept else {
+            return Finished {
+                tell: None,
+                replaced: None,
+            };
+        };
+
+        Finished {
+            replaced: entry.kept.replace(kept),
+            tell: entry.tell.clone(),
+        }
+    }
+
+    /// Clears the worker `worker` of `key`, dropped before its end with its runtime: the key keeps its value, its
+    /// window and its warm policy, and its next call starts a worker. Gives the load asked for, which ends for whoever
+    /// awaits it once it is dropped, out of the lock.
+    pub(crate) fn forget(&mut self, key: &K, worker: u64) -> Option<Ends<V>> {
+        let entry = self
+            .entries
+            .peek_mut(key)
+            .filter(|entry| entry.worker.as_ref().is_some_and(|own| own.id == worker))?;
+
+        entry.worker = None;
+        entry.loading = None;
+        entry.next.take()
+    }
+}

@@ -25,7 +25,8 @@
 //! # }
 //! ```
 //!
-//! The loads and the reads run in a tokio runtime, and every duration on tokio's clock: a test with
+//! The loads run in a Tokio runtime: the one of the call that starts a load, else the one the cache last ran a load
+//! on. Every duration runs on tokio's clock: a test with
 //! `#[tokio::test(start_paused = true)]` moves it with `advance` or `sleep`, and nothing else moves it. A failure that
 //! no reader waits for is logged at `WARN`, through `tracing`.
 //!
@@ -38,8 +39,9 @@ mod error;
 mod family;
 mod policy;
 mod refresh;
-mod slot;
+mod table;
 mod tags;
+mod worker;
 
 pub use builder::CacheBuilder;
 pub use cache::{Cache, Key, One, Shape};

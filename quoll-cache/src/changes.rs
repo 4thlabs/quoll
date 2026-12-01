@@ -4,7 +4,7 @@ use std::fmt;
 
 use tokio::sync::watch;
 
-use crate::slot::Told;
+use crate::table::Told;
 
 /// The values that the loads of one key keep, from [`Cache::changes`](crate::Cache::changes): each one that differs
 /// from the one before it, by `PartialEq`.
@@ -42,8 +42,11 @@ impl<V: Clone> Changes<V> {
         loop {
             self.told.changed().await.ok()?;
 
-            if let Some((_, value)) = &*self.told.borrow_and_update() {
-                return Some(value.clone());
+            // The `Arc` taken out of the channel's lock, then the user's `Clone` run out of it.
+            let told = self.told.borrow_and_update().clone();
+
+            if let Some(kept) = told {
+                return Some(kept.value.clone());
             }
         }
     }

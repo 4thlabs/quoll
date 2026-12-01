@@ -190,7 +190,8 @@ impl<E> Error<E> {
             } if status.is_client_error() || status.is_server_error() => {
                 (*status, Some((detail, kind, members)))
             }
-            Repr::Problem { .. } | Repr::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, None),
+            Repr::Problem { .. } => (StatusCode::INTERNAL_SERVER_ERROR, None),
+            Repr::Internal { status, .. } => (*status, None),
             Repr::Upstream { .. } => (StatusCode::BAD_GATEWAY, None),
             Repr::Failed { kind, .. } => (failed_status(*kind), None),
         };
