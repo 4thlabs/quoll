@@ -2,12 +2,15 @@
 
 use std::error::Error as StdError;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Version};
 
 use crate::{Problem, Response};
 
+#[cfg(feature = "server")]
+mod cache;
 #[cfg(feature = "client")]
 mod client;
 mod headers;
@@ -78,9 +81,14 @@ pub type Result<T, E = Problem> = std::result::Result<T, Error<E>>;
 /// A handler that returns an error its own client received answers 502, or 500 when it is the handler's own mistake,
 /// a URL that is not one: the status of another API is not passed on as this one's. An error of another shape goes up
 /// into a handler's `quoll::Error` with `?`, which keeps its status, its message and its body, and leaves its detail.
+///
+/// An error is `Clone` when its shape is. A clone shares the sources of the error, so that the readers of one load of
+/// a cache each get the error it gave.
+#[derive(Clone)]
 pub struct Error<E = Problem>(pub(crate) Box<Inner<E>>);
 
 /// What an error holds, boxed, so that an error is one pointer wide.
+#[derive(Clone)]
 pub(crate) struct Inner<E> {
     pub(crate) repr: Repr<E>,
     /// The headers given, and those of an answer received with no `answer` to hold them: an answer's are in it alone.
@@ -89,7 +97,8 @@ pub(crate) struct Inner<E> {
     refused: Option<String>,
 }
 
-/// What an error holds, which the server reads to answer it.
+/// What an error holds, which the server reads to answer it. Its sources are shared by the clones of the error.
+#[derive(Clone)]
 pub(crate) enum Repr<E> {
     /// A status and a detail, both sent, with the problem's `type`, `about:blank` when it has none, and its
     /// extension members.
@@ -100,7 +109,7 @@ pub(crate) enum Repr<E> {
         members: serde_json::Map<String, serde_json::Value>,
     },
     /// A failure of the server's own: a 500, whose source is logged, never sent.
-    Internal(Box<dyn StdError + Send + Sync>),
+    Internal(Arc<dyn StdError + Send + Sync>),
     /// What another API answered: its status, the answer with its detail when the body is an `E`, its body as it
     /// came, none for an error a fake builds, and its message, which the detail gives. A handler returning it answers
     /// 502, so that the other API's status is not passed on as this one's.
@@ -116,7 +125,7 @@ pub(crate) enum Repr<E> {
     Failed {
         kind: ErrorKind,
         message: String,
-        source: Option<Box<dyn StdError + Send + Sync>>,
+        source: Option<Arc<dyn StdError + Send + Sync>>,
     },
 }
 
@@ -168,7 +177,7 @@ impl Error {
         #[cfg(feature = "client")]
         let error = client::without_query(error);
 
-        Self::of(Repr::Internal(error))
+        Self::of(Repr::Internal(Arc::from(error)))
     }
 
     /// The error, as an error of the shape `F`: an error of a status, with its `type` and its members, an internal one
@@ -275,7 +284,7 @@ impl<E> Error<E> {
         Self::of(Repr::Failed {
             kind,
             message: message.into(),
-            source,
+            source: source.map(Arc::from),
         })
     }
 

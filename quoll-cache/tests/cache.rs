@@ -1,0 +1,821 @@
+//! The rules of a cache, each on paused time: the clock moves only when every task waits.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use quoll_cache::{Cache, Expiry, Policy, Tags};
+use tokio::sync::watch;
+use tokio::time::{Instant, advance, sleep, timeout};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// What a test loads from: a version that the test changes, read when a load starts, as a database is, then returned
+/// after `delay`.
+struct Source {
+    version: AtomicU64,
+    started: watch::Sender<u64>,
+    ended: watch::Sender<u64>,
+    delay: Duration,
+    fail: AtomicBool,
+    panic: AtomicBool,
+}
+
+impl Source {
+    fn new(delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            version: AtomicU64::new(1),
+            started: watch::Sender::new(0),
+            ended: watch::Sender::new(0),
+            delay,
+            fail: AtomicBool::new(false),
+            panic: AtomicBool::new(false),
+        })
+    }
+
+    fn change(&self) {
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn loads(&self) -> u64 {
+        *self.started.borrow()
+    }
+
+    /// Waits until `n` loads have started.
+    async fn started(&self, n: u64) {
+        let mut started = self.started.subscribe();
+
+        started
+            .wait_for(|count| *count >= n)
+            .await
+            .expect("the source lives");
+    }
+
+    /// Waits until `n` loads have ended. The cache keeps what the load gave before this test's task runs again: a test
+    /// runs on one thread, and the load's task keeps it in the poll its loader returns in.
+    async fn ended(&self, n: u64) {
+        let mut ended = self.ended.subscribe();
+
+        ended
+            .wait_for(|count| *count >= n)
+            .await
+            .expect("the source lives");
+    }
+
+    async fn load(self: Arc<Self>) -> Result<u64, String> {
+        let version = self.version.load(Ordering::SeqCst);
+
+        self.started.send_modify(|count| *count += 1);
+        sleep(self.delay).await;
+        self.ended.send_modify(|count| *count += 1);
+        if self.panic.swap(false, Ordering::SeqCst) {
+            panic!("the source broke");
+        }
+
+        if self.fail.load(Ordering::SeqCst) {
+            return Err("the source is down".to_owned());
+        }
+
+        Ok(version)
+    }
+}
+
+/// One value, loaded from `source`, kept by `policy`.
+fn cached(policy: Policy, source: &Arc<Source>) -> Cache<u64> {
+    Cache::builder()
+        .source(source)
+        .expire_after(policy)
+        .build(|source: Arc<Source>, _| source.load())
+}
+
+/// A value per key, the key itself once `source` has loaded.
+fn keyed(policy: Policy, source: &Arc<Source>) -> Cache<u32, u32> {
+    Cache::builder()
+        .source(source)
+        .expire_after(policy)
+        .build(|source: Arc<Source>, key: u32| async move { source.load().await.map(|_| key) })
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_loads_before_the_first_read() {
+    let source = Source::new(Duration::ZERO);
+    let value = cached(Policy::fresh(10 * SECOND), &source);
+
+    sleep(60 * SECOND).await;
+    assert_eq!(source.loads(), 0);
+    assert_eq!(value.get().await.ok(), Some(1));
+    assert_eq!(source.loads(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fresh_value_is_read_without_a_load_and_an_expired_one_waits() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.change();
+    advance(9 * SECOND).await;
+    assert_eq!(value.get().await.ok(), Some(1));
+    assert_eq!(source.loads(), 1);
+
+    advance(SECOND).await;
+
+    let asked = Instant::now();
+
+    assert_eq!(value.get().await.ok(), Some(2), "expired: the read waits");
+    assert_eq!(asked.elapsed(), SECOND);
+    assert_eq!(source.loads(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_policy_a_value_is_kept_until_it_is_invalidated() {
+    let source = Source::new(Duration::ZERO);
+    let value: Cache<u64> = Cache::builder()
+        .source(&source)
+        .build(|source: Arc<Source>, _| source.load());
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.change();
+    sleep(Duration::from_secs(365 * 24 * 3600)).await;
+    assert_eq!(value.get().await.ok(), Some(1));
+
+    value.invalidate();
+    assert_eq!(value.get().await.ok(), Some(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_value_is_read_at_once_while_it_reloads() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND).stale(60 * SECOND), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.change();
+    advance(30 * SECOND).await;
+
+    let asked = Instant::now();
+
+    assert_eq!(value.get().await.ok(), Some(1), "stale: read at once");
+    assert_eq!(asked.elapsed(), Duration::ZERO);
+    assert_eq!(value.get().await.ok(), Some(1), "one reload for both reads");
+    source.ended(2).await;
+    assert_eq!(value.get().await.ok(), Some(2));
+    assert_eq!(source.loads(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn readers_of_one_key_share_one_load() {
+    let source = Source::new(SECOND);
+    let squares: Cache<u32, u32> = Cache::builder()
+        .source(&source)
+        .expire_after(Policy::fresh(10 * SECOND))
+        .build(|source: Arc<Source>, n: u32| async move { source.load().await.map(|_| n * n) });
+
+    let reads = (0..10).map(|_| squares.get(3));
+    let values = futures_util::future::join_all(reads).await;
+
+    assert!(values.iter().all(|value| value.as_ref().ok() == Some(&9)));
+    assert_eq!(source.loads(), 1);
+    assert_eq!(
+        squares.get(4).await.ok(),
+        Some(16),
+        "another key, another load"
+    );
+    assert_eq!(source.loads(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_that_leaves_stops_nothing() {
+    let source = Source::new(10 * SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+
+    let left = timeout(SECOND, value.get()).await;
+
+    assert!(left.is_err(), "the reader gave up");
+    source.ended(1).await;
+    assert_eq!(value.get().await.ok(), Some(1), "kept by the load it left");
+    assert_eq!(source.loads(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn coalescing_alone_is_a_fresh_of_zero() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(Duration::ZERO), &source);
+
+    let (first, second) = tokio::join!(value.get(), value.get());
+
+    assert_eq!((first.ok(), second.ok()), (Some(1), Some(1)));
+    assert_eq!(source.loads(), 1);
+    assert_eq!(value.get().await.ok(), Some(1));
+    assert_eq!(source.loads(), 2, "nothing kept once the load ended");
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_load_is_given_its_own_clone_of_the_source() {
+    let clones = Arc::new(AtomicU64::new(0));
+    let value: Cache<usize> = Cache::builder()
+        .source(&clones)
+        .expire_after(Policy::fresh(Duration::ZERO))
+        .build(
+            |clones: Arc<AtomicU64>, _| async move { Ok::<_, String>(Arc::strong_count(&clones)) },
+        );
+
+    let (first, second) = (value.get().await.unwrap(), value.get().await.unwrap());
+
+    assert!(
+        first >= 3 && first == second,
+        "the caller's, the cache's, and the load's: {first}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_builder_is_left_as_it_was_by_each_method() {
+    let source = Source::new(Duration::ZERO);
+    let unbounded = Cache::builder()
+        .source(&source)
+        .expire_after(Policy::fresh(60 * SECOND));
+    let bounded = unbounded.max_capacity(1);
+    let load = |source: Arc<Source>, key: u32| async move { source.load().await.map(|_| key) };
+    let one_key: Cache<u32, u32> = bounded.build(load);
+    let many: Cache<u32, u32> = unbounded.build(load);
+
+    for cache in [&one_key, &many] {
+        cache.get(1).await.unwrap();
+        cache.get(2).await.unwrap();
+        cache.get(1).await.unwrap();
+    }
+
+    assert_eq!(
+        source.loads(),
+        3 + 2,
+        "1 evicted by 2 from the bounded cache alone"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warm_value_reloads_with_no_reader() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND).warm(), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.change();
+    source.started(2).await;
+
+    let reload = Instant::now();
+
+    source.started(4).await;
+    assert_eq!(reload.elapsed(), 22 * SECOND, "10 s after each load ends");
+    assert_eq!(
+        value.get().await.ok(),
+        Some(2),
+        "never stale, never waited for"
+    );
+
+    drop(value);
+    sleep(60 * SECOND).await;
+    assert_eq!(source.loads(), 4, "dropped: no more loads");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warm_value_that_fails_is_tried_again_fresh_after() {
+    let source = Source::new(SECOND);
+    let value = cached(
+        Policy::fresh(10 * SECOND).stale(Duration::MAX).warm(),
+        &source,
+    );
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.fail.store(true, Ordering::SeqCst);
+    source.change();
+    sleep(100 * SECOND).await;
+
+    let loads = source.loads();
+
+    assert!(
+        (9..=10).contains(&loads),
+        "one try per 11 s, no loop: {loads}"
+    );
+    assert_eq!(
+        value.get().await.ok(),
+        Some(1),
+        "stale for ever: the last value stays"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_invalidated_key_stops_its_warm_reloads() {
+    let source = Source::new(SECOND);
+    let cache = keyed(Policy::fresh(10 * SECOND).warm(), &source);
+
+    assert_eq!(cache.get(1).await.ok(), Some(1));
+    source.started(2).await;
+    cache.invalidate(&1);
+    sleep(60 * SECOND).await;
+    assert_eq!(source.loads(), 2);
+
+    let asked = Instant::now();
+
+    cache.get(1).await.unwrap();
+    assert_eq!(asked.elapsed(), SECOND, "the next read waits for a load");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_gives_the_value_loaded_after_it() {
+    let source = Source::new(5 * SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+
+    let first = value.get();
+    tokio::pin!(first);
+    // The first load starts, reading version 1, then the source changes while it runs.
+    tokio::select! {
+        biased;
+        _ = &mut first => unreachable!("it loads for 5 s"),
+        () = source.started(1) => {}
+    }
+    source.change();
+
+    let refreshed = value.refresh();
+
+    assert_eq!(first.await.ok(), Some(1));
+    assert_eq!(
+        refreshed.await.ok(),
+        Some(2),
+        "a load that started after the event"
+    );
+    assert_eq!(value.get().await.ok(), Some(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_lets_readers_read_the_kept_value_meanwhile() {
+    let source = Source::new(5 * SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.change();
+
+    let refreshed = value.refresh();
+    let asked = Instant::now();
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    assert_eq!(asked.elapsed(), Duration::ZERO);
+    assert_eq!(refreshed.await.ok(), Some(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_refresh_loads_all_the_same() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.change();
+    drop(value.refresh());
+    source.ended(2).await;
+    assert_eq!(value.get().await.ok(), Some(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_of_a_key_not_kept_loads_it() {
+    let source = Source::new(SECOND);
+    let cache = keyed(Policy::fresh(60 * SECOND), &source);
+
+    assert_eq!(cache.refresh(7).await.ok(), Some(7));
+    assert_eq!(cache.get(7).await.ok(), Some(7));
+    assert_eq!(source.loads(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_refreshes_during_a_load_share_one_load_after_it() {
+    let source = Source::new(5 * SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    let running = value.refresh();
+    source.started(2).await;
+
+    let burst: Vec<_> = (0..10)
+        .map(|_| {
+            source.change();
+            value.refresh()
+        })
+        .collect();
+
+    assert_eq!(running.await.ok(), Some(1));
+    for refreshed in burst {
+        assert_eq!(refreshed.await.ok(), Some(11));
+    }
+
+    assert_eq!(
+        source.loads(),
+        3,
+        "the first, the running one, and one for the burst"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_events_of_a_burst_gather_into_one_load() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    for _ in 0..10 {
+        source.change();
+        value.refresh_after(SECOND / 4);
+        advance(SECOND / 100).await;
+    }
+
+    source.ended(2).await;
+    assert_eq!(value.get().await.ok(), Some(11), "loaded after the burst");
+    assert_eq!(source.loads(), 2, "one load for the ten events");
+
+    let awaited = value.refresh();
+
+    value.refresh_after(SECOND / 4);
+    assert_eq!(
+        awaited.await.ok(),
+        Some(11),
+        "a refresh waits for no window"
+    );
+    source.ended(4).await;
+    assert_eq!(source.loads(), 4, "and the window gives its own load");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_invalidated_during_its_window_is_not_loaded() {
+    let source = Source::new(SECOND);
+    let cache = keyed(Policy::fresh(60 * SECOND), &source);
+
+    assert_eq!(cache.get(1).await.ok(), Some(1));
+    cache.refresh_after(1, SECOND);
+    cache.invalidate(&1);
+    sleep(10 * SECOND).await;
+    assert_eq!(source.loads(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_give_each_value_that_differs_from_the_one_before() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND).warm(), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    let mut changes = value.changes();
+
+    source.ended(2).await;
+    source.change();
+    source.ended(3).await;
+    assert_eq!(
+        changes.next().await,
+        Some(2),
+        "the warm reload that kept 1 again told nothing"
+    );
+
+    let told = timeout(60 * SECOND, changes.next()).await;
+
+    assert!(told.is_err(), "the next reloads keep 2: nothing told");
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_give_the_latest_value_only() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+    let mut changes = value.changes();
+
+    for _ in 0..3 {
+        source.change();
+        value.refresh().await.unwrap();
+    }
+
+    assert_eq!(changes.next().await, Some(4), "2 and 3 came and went");
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_end_once_the_value_is_invalidated_or_the_cache_dropped() {
+    let source = Source::new(SECOND);
+    let cache = keyed(Policy::fresh(60 * SECOND), &source);
+
+    cache.get(1).await.unwrap();
+    cache.get(2).await.unwrap();
+
+    let mut invalidated = cache.changes(1);
+    let mut dropped = cache.changes(2);
+
+    cache.invalidate(&1);
+    assert_eq!(invalidated.next().await, None);
+
+    drop(cache);
+    assert_eq!(dropped.next().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_load_running_at_an_invalidation_keeps_nothing() {
+    let source = Source::new(5 * SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+
+    let before = value.refresh();
+
+    source.started(1).await;
+    source.change();
+    value.invalidate();
+    assert_eq!(
+        value.get().await.ok(),
+        Some(2),
+        "a new load, not the one running"
+    );
+    assert_eq!(
+        before.await.ok(),
+        Some(1),
+        "the old load still answers who waited for it"
+    );
+    assert_eq!(value.get().await.ok(), Some(2), "and kept nothing");
+    assert_eq!(source.loads(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalidate_entries_if_and_invalidate_all() {
+    let source = Source::new(Duration::ZERO);
+    let cache = keyed(Policy::fresh(60 * SECOND), &source);
+
+    for key in 1..=4 {
+        cache.get(key).await.unwrap();
+    }
+
+    cache.invalidate_entries_if(|key| key % 2 == 0);
+    for key in 1..=4 {
+        cache.get(key).await.unwrap();
+    }
+
+    assert_eq!(source.loads(), 4 + 2, "2 and 4 loaded again");
+
+    cache.invalidate_all();
+    for key in 1..=4 {
+        cache.get(key).await.unwrap();
+    }
+
+    assert_eq!(source.loads(), 6 + 4);
+}
+
+/// A service the app calls.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Service(&'static str);
+
+#[tokio::test(start_paused = true)]
+async fn tags_invalidate_a_tag_across_caches() {
+    let source = Source::new(Duration::ZERO);
+    let tags = Tags::new();
+    let calls = Cache::builder()
+        .source(&source)
+        .expire_after(Policy::fresh(60 * SECOND))
+        .tags(&tags);
+    let status: Cache<u64, Service> = calls.build(|source: Arc<Source>, _| source.load());
+    let pages: Cache<u64, (Service, u32)> = calls.build(|source: Arc<Source>, _| source.load());
+    let (forgejo, gitea) = (Service("forgejo"), Service("gitea"));
+
+    status.get(forgejo.clone()).await.unwrap();
+    status.get(gitea.clone()).await.unwrap();
+    pages.get((forgejo.clone(), 1)).await.unwrap();
+    pages.get((gitea.clone(), 1)).await.unwrap();
+    assert_eq!(source.loads(), 4);
+
+    tags.invalidate(&forgejo);
+    status.get(forgejo.clone()).await.unwrap();
+    status.get(gitea.clone()).await.unwrap();
+    pages.get((forgejo.clone(), 1)).await.unwrap();
+    pages.get((gitea.clone(), 1)).await.unwrap();
+    assert_eq!(
+        source.loads(),
+        6,
+        "forgejo's keys loaded again in both caches"
+    );
+
+    tags.invalidate_where(|service| service.0.starts_with('g'));
+    status.get(gitea.clone()).await.unwrap();
+    pages.get((gitea, 1)).await.unwrap();
+    assert_eq!(source.loads(), 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tags_hold_no_cache_alive() {
+    let source = Source::new(Duration::ZERO);
+    let tags = Tags::new();
+    let calls = Cache::builder().source(&source).tags(&tags);
+
+    for _ in 0..3 {
+        let status: Cache<u64, Service> = calls.build(|source: Arc<Source>, _| source.load());
+
+        status.get(Service("forgejo")).await.unwrap();
+    }
+
+    drop(calls);
+    tags.invalidate(&Service("forgejo"));
+    assert_eq!(
+        Arc::strong_count(&source),
+        1,
+        "the dropped caches let their source go"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_load_goes_to_its_readers_and_is_not_kept() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+
+    source.fail.store(true, Ordering::SeqCst);
+
+    let (first, second) = tokio::join!(value.get(), value.get());
+
+    assert_eq!(first.unwrap_err().to_string(), "the source is down");
+    assert_eq!(
+        second.unwrap_err().to_string(),
+        "the source is down",
+        "one load, its error to both"
+    );
+    assert_eq!(source.loads(), 1);
+
+    source.fail.store(false, Ordering::SeqCst);
+    assert_eq!(value.get().await.ok(), Some(1), "the next read loads again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_reload_keeps_the_stale_value() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND).stale(60 * SECOND), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.fail.store(true, Ordering::SeqCst);
+    advance(20 * SECOND).await;
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.ended(2).await;
+    assert_eq!(
+        value.get().await.ok(),
+        Some(1),
+        "the reload failed: the stale value stays"
+    );
+    source.started(3).await;
+
+    advance(60 * SECOND).await;
+    assert_eq!(
+        value.get().await.unwrap_err().to_string(),
+        "the source is down",
+        "expired"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_error_gives_back_the_loaders_error() {
+    let value: Cache<u64> = Cache::builder()
+        .build(|(), _| async { Err::<u64, _>(std::io::Error::other("no config file")) });
+    let error = value.get().await.unwrap_err();
+
+    assert_eq!(error.to_string(), "no config file");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::Other)
+    );
+    assert!(!error.is_panic());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_load_that_panics_is_an_error_and_leaves_the_kept_value() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND).stale(60 * SECOND), &source);
+
+    source.panic.store(true, Ordering::SeqCst);
+    assert!(
+        value.get().await.unwrap_err().is_panic(),
+        "the readers get the panic"
+    );
+    assert_eq!(value.get().await.ok(), Some(1), "the next read loads again");
+
+    source.panic.store(true, Ordering::SeqCst);
+    source.change();
+    assert!(value.refresh().await.unwrap_err().is_panic());
+    assert_eq!(value.get().await.ok(), Some(1), "the kept value stays");
+}
+
+/// The policy of each city, from the app's config.
+struct Minutes(HashMap<u32, u64>);
+
+impl Expiry<u32, u32> for Minutes {
+    fn policy(&self, city: &u32, _: &u32) -> Policy {
+        let minutes = self.0.get(city).copied().unwrap_or(10);
+
+        Policy::fresh(Duration::from_secs(60 * minutes))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expiry_gives_each_key_its_policy() {
+    let source = Source::new(Duration::ZERO);
+    let cache: Cache<u32, u32> = Cache::builder()
+        .source(&source)
+        .expire_after(Minutes(HashMap::from([(1, 1)])))
+        .build(|source: Arc<Source>, key| async move { source.load().await.map(|_| key) });
+
+    cache.get(1).await.unwrap();
+    cache.get(2).await.unwrap();
+    advance(2 * 60 * SECOND).await;
+    cache.get(1).await.unwrap();
+    cache.get(2).await.unwrap();
+    assert_eq!(
+        source.loads(),
+        3,
+        "1 expired after a minute, 2 is fresh for 10"
+    );
+}
+
+/// An expiry that panics, once.
+struct Broken(AtomicBool);
+
+impl Expiry<u64> for Broken {
+    fn policy(&self, _: &quoll_cache::One, _: &u64) -> Policy {
+        assert!(!self.0.swap(false, Ordering::SeqCst), "the expiry broke");
+
+        Policy::fresh(60 * SECOND)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expiry_that_panics_is_an_error_and_leaves_nothing_stuck() {
+    let source = Source::new(SECOND);
+    let value: Cache<u64> = Cache::builder()
+        .source(&source)
+        .expire_after(Broken(AtomicBool::new(true)))
+        .build(|source: Arc<Source>, _| source.load());
+
+    assert!(value.get().await.unwrap_err().is_panic());
+    assert_eq!(value.get().await.ok(), Some(1), "the next read loads again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_key_past_the_capacity_evicts_the_least_recently_read() {
+    let source = Source::new(Duration::ZERO);
+    let cache: Cache<u32, u32> = Cache::builder()
+        .source(&source)
+        .expire_after(Policy::fresh(60 * SECOND))
+        .max_capacity(2)
+        .build(|source: Arc<Source>, key| async move { source.load().await.map(|_| key) });
+
+    cache.get(1).await.unwrap();
+    cache.get(2).await.unwrap();
+    cache.get(1).await.unwrap();
+    cache.get(3).await.unwrap();
+    assert_eq!(source.loads(), 3);
+
+    cache.get(1).await.unwrap();
+    assert_eq!(source.loads(), 3, "1 was read last: kept");
+    cache.get(2).await.unwrap();
+    assert_eq!(source.loads(), 4, "2 was evicted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_evicted_key_stops_its_warm_reloads() {
+    let source = Source::new(Duration::ZERO);
+    let cache: Cache<u32, u32> = Cache::builder()
+        .source(&source)
+        .expire_after(Policy::fresh(10 * SECOND).warm())
+        .max_capacity(1)
+        .build(|source: Arc<Source>, key| async move { source.load().await.map(|_| key) });
+
+    cache.get(1).await.unwrap();
+    cache.get(2).await.unwrap();
+    sleep(35 * SECOND).await;
+    assert_eq!(source.loads(), 2 + 3, "2 alone reloads, every 10 s");
+}
+
+/// An informer: loaded at the start, refreshed at each event, warm as the net for an event lost.
+#[tokio::test(start_paused = true)]
+async fn an_informer() {
+    let source = Source::new(SECOND);
+    let containers = cached(
+        Policy::fresh(600 * SECOND).stale(Duration::MAX).warm(),
+        &source,
+    );
+    let (events, mut received) = tokio::sync::mpsc::channel::<()>(16);
+
+    // Loaded at the start: the server answers once it holds the list.
+    assert_eq!(containers.refresh().await.ok(), Some(1));
+
+    let watched = containers.clone();
+
+    tokio::spawn(async move {
+        while received.recv().await.is_some() {
+            drop(watched.refresh());
+        }
+    });
+
+    source.change();
+    events.send(()).await.unwrap();
+    source.ended(2).await;
+    assert_eq!(
+        containers.get().await.ok(),
+        Some(2),
+        "refreshed by the event"
+    );
+
+    // An event lost: the warm reload sees the change within `fresh`.
+    source.change();
+    sleep(602 * SECOND).await;
+    assert_eq!(containers.get().await.ok(), Some(3));
+    assert_eq!(source.loads(), 3);
+}

@@ -1198,6 +1198,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lru"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
+
+[[package]]
 name = "lru-slab"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1598,6 +1604,7 @@ dependencies = [
  "jsonschema",
  "percent-encoding",
  "pin-project-lite",
+ "quoll-cache",
  "quoll-macros",
  "reqwest",
  "reqwest-middleware",
@@ -1618,6 +1625,17 @@ dependencies = [
  "trybuild",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "quoll-cache"
+version = "0.12.0"
+dependencies = [
+ "futures-util",
+ "lru",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1648,6 +1666,7 @@ dependencies = [
  "http",
  "notes-api",
  "quoll",
+ "quoll-cache",
  "reqwest",
  "reqwest-middleware",
  "schemars",

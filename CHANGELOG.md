@@ -17,6 +17,11 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.12.0" }
 
 ## [Unreleased]
 
+### Added
+
+- **`quoll-cache`**: values loaded once for every reader, fresh then stale, warm, refreshed by event, with `Tags`;
+  `Cache::builder()`, and `?` into a `quoll::Error`, now `Clone` ([#156](https://github.com/4thlabs/quoll/issues/156)).
+
 ## [0.12.0] - 2026-11-26
 
 ### Changed

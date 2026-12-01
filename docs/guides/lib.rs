@@ -1,5 +1,6 @@
-//! The user guides of quoll, each a Markdown page of this folder, and the README of the repository: their Rust blocks
-//! are compiled and run as the doctests of this crate, so that a guide cannot show code that no longer builds.
+//! The user guides of quoll, each a Markdown page of this folder, the README of the repository, and the spec of
+//! `quoll-cache`: their Rust blocks are compiled and run as the doctests of this crate, so that a guide cannot show
+//! code that no longer builds.
 //!
 //! A block that needs a network is `rust,no_run`, one of tests is `rust,test_harness`, so that its `#[tokio::test]`
 //! functions are compiled and run, and one that shows a mistake is `rust,compile_fail`.
@@ -51,6 +52,10 @@ mod openapi {}
 #[cfg(doctest)]
 #[doc = include_str!("typescript.md")]
 mod typescript {}
+
+#[cfg(doctest)]
+#[doc = include_str!("../cache.md")]
+mod cache {}
 
 /// A contract whose api lists a group of a private module. The api's docs link the group's items, `NotesClient` on
 /// `ApiClient::notes` and `NotesServer` on `Api::router`, and `cargo doc`, whose warnings are errors in CI, checks that

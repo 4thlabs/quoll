@@ -1,0 +1,29 @@
+[package]
+name = "quoll-cache"
+description = "Values kept in memory: loaded once for every reader, fresh then stale, reloaded by time or by event."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The loads boxed, and the panic of a load caught.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# The keys of a cache, least recently read first, out of every public signature.
+lru = { version = "0.19", default-features = false }
+# A load in a task of its own, its readers on a `watch`, and every duration on tokio's clock.
+tokio = { version = "1.50", features = ["rt", "sync", "time"] }
+# The failures that no reader waits for, logged at `WARN`.
+tracing = "0.1"
+
+[dev-dependencies]
+# Readers of one key, run together.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# `test-util` pauses the time of the tests.
+tokio = { version = "1.50", features = ["macros", "rt", "sync", "test-util", "time"] }
+# The `WARN` of a failure no reader waits for, which a test reads.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+[lints]
+workspace = true

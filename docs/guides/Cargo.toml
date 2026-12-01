@@ -18,13 +18,15 @@ anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 futures = "0.3"
 notes-api = { path = "../../examples/notes/api" }
+quoll-cache = { path = "../../quoll-cache" }
 http = "1"
 reqwest = { version = "0.13", default-features = false }
 reqwest-middleware = "0.5"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+# `test-util` pauses the time of the tests of the caching spec.
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
 tracing-subscriber = "0.3"
 
 [lints]

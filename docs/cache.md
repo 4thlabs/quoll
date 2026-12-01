@@ -1,0 +1,442 @@
+# Caching
+
+> [!NOTE]
+> **Validated** by the maintainer on 2026-12-01.
+
+**`quoll-cache`** keeps values on the server: any async call of the app, kept in a `Cache` field of its state. A value
+is loaded once, read by many, and kept by time, by event, or by both. It is a crate of its own, in this repository,
+with no dependency on `quoll`:
+
+```toml
+[dependencies]
+quoll-cache = { git = "https://github.com/4thlabs/quoll", tag = "v0.12.0" }
+```
+
+## The API
+
+```rust,ignore
+// quoll-cache. V: Clone; K: Clone + Eq + Hash; S: Clone; each Send + Sync + 'static.
+pub struct Cache<V, K = One>;                          // Cache<V>: one value; Cache<V, K>: a value per key
+
+impl Cache<()> {
+    pub fn builder() -> CacheBuilder<(), Policy, NoTags>;
+}
+
+impl<S, X, G> CacheBuilder<S, X, G> {                  // each method gives a new builder, and leaves this one
+    pub fn source<T: Clone>(&self, source: &T) -> CacheBuilder<T, X, G>;
+    pub fn expire_after<Y>(&self, expiry: Y) -> CacheBuilder<S, Y, G>;   // a Policy, or an Expiry
+    pub fn max_capacity(&self, keys: usize) -> Self;
+    pub fn tags<T>(&self, tags: &Tags<T>) -> CacheBuilder<S, X, Tags<T>>;
+    pub fn build<V, K>(&self, load: impl Fn(S, K) -> impl Future<Output = Result<V, E>>) -> Cache<V, K>;
+}
+
+impl<V> Cache<V> {                                     // one value
+    pub async fn get(&self) -> Result<V, Error>;
+    pub fn refresh(&self) -> Refresh<V>;               // await it for the value loaded after the call
+    pub fn refresh_after(&self, window: Duration);
+    pub fn changes(&self) -> Changes<V>;               // V: PartialEq
+    pub fn invalidate(&self);
+}
+
+impl<V, K: Key> Cache<V, K> {                          // a value per key
+    pub async fn get(&self, key: K) -> Result<V, Error>;
+    pub fn refresh(&self, key: K) -> Refresh<V>;
+    pub fn refresh_after(&self, key: K, window: Duration);
+    pub fn changes(&self, key: K) -> Changes<V>;
+    pub fn invalidate(&self, key: &K);
+    pub fn invalidate_entries_if(&self, predicate: impl Fn(&K) -> bool);
+    pub fn invalidate_all(&self);
+}
+
+pub struct Policy;                                     // Copy; each constructor is a const fn
+impl Policy {
+    pub const fn fresh(fresh: Duration) -> Self;
+    pub const fn stale(self, stale: Duration) -> Self;
+    pub const fn warm(self) -> Self;
+}
+pub trait Expiry<V, K = One> { fn policy(&self, key: &K, value: &V) -> Policy; }   // Policy implements it
+
+pub struct Tags<T>;                                    // invalidate(&tag), invalidate_where(predicate)
+pub trait Tagged<T> { fn tag(&self) -> &T; }           // for T, and for (T, A)
+pub struct Refresh<V>;                                 // IntoFuture<Output = Result<V, Error>>
+pub struct Changes<V>;                                 // async fn next(&mut self) -> Option<V>
+pub struct Error;                                      // Clone; downcast_ref::<E>(), is_panic()
+```
+
+`One`, `Key`, `Shape`, `Join` and `NoTags` appear in the signatures. An app never writes them.
+
+## A cache
+
+- `Cache::builder()` gives a builder. `build(load)` makes a cache from it.
+- A builder makes as many caches as asked. Each method gives a new builder and leaves the old one as it is, so the
+  settings shared by several caches are written once.
+- `Cache<V>` keeps one value. `Cache<V, K>` keeps a value per key.
+- The load is an async closure. It is given the source and the key, and gives `Result<V, E>`. `E` is any error type,
+  or a `String`.
+- A single value's load ignores its key: `|source, _|`.
+- `source(&client)` gives each load its own clone of `client`. Without it, the source is `()`.
+- Nothing loads when the cache is built. The first read loads the value and waits for it.
+- A read gives a clone of the value. A value that is costly to clone may be an `Arc`.
+- A clone of a `Cache` is a handle on the same values.
+
+```rust
+use std::time::Duration;
+
+use quoll_cache::{Cache, Policy};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), quoll_cache::Error> {
+    let minute = Cache::builder().expire_after(Policy::fresh(Duration::from_secs(60)));
+    let config: Cache<String> =
+        minute.build(|(), _| async { Ok::<_, String>("debug = false".to_owned()) });
+    let lengths: Cache<usize, String> =
+        minute.build(|(), word: String| async move { Ok::<_, String>(word.len()) });
+
+    assert_eq!(config.get().await?, "debug = false");
+    assert_eq!(lengths.get("quoll".to_owned()).await?, 5);
+    Ok(())
+}
+```
+
+## The policy
+
+A `Policy` says how long a value is used once it is loaded.
+
+- **`fresh(d)`**: for `d` after its load ends, a read gets the value as it is.
+- **`.stale(s)`**: for `s` after that, a read still gets it at once, and starts a reload in the background. Past
+  both, the value is expired: a read waits for a new load. `stale` is zero by default. `Duration::MAX` keeps the value
+  for ever.
+- **`.warm()`**: the value is reloaded `fresh` after each load ends, with no reader, from its first load on.
+- A `fresh` of zero keeps nothing: only the readers that come during a load share it.
+- `warm()` needs a `fresh` above zero. It panics otherwise, and does not compile in a `const`.
+
+`expire_after` takes one `Policy` for every value of the cache. A builder without it keeps its values until they are
+invalidated or evicted.
+
+```rust
+use std::time::Duration;
+
+use quoll_cache::Policy;
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// A time to live.
+const TTL: Policy = Policy::fresh(MINUTE);
+/// Stale-while-revalidate.
+const SWR: Policy = Policy::fresh(MINUTE).stale(Duration::from_secs(600));
+/// Refresh-ahead.
+const AHEAD: Policy = Policy::fresh(MINUTE).warm();
+/// An informer: loaded at the start, reloaded at each event, and every 10 minutes as the net for a lost event.
+const INFORMER: Policy = Policy::fresh(Duration::from_secs(600)).stale(Duration::MAX).warm();
+/// Coalescing alone.
+const COALESCE: Policy = Policy::fresh(Duration::ZERO);
+
+fn main() {
+    let _ = (TTL, SWR, AHEAD, INFORMER, COALESCE);
+}
+```
+
+### A policy per value
+
+`expire_after` also takes an `Expiry`, which gives each value its policy from its key and the value itself. A
+`Policy` is an `Expiry` that gives itself. The cache asks the `Expiry` each time a value is loaded, and that policy
+holds for that value. A duration that the app's config gives per key goes there.
+
+```rust
+use std::collections::HashMap;
+use std::time::Duration;
+
+use quoll_cache::{Cache, Expiry, Policy};
+
+/// The minutes each city's temperature is fresh for, from the app's config.
+struct Minutes(HashMap<String, u64>);
+
+impl Expiry<u32, String> for Minutes {
+    fn policy(&self, city: &String, _: &u32) -> Policy {
+        let minutes = self.0.get(city).copied().unwrap_or(10);
+
+        Policy::fresh(Duration::from_secs(60 * minutes))
+    }
+}
+
+fn main() {
+    let minutes = Minutes(HashMap::from([("paris".to_owned(), 1)]));
+    let temperatures: Cache<u32, String> = Cache::builder()
+        .expire_after(minutes)
+        .build(|(), _city| async { Ok::<_, String>(21) });
+    let _ = temperatures;
+}
+```
+
+## Reads
+
+- `get` gives the value: at once while it is fresh or stale, else once a load ends.
+- A value has at most one load running. The readers that come during it wait for it, and share what it gives.
+- A load runs in a task of its own. A reader that leaves stops nothing: the load ends, and what it loads is kept.
+- `get` and the loads run in a tokio runtime.
+
+## Events
+
+- **`refresh()`** says "this changed". A load starts now, or once the running one ends, as that one may have read
+  before the change. Readers get the kept value meanwhile.
+- **Awaited**, the `Refresh` gives the value of a load that started after the call, or that load's error. Dropped,
+  the load runs all the same.
+- The refreshes that come while a load runs share one load after it: a burst of events is one more load.
+- `refresh` of a key that is not kept loads it.
+- **`refresh_after(window)`** starts a load once `window` has passed. The `refresh_after` calls that come meanwhile
+  join it, so the events of a burst give one load. A `refresh` is not delayed by a window. A key invalidated during
+  the window is not loaded.
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use quoll_cache::{Cache, Policy};
+
+/// The client of a daemon, cheap to clone.
+#[derive(Clone, Default)]
+struct Daemon {
+    running: Arc<AtomicU32>,
+}
+
+impl Daemon {
+    async fn containers(&self) -> Result<u32, std::io::Error> {
+        Ok(self.running.load(Ordering::SeqCst))
+    }
+}
+
+const CONTAINERS: Policy = Policy::fresh(Duration::from_secs(60))
+    .stale(Duration::from_secs(120))
+    .warm();
+
+/// How long the events of one burst gather before one reload.
+const BURST: Duration = Duration::from_millis(250);
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), quoll_cache::Error> {
+    let daemon = Daemon::default();
+    let containers: Cache<u32> = Cache::builder()
+        .source(&daemon)
+        .expire_after(CONTAINERS)
+        .build(|daemon, _| async move { daemon.containers().await });
+
+    // Loaded at the start, and warm from then on.
+    containers.refresh().await?;
+
+    // An event of the daemon: one reload once its burst is over.
+    containers.refresh_after(BURST);
+
+    // After a command of the server's: the value loaded since.
+    daemon.running.store(3, Ordering::SeqCst);
+    assert_eq!(containers.refresh().await?, 3);
+    Ok(())
+}
+```
+
+## Changes
+
+- `changes()` follows a value. Its `next()` gives each value a load keeps from then on, when it differs from the one
+  before it, by `PartialEq`.
+- It gives the latest value. One that came and went while nothing waited is not seen.
+- `next()` gives `None` once the value is gone: the cache dropped, or the value invalidated or evicted.
+- The values are compared only where `changes()` is called: `PartialEq` is needed there alone.
+
+```rust
+use quoll_cache::Cache;
+
+fn follow(containers: &Cache<Vec<String>>) {
+    let mut changes = containers.changes();
+
+    tokio::spawn(async move {
+        while let Some(names) = changes.next().await {
+            println!("the containers changed: {names:?}");
+        }
+    });
+}
+
+fn main() {
+    let _ = follow;
+}
+```
+
+## Invalidation
+
+- `invalidate()`, or `invalidate(&key)`, drops a value and its warm reloads. The next read waits for a new load.
+- A load running at an invalidation still answers its readers, and keeps nothing.
+- `invalidate_entries_if(predicate)` invalidates each key for which `predicate` is true. `invalidate_all()`
+  invalidates every key.
+
+### Tags
+
+- `Tags<T>` invalidate keys across caches: the keys of a service, a user or a tenant.
+- `builder.tags(&tags)` makes each cache of the builder join them. The key of such a cache is its tag `T` alone, or
+  a pair of its tag and the call's own arguments.
+- `tags.invalidate(&tag)` invalidates the keys of `tag` in every cache that joined. `tags.invalidate_where(predicate)`
+  does so for each tag the predicate holds.
+
+```rust
+use std::time::Duration;
+
+use quoll_cache::{Cache, Policy, Tags};
+
+/// A service the app calls.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Service(&'static str);
+
+fn main() {
+    let tags = Tags::new();
+    let calls = Cache::builder()
+        .expire_after(Policy::fresh(Duration::from_secs(60)))
+        .tags(&tags);
+    let status: Cache<String, Service> = calls.build(|(), service: Service| async move {
+        Ok::<_, String>(format!("{} is up", service.0))
+    });
+    let pages: Cache<String, (Service, u32)> =
+        calls.build(|(), (service, page): (Service, u32)| async move {
+            Ok::<_, String>(format!("page {page} of {}", service.0))
+        });
+
+    // Both caches forget Forgejo's keys.
+    tags.invalidate(&Service("forgejo"));
+    let _ = (status, pages);
+}
+```
+
+## Errors and panics
+
+- A load that fails gives its error to the readers that wait for it, as a `quoll_cache::Error`. Every reader of that
+  load gets a clone of it.
+- The `Error` shows as the loader's error, keeps its `source()`, and gives it back by `downcast_ref::<E>()`.
+- Nothing is kept of a failed load: the next read loads again.
+- A reload that fails leaves the value it would have replaced, while that value is stale.
+- A failure that no reader waits for is logged at `WARN`, through `tracing`: a stale reload, a warm one, or a refresh
+  nobody awaits.
+- A warm value whose reload fails is tried again `fresh` after. There is no other backoff.
+- A load that panics gives each reader that waits for it an `Error` whose `is_panic()` is true. The kept value stays,
+  and the next read loads again.
+- In a quoll handler, `?` turns an `Error` into a `quoll::Error`: the one the load gave, when it was one, else a 502.
+
+```rust
+use quoll_cache::Cache;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let config: Cache<String> = Cache::builder()
+        .build(|(), _| async { Err::<String, _>(std::io::Error::other("no config file")) });
+    let error = config.get().await.unwrap_err();
+
+    assert_eq!(error.to_string(), "no config file");
+    assert!(error.downcast_ref::<std::io::Error>().is_some());
+    assert!(!error.is_panic());
+}
+```
+
+## Capacity
+
+- A cache holds 10 000 keys at most. `max_capacity(n)` sets another bound.
+- A new key past the bound evicts the key least recently read, with its value and its warm reloads.
+- The bound counts keys, not bytes.
+
+## Tests
+
+- Durations run on tokio's clock. A test with `#[tokio::test(start_paused = true)]` moves it with `advance` or
+  `sleep`, and nothing else moves it.
+- Each test builds its own caches, so nothing is shared between tests.
+
+```rust,test_harness
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use quoll_cache::{Cache, Policy};
+use tokio::time::advance;
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_value_is_read_at_once_while_it_reloads() {
+    let loads = Arc::new(AtomicU32::new(0));
+    let value: Cache<u32> = Cache::builder()
+        .source(&loads)
+        .expire_after(Policy::fresh(Duration::from_secs(10)).stale(Duration::from_secs(60)))
+        .build(|loads, _| async move { Ok::<_, String>(loads.fetch_add(1, Ordering::SeqCst)) });
+
+    assert_eq!(value.get().await.unwrap(), 0);
+    advance(Duration::from_secs(20)).await;
+    assert_eq!(value.get().await.unwrap(), 0, "stale: read at once");
+}
+```
+
+## In a quoll app
+
+A service holds its state in its fields: a cache is one more field. Its load is given the app's client, as the
+source. A test builds its own app, so its own caches.
+
+```rust
+use std::time::Duration;
+
+use quoll::{Response, Result};
+use quoll_cache::{Cache, Policy};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Forecast {
+    pub city: String,
+    pub celsius: i32,
+}
+
+quoll::api! {
+    #[client(none)]
+    pub api Weather = "/api";
+
+    pub group Forecasts {
+        GET "/forecast/{city}" => forecast(city: String) -> Forecast;
+    }
+}
+
+/// The client of the weather service the app calls.
+#[derive(Clone)]
+pub struct Sky;
+
+impl Sky {
+    async fn today(&self, city: &str) -> Result<Forecast> {
+        Ok(Forecast {
+            city: city.to_owned(),
+            celsius: 21,
+        })
+    }
+}
+
+pub struct App {
+    forecasts: Cache<Forecast, String>,
+}
+
+impl App {
+    pub fn new(sky: Sky) -> Self {
+        let ten_minutes = Policy::fresh(Duration::from_secs(600)).stale(Duration::from_secs(3600));
+
+        Self {
+            forecasts: Cache::builder()
+                .source(&sky)
+                .expire_after(ten_minutes)
+                .build(|sky, city: String| async move { sky.today(&city).await }),
+        }
+    }
+}
+
+impl ForecastsServer for App {
+    async fn forecast(&self, city: String) -> Result<Response<Forecast>> {
+        Ok(Response::new(self.forecasts.get(city).await?))
+    }
+}
+
+fn main() {
+    let _ = App::new(Sky);
+}
+```
+
+## What quoll changes
+
+- The feature `server` depends on `quoll-cache`.
+- `quoll::Error` is `Clone`, its sources in an `Arc`, as the readers of one load share its error.
+- `From<quoll_cache::Error> for quoll::Error`: the error the load gave, when it was a `quoll::Error`, else a 502.

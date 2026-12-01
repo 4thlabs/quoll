@@ -2,7 +2,7 @@
 # The REST contract
 
 > [!NOTE]
-> **Validated** by the maintainer on 2026-11-26.
+> **Validated** by the maintainer on 2026-12-01.
 
 A modern, type-safe REST toolkit for Rust: from a client for any API to the server behind your frontend. A REST contract written once in Rust, from which a macro generates a server on axum, a client on reqwest and an OpenAPI 3.1 document; the document feeds whatever generator of OpenAPI the frontend chooses, orval, openapi-typescript, hey-api, Kiota..., which `cargo quoll` runs. No UI. It takes the REST spec of the C++ Quoll, now [quoll-http](https://github.com/4thlabs/quoll-http), as its model.
 
@@ -134,6 +134,9 @@ Decided by the maintainer:
   - the OpenAPI document is unchanged, a route declaring none of its problems' types; a route's types in the contract and typed in the document, and a `type` for each of quoll's own errors, are left out, each an issue of its own once a case asks for it.
   - a scheme is split by side, so that an application never writes the side it does not use ([#151](https://github.com/4thlabs/quoll/issues/151)): `quoll::Scheme` holds the `NAME` alone, `quoll::ServerScheme` the `Credential`, `CHALLENGE`, `read` and `openapi`, and `quoll::ClientScheme` the `Secret` and `write`, which writes the credential on a `quoll::auth::Outgoing`. A scheme of the application's own had no client side: Jellyfin's `MediaBrowser Token="<key>"`, Gitea's `token <key>`, PocketBase's raw token or a signature each needed a middleware of the application's, written with `on_request`, which lost the guarantees of `key`, and looked like they needed a syntax of their own in the macro ([#147](https://github.com/4thlabs/quoll/issues/147)). `client::key::<S: ClientScheme>(secret)` is now the one way a credential is sent, for every scheme: only on the routes that take it, only to the api's origin, each header marked sensitive, a credential the server would not read failing the call before it is sent; `bearer` and `basic` stay, as `key::<Bearer>` and `key::<Basic>`. `#[auth(X)]` requires, in a constant spanned on the scheme and whatever the features, `ServerScheme + ClientScheme` in an api with both sides, `ClientScheme` alone with `#[server(none)]`, `ServerScheme` alone with `#[client(none)]`, and the sides of its group in a `quoll::group!`. `quoll::auth` is public, with the helpers of RFC 9110's grammar, so that no scheme re-implements it: `auth::authorization(&parts, scheme)`, a `Credentials` with `token68()`, `param(name)` and `as_bytes()`, `is_token` and `is_token68`; `Bearer` and `Basic` go through them. Rejected: one trait with both sides required, or with defaults for `read` and `write`, which would compile a server that refuses every caller or a client that sends nothing; and a `PLACE` in the public trait, which would only state again what `read` and `write` do, and which quoll could not check: the checks of a place stay on the schemes quoll writes itself, `Bearer`, `Basic` and the declared ones.
   - taken with it as implementation: `Outgoing` has a public constructor and gives back what was written, `added_headers()`, `added_cookies()` and `added_query()`, so that an application tests its `write` without a server; it reads the request's method, path, query and body, as a signature needs them; `authorization_params` writes each value as a quoted-string, `"` and `\` escaped, and refuses an empty value or one that is not visible ASCII or a space; an `Unsendable` holds a `&'static str`, so that it never shows the credential; a declared scheme's `write` refuses what it refused, with the same messages; `Credentials`'s `Debug` shows its auth-scheme alone, and `Outgoing`'s the method, the path and the names of what was written, never a value nor the body; a value refused names the part that cannot be sent, the auth-scheme, a param's name, the value, an empty list; the messages of a missing side name the trait to implement and the `#[server(none)]` or `#[client(none)]` to write.
+- **2026-12-01**:
+  - values are kept on the server by one engine in a crate of its own, `quoll-cache`, with no dependency on `quoll`, which any async call of an app reads, a `Cache` field of its state ([#156](https://github.com/4thlabs/quoll/issues/156)); its spec is [Caching](cache.md);
+  - the feature `server` of `quoll` depends on it, `quoll::Error` is `Clone`, and `From<quoll_cache::Error> for quoll::Error` gives the `quoll::Error` the load gave, else a 502, so that a handler writes `self.forecasts.get(city).await?`.
 
 ## Stack and crates
 
@@ -154,12 +157,13 @@ notes/
 
 The crate is `quoll`, used from git until it is published; the contract is at its root, `quoll::api!`, `quoll::Response`, `quoll::Error`, which the examples name by their path or import. It has two features, `server` and `client`, which bring the modules of each side: `quoll::client`, the builder of a client and its middleware, `quoll::server`, the builder of a server and its layers, and `quoll::test`, a router served for a test. What the macro generates for each side compiles only with its feature: the command line never links axum, nor the server reqwest. A contract crate passes them on, `notes-api = { path = "../api", features = ["server"] }`.
 
-Quoll's own crates are three. The dev loop is a crate of its own, outside `quoll`, which no application depends on: it is installed, with `cargo install --git https://github.com/4thlabs/quoll quoll-cli` until it is published.
+Quoll's own crates are four. The dev loop is a crate of its own, outside `quoll`, which no application depends on: it is installed, with `cargo install --git https://github.com/4thlabs/quoll quoll-cli` until it is published.
 
 | Crate | What it is |
 |---|---|
 | `quoll` | The contract, at its root, and the `server`, `client` and `test` modules behind their features. |
 | `quoll-macros` | The proc macro behind `quoll::api!` and `quoll::group!`, re-exported by `quoll`, never named. |
+| `quoll-cache` | Values kept in memory, loaded once for every reader, fresh then stale, reloaded by time or by event: [Caching](cache.md). |
 | `quoll-cli` | The binary `cargo-quoll`, a cargo subcommand: `cargo quoll gen`, `dev` and `build`, as [The dev loop](#the-dev-loop) says. |
 
 ## The contract
