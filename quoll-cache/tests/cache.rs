@@ -1195,3 +1195,26 @@ async fn a_fresh_of_zero_keeps_nothing() {
         "the test's and the cache's source"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_drop_that_panics_leaves_an_eviction_or_an_invalidation_returning() {
+    let breaks = Arc::new(AtomicBool::new(false));
+    let keys: Cache<Touchy, u64> = Cache::builder().source(&breaks).max_capacity(1).build(
+        |breaks: Arc<AtomicBool>, version: u64| async move {
+            Ok::<_, String>(Touchy { version, breaks })
+        },
+    );
+
+    keys.get(1).await.unwrap();
+    breaks.store(true, Ordering::SeqCst);
+    assert_eq!(
+        keys.get(2).await.map(|value| value.version).ok(),
+        Some(2),
+        "the value 1 it evicted panicked as it was dropped"
+    );
+
+    breaks.store(false, Ordering::SeqCst);
+    keys.get(1).await.unwrap();
+    breaks.store(true, Ordering::SeqCst);
+    keys.invalidate(&1);
+}

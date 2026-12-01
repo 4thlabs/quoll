@@ -2,11 +2,12 @@
 //! evictions on many threads. Each test makes its own runtimes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use quoll_cache::{Cache, Policy};
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -31,13 +32,42 @@ fn threads(threads: usize) -> Runtime {
         .unwrap()
 }
 
-/// One value, which each load gives as the number of loads so far, after `delay`.
-fn counting(policy: Policy, delay: Duration) -> (Arc<AtomicU32>, Cache<u32>) {
-    let loads = Arc::new(AtomicU32::new(0));
+/// The loads of a test's cache: how many started, and how many ended.
+#[derive(Default)]
+struct Loads {
+    started: watch::Sender<u32>,
+    ended: watch::Sender<u32>,
+}
+
+impl Loads {
+    fn ended(&self) -> u32 {
+        *self.ended.borrow()
+    }
+
+    /// Waits until `n` loads have started.
+    async fn started(&self, n: u32) {
+        let mut started = self.started.subscribe();
+
+        started.wait_for(|count| *count >= n).await.unwrap();
+    }
+
+    /// Waits until `n` loads have ended.
+    async fn have_ended(&self, n: u32) {
+        let mut ended = self.ended.subscribe();
+
+        ended.wait_for(|count| *count >= n).await.unwrap();
+    }
+}
+
+/// One value, which each load gives as the number of loads ended so far, itself included, after `delay`.
+fn counting(policy: Policy, delay: Duration) -> (Arc<Loads>, Cache<u32>) {
+    let loads = Arc::new(Loads::default());
     let cache = Cache::builder().source(&loads).expire_after(policy).build(
-        move |loads: Arc<AtomicU32>, _| async move {
+        move |loads: Arc<Loads>, _| async move {
+            loads.started.send_modify(|count| *count += 1);
             sleep(delay).await;
-            Ok::<_, String>(loads.fetch_add(1, Ordering::SeqCst) + 1)
+            loads.ended.send_modify(|count| *count += 1);
+            Ok::<_, String>(loads.ended())
         },
     );
 
@@ -57,7 +87,7 @@ fn a_window_dropped_with_its_runtime_loads_at_the_next_call() {
         value.refresh_after(SECOND);
         sleep(20 * SECOND).await;
     });
-    assert_eq!(loads.load(Ordering::SeqCst), 2);
+    assert_eq!(loads.ended(), 2);
 }
 
 #[test]
@@ -73,7 +103,7 @@ fn a_warm_value_dropped_with_its_runtime_is_warm_again_from_its_next_call() {
         value.get().await.unwrap();
         sleep(25 * SECOND).await;
     });
-    assert_eq!(loads.load(Ordering::SeqCst), 4);
+    assert_eq!(loads.ended(), 4);
 }
 
 #[test]
@@ -87,28 +117,26 @@ fn a_refresh_from_a_runtime_that_stops_leaves_the_warm_reloads_running() {
 
     let other = Builder::new_current_thread().enable_time().build().unwrap();
 
-    other.block_on(async {
-        // Asked while the warm reload sleeps: the key's worker, on the first runtime, loads it.
-        sleep(150 * MILLISECOND).await;
-        drop(value.refresh());
-        sleep(75 * MILLISECOND).await;
-    });
+    // Asked while the warm reload sleeps: the key's worker, on the first runtime, loads it.
+    assert_eq!(
+        other.block_on(async { value.refresh().await }).ok(),
+        Some(2)
+    );
     drop(other);
 
-    let before = loads.load(Ordering::SeqCst);
+    // A load every 300 ms, on the first runtime.
+    let reloaded = warm.block_on(async { timeout(10 * SECOND, loads.have_ended(4)).await });
 
-    std::thread::sleep(SECOND);
-    // A load every 300 ms: about 3 in a second.
-    assert!(loads.load(Ordering::SeqCst) - before >= 2);
+    assert!(reloaded.is_ok(), "warm still");
 }
 
 #[test]
 fn an_invalidation_from_a_thread_with_no_runtime_keeps_the_queued_refresh() {
-    let (loads, value) = counting(Policy::fresh(600 * SECOND), 50 * MILLISECOND);
-    let runtime = threads(2);
+    let (loads, value) = counting(Policy::fresh(600 * SECOND), SECOND);
+    let runtime = paused();
     let queued = runtime.block_on(async {
         drop(value.refresh());
-        sleep(10 * MILLISECOND).await;
+        loads.started(1).await;
 
         let queued = value.refresh();
         let off = value.clone();
@@ -119,7 +147,7 @@ fn an_invalidation_from_a_thread_with_no_runtime_keeps_the_queued_refresh() {
 
     assert_eq!(queued.ok(), Some(2));
     assert_eq!(runtime.block_on(value.get()).ok(), Some(2), "and kept");
-    assert_eq!(loads.load(Ordering::SeqCst), 2);
+    assert_eq!(loads.ended(), 2);
 }
 
 #[test]
@@ -133,7 +161,7 @@ fn a_refresh_from_a_thread_with_no_runtime_runs_on_the_runtime_seen_last() {
     let refreshed = std::thread::spawn(move || off.refresh()).join().unwrap();
 
     assert_eq!(runtime.block_on(async { refreshed.await }).ok(), Some(2));
-    assert_eq!(loads.load(Ordering::SeqCst), 2);
+    assert_eq!(loads.ended(), 2);
 }
 
 #[test]
@@ -143,7 +171,7 @@ fn with_no_runtime_ever_a_refresh_waits_for_the_next_call() {
     let refreshed = value.refresh();
 
     value.refresh_after(SECOND);
-    assert_eq!(loads.load(Ordering::SeqCst), 0, "nothing ran it");
+    assert_eq!(loads.ended(), 0, "nothing ran it");
 
     paused().block_on(async {
         assert_eq!(value.get().await.ok(), Some(1), "the read starts it");
@@ -160,6 +188,66 @@ fn a_read_that_must_load_with_no_runtime_ever_panics() {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
 
     let _ = read.as_mut().poll(&mut cx);
+}
+
+#[test]
+fn a_refresh_from_a_thread_with_no_runtime_once_the_last_one_stopped_waits_for_the_next_call() {
+    let (loads, value) = counting(Policy::fresh(600 * SECOND), Duration::ZERO);
+
+    // The read's worker ends with its load, before its runtime stops.
+    paused().block_on(value.get()).unwrap();
+
+    let off = value.clone();
+    let refreshed = std::thread::spawn(move || off.refresh()).join().unwrap();
+
+    paused().block_on(async {
+        assert_eq!(
+            value.get().await.ok(),
+            Some(1),
+            "fresh: the read starts the refresh"
+        );
+
+        let refreshed = timeout(SECOND, refreshed).await.expect("it loads");
+
+        assert_eq!(refreshed.ok(), Some(2));
+    });
+    assert_eq!(loads.ended(), 2);
+}
+
+#[test]
+#[should_panic(expected = "quoll-cache: get must be called within a Tokio runtime")]
+fn a_read_that_must_load_from_a_thread_with_no_runtime_once_the_last_one_stopped_panics() {
+    // Nothing is kept: each read loads.
+    let (_, value) = counting(Policy::fresh(Duration::ZERO), Duration::ZERO);
+
+    paused().block_on(value.get()).unwrap();
+
+    let mut read = std::pin::pin!(value.get());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+    let _ = read.as_mut().poll(&mut cx);
+}
+
+#[test]
+fn refreshes_that_wait_for_a_runtime_keep_the_cache_to_its_bound() {
+    let keys: Cache<u32, u32> = Cache::builder()
+        .max_capacity(100)
+        .build(|(), key: u32| async move { Ok::<_, String>(key) });
+    let refreshes: Vec<_> = (0..1000).map(|key| keys.refresh(key)).collect();
+
+    paused().block_on(async {
+        let mut evicted = 0;
+
+        for refresh in refreshes {
+            // A key kept still waits for its next call.
+            if let Ok(ended) = timeout(SECOND, refresh).await {
+                assert!(ended.is_err_and(|error| !error.is_panic()));
+                evicted += 1;
+            }
+        }
+
+        assert_eq!(evicted, 900);
+    });
 }
 
 #[test]
@@ -182,11 +270,7 @@ fn a_runtime_that_stops_ends_its_loads_and_leaves_the_value_kept() {
         );
         assert_eq!(value.get().await.ok(), Some(1), "kept, and stale");
     });
-    assert_eq!(
-        loads.load(Ordering::SeqCst),
-        1,
-        "the loads that stopped gave nothing"
-    );
+    assert_eq!(loads.ended(), 1, "the loads that stopped gave nothing");
 }
 
 #[test]

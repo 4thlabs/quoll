@@ -4,8 +4,8 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
 
-/// Why a load gave no value: the loader's own error, a panic, or its load dropped before its end, with its runtime or
-/// its cache. Every reader of that load gets a clone of it.
+/// Why a load gave no value: the loader's own error, a panic, or its load dropped before its end, with its runtime, its
+/// cache, or its key evicted while it waited for a runtime. Every reader of that load gets a clone of it.
 ///
 /// It shows as the loader's error, keeps its [`source`](StdError::source), and gives it back by
 /// [`downcast_ref`](Error::downcast_ref).
@@ -32,7 +32,7 @@ pub struct Error {
 enum Inner {
     Failed(Box<dyn StdError + Send + Sync>),
     Panicked,
-    /// The load was dropped before it ended, with its runtime or its cache.
+    /// The load was dropped before it ended: with its runtime, its cache, or its key evicted while it waited.
     Dropped,
 }
 
@@ -76,9 +76,7 @@ impl fmt::Display for Error {
         match &*self.inner {
             Inner::Failed(error) => error.fmt(f),
             Inner::Panicked => f.write_str("the load of a cached value panicked"),
-            Inner::Dropped => {
-                f.write_str("the load of a cached value was dropped, with its runtime or its cache")
-            }
+            Inner::Dropped => f.write_str("the load of a cached value was dropped before it ended"),
         }
     }
 }

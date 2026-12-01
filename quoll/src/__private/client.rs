@@ -40,7 +40,7 @@ mod stream;
 pub(crate) use kind::{kind_of, passed_on_status};
 
 #[cfg(feature = "server")]
-pub(crate) use redact::stripped_copy;
+pub(crate) use redact::stripped_load_error;
 pub(crate) use redact::{redacted, strip_urls};
 
 pub use crate::__private::content_type::{EVENT_STREAM, JSON, TEXT};
