@@ -135,6 +135,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
     }
 
     /// Follows the value: each value a load keeps from now on, when it differs from the one before it.
+    #[must_use]
     pub fn changes(&self) -> Changes<V>
     where
         V: PartialEq,
@@ -188,6 +189,7 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     }
 
     /// Follows the value of `key`: each value a load keeps from now on, when it differs from the one before it.
+    #[must_use]
     pub fn changes(&self, key: K) -> Changes<V>
     where
         V: PartialEq,

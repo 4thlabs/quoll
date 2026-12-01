@@ -4,7 +4,8 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
 
-/// Why a load gave no value: the loader's own error, or a panic. Every reader of that load gets a clone of it.
+/// Why a load gave no value: the loader's own error, a panic, or its task dropped with its runtime. Every reader of
+/// that load gets a clone of it.
 ///
 /// It shows as the loader's error, keeps its [`source`](StdError::source), and gives it back by
 /// [`downcast_ref`](Error::downcast_ref).
@@ -31,6 +32,8 @@ pub struct Error {
 enum Inner {
     Failed(Box<dyn StdError + Send + Sync>),
     Panicked,
+    /// The load's task was dropped before it ended, with its runtime.
+    Dropped,
 }
 
 impl Error {
@@ -46,15 +49,23 @@ impl Error {
         }
     }
 
+    pub(crate) fn dropped() -> Self {
+        Self {
+            inner: Arc::new(Inner::Dropped),
+        }
+    }
+
     /// The loader's error, when it is a `T`.
+    #[must_use]
     pub fn downcast_ref<T: StdError + 'static>(&self) -> Option<&T> {
         match &*self.inner {
             Inner::Failed(error) => error.downcast_ref(),
-            Inner::Panicked => None,
+            Inner::Panicked | Inner::Dropped => None,
         }
     }
 
     /// Whether the load panicked. The value kept before it stays, and the next read loads again.
+    #[must_use]
     pub fn is_panic(&self) -> bool {
         matches!(*self.inner, Inner::Panicked)
     }
@@ -65,6 +76,9 @@ impl fmt::Display for Error {
         match &*self.inner {
             Inner::Failed(error) => error.fmt(f),
             Inner::Panicked => f.write_str("the load of a cached value panicked"),
+            Inner::Dropped => {
+                f.write_str("the load of a cached value was dropped with its runtime")
+            }
         }
     }
 }
@@ -74,6 +88,7 @@ impl fmt::Debug for Error {
         match &*self.inner {
             Inner::Failed(error) => error.fmt(f),
             Inner::Panicked => f.write_str("Panicked"),
+            Inner::Dropped => f.write_str("Dropped"),
         }
     }
 }
@@ -82,7 +97,7 @@ impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match &*self.inner {
             Inner::Failed(error) => error.source(),
-            Inner::Panicked => None,
+            Inner::Panicked | Inner::Dropped => None,
         }
     }
 }

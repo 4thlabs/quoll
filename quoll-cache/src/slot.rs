@@ -5,6 +5,12 @@
 //! while one runs queues the next, which starts when it ends, so that the value read after an event was loaded after
 //! it. An invalidation drops the running load from the slot: that load still answers its readers, and keeps nothing.
 //!
+//! Each load has an id, in the order the loads start. As one load runs at a time, the loads that keep a value keep it
+//! in that order, and what follows the changes, told out of the lock, skips a value older than the last one told.
+//!
+//! A load's future owns a [`Guard`] from the moment it is made: a future dropped before it ends, with its runtime,
+//! frees the slot for the next load. A load is therefore spawned out of the lock, as a future dropped at once takes it.
+//!
 //! The loader and the expiry are the user's code. They run in the load's task, out of the lock, where a panic is
 //! caught. What follows the value's changes is told once the slot is unlocked, as comparing two values runs the user's
 //! code too.
@@ -16,6 +22,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
+use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
@@ -33,18 +40,21 @@ type Outcome<V> = Result<V, Error>;
 /// The end of a load, which its readers wait for.
 pub(crate) type Done<V> = watch::Receiver<Option<Outcome<V>>>;
 
+/// The values told to what follows the changes, each with the id of the load that kept it.
+pub(crate) type Told<V> = Option<(u64, V)>;
+
 /// Waits for the load of `done` to end, and gives what it gave.
 pub(crate) async fn outcome<V: Clone>(mut done: Done<V>) -> Outcome<V> {
     match done.wait_for(Option::is_some).await {
         Ok(ended) => ended.clone().expect("waited for an outcome"),
-        // A load's task sends its outcome before it ends, a panic caught: only a runtime that shuts down drops it.
-        Err(_) => Err(Error::panicked()),
+        // A load's task sends its outcome before it ends, a panic caught: only a load dropped with its runtime does not.
+        Err(_) => Err(Error::dropped()),
     }
 }
 
 /// What follows the changes of a value: the last value told, and how two values compare.
 struct Tell<V> {
-    told: watch::Sender<Option<V>>,
+    told: watch::Sender<Told<V>>,
     same: fn(&V, &V) -> bool,
 }
 
@@ -74,6 +84,8 @@ struct State<K, V> {
 }
 
 struct Kept<V> {
+    /// The id of the load that kept it.
+    id: u64,
     value: V,
     at: Instant,
     policy: Policy,
@@ -89,6 +101,37 @@ struct Running<K, V> {
 struct Queued<K, V> {
     key: K,
     ends: watch::Sender<Option<Outcome<V>>>,
+}
+
+/// A load made under the lock, to spawn once the lock is released.
+#[must_use = "a load runs once it is spawned"]
+pub(crate) struct Launch<K, V>
+where
+    K: Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    guard: Guard<K, V>,
+    queued: Queued<K, V>,
+}
+
+/// What frees the slot when a load's future is dropped before it ends: the next load may start.
+struct Guard<K, V>
+where
+    K: Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    slot: Arc<Slot<K, V>>,
+    id: u64,
+}
+
+/// What a load's end gives: what follows the value's changes when it kept one, and the queued refresh to spawn.
+struct Finished<K, V>
+where
+    K: Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    tell: Option<Arc<Tell<V>>>,
+    launch: Option<Launch<K, V>>,
 }
 
 /// What a read finds.
@@ -128,23 +171,35 @@ where
     /// The value: at once while it is fresh or stale, else once a load ends. `key` loads it when this read starts the
     /// load.
     pub(crate) async fn read(self: &Arc<Self>, key: K) -> Outcome<V> {
-        let done = {
+        let (done, launch) = {
             let mut state = self.lock();
 
             match Self::found(&state) {
                 Found::Usable { value, reload } => {
-                    if reload && state.running.is_none() {
-                        self.start(&mut state, key);
+                    let launch =
+                        (reload && state.running.is_none()).then(|| self.start(&mut state, key).1);
+
+                    drop(state);
+                    if let Some(launch) = launch {
+                        launch.spawn();
                     }
 
                     return Ok(value);
                 }
                 Found::Expired => match &state.running {
-                    Some(running) => running.done.clone(),
-                    None => self.start(&mut state, key),
+                    Some(running) => (running.done.clone(), None),
+                    None => {
+                        let (done, launch) = self.start(&mut state, key);
+
+                        (done, Some(launch))
+                    }
                 },
             }
         };
+
+        if let Some(launch) = launch {
+            launch.spawn();
+        }
 
         outcome(done).await
     }
@@ -152,18 +207,28 @@ where
     /// Starts a load, now or once the running one ends, and gives its end.
     pub(crate) fn refresh(self: &Arc<Self>, key: K) -> Done<V> {
         let mut state = self.lock();
-
-        match &mut state.running {
-            Some(running) => running
-                .queued
-                .get_or_insert_with(|| Queued {
+        let (done, launch) = match &mut state.running {
+            Some(running) => {
+                let queued = running.queued.get_or_insert_with(|| Queued {
                     key,
                     ends: watch::Sender::new(None),
-                })
-                .ends
-                .subscribe(),
-            None => self.start(&mut state, key),
+                });
+
+                (queued.ends.subscribe(), None)
+            }
+            None => {
+                let (done, launch) = self.start(&mut state, key);
+
+                (done, Some(launch))
+            }
+        };
+
+        drop(state);
+        if let Some(launch) = launch {
+            launch.spawn();
         }
+
+        done
     }
 
     /// A refresh `window` from now, which the `refresh_after` calls that come until then join.
@@ -199,7 +264,10 @@ where
         V: PartialEq,
     {
         let mut state = self.lock();
-        let kept = state.kept.as_ref().map(|kept| kept.value.clone());
+        let kept = state
+            .kept
+            .as_ref()
+            .map(|kept| (kept.id, kept.value.clone()));
         let tell = state.tell.get_or_insert_with(|| {
             Arc::new(Tell {
                 told: watch::Sender::new(kept),
@@ -210,26 +278,35 @@ where
         Changes::new(tell.told.subscribe())
     }
 
+    /// Whether a load runs: a slot that loads is not evicted, so that its key does not get a second load.
+    pub(crate) fn is_loading(&self) -> bool {
+        self.lock().running.is_some()
+    }
+
     /// Takes the slot out of its cache: drops its value, its warm reloads and what follows its changes. The running
     /// load keeps nothing when it ends, and a refresh queued after it starts now, for whoever awaits it.
     pub(crate) fn leave(self: &Arc<Self>) {
         self.gone.store(true, Ordering::Release);
 
-        let (kept, tell) = {
+        let (kept, tell, launch) = {
             let mut state = self.lock();
 
             state.warm = None;
-            if let Some(running) = state.running.take()
-                && let Some(queued) = running.queued
-            {
-                self.start_queued(&mut state, queued);
-            }
 
-            (state.kept.take(), state.tell.take())
+            let launch = state
+                .running
+                .take()
+                .and_then(|running| running.queued)
+                .map(|queued| self.start_queued(&mut state, queued));
+
+            (state.kept.take(), state.tell.take(), launch)
         };
 
         // The user's value dropped, and the followers told, out of the lock.
         drop((kept, tell));
+        if let Some(launch) = launch {
+            launch.spawn();
+        }
     }
 
     fn found(state: &State<K, V>) -> Found<V> {
@@ -255,15 +332,19 @@ where
         Found::Expired
     }
 
-    fn start(self: &Arc<Self>, state: &mut State<K, V>, key: K) -> Done<V> {
+    fn start(self: &Arc<Self>, state: &mut State<K, V>, key: K) -> (Done<V>, Launch<K, V>) {
         let ends = watch::Sender::new(None);
         let done = ends.subscribe();
 
-        self.start_queued(state, Queued { key, ends });
-        done
+        (done, self.start_queued(state, Queued { key, ends }))
     }
 
-    fn start_queued(self: &Arc<Self>, state: &mut State<K, V>, queued: Queued<K, V>) {
+    /// Makes `queued` the running load: the caller spawns it once the lock is released.
+    fn start_queued(
+        self: &Arc<Self>,
+        state: &mut State<K, V>,
+        queued: Queued<K, V>,
+    ) -> Launch<K, V> {
         let id = state.next_id;
 
         state.next_id += 1;
@@ -272,16 +353,25 @@ where
             done: queued.ends.subscribe(),
             queued: None,
         });
-        tokio::spawn(Arc::clone(self).run(id, queued));
+
+        Launch {
+            guard: Guard {
+                slot: Arc::clone(self),
+                id,
+            },
+            queued,
+        }
     }
 
     /// One load, in its own task: the loader awaited and the policy chosen, a panic of either caught, then the value
     /// kept and given to the readers.
-    async fn run(self: Arc<Self>, id: u64, queued: Queued<K, V>) {
+    async fn run(guard: Guard<K, V>, queued: Queued<K, V>) {
         let Queued { key, ends } = queued;
+        let slot = Arc::clone(&guard.slot);
+        let id = guard.id;
         let attempt = AssertUnwindSafe(async {
-            let value = (self.loader)(key.clone()).await?;
-            let policy = (self.chooser)(&key, &value);
+            let value = (slot.loader)(key.clone()).await?;
+            let policy = (slot.chooser)(&key, &value);
             let kept = value.clone();
 
             Ok((value, kept, policy))
@@ -294,9 +384,15 @@ where
             Ok((value, kept, policy)) => (Ok(value), Some((kept, policy))),
             Err(error) => (Err(error), None),
         };
-        let finished = self.finish(id, key, kept);
+        let Finished { tell, launch } = slot.finish(id, key, kept);
 
-        self.ended.notify_waiters();
+        // The load has ended: the guard has nothing left to free.
+        drop(guard);
+        if let Some(launch) = launch {
+            launch.spawn();
+        }
+
+        slot.ended.notify_waiters();
 
         if let Err(error) = &outcome
             && ends.receiver_count() == 0
@@ -308,38 +404,41 @@ where
         // The readers have their answer before the user's `Clone` and `PartialEq` run for what follows the changes.
         ends.send_replace(Some(outcome));
 
-        let Some(tell) = finished else { return };
+        let Some(tell) = tell else { return };
         let value = match &*ends.borrow() {
             Some(Ok(value)) => value.clone(),
             _ => return,
         };
 
         tell.told.send_if_modified(|told| match told {
-            Some(before) if (tell.same)(before, &value) => false,
+            // A later load told its value first: this one is older.
+            Some((last, _)) if *last > id => false,
+            Some((_, before)) if (tell.same)(before, &value) => false,
             _ => {
-                *told = Some(value);
+                *told = Some((id, value));
                 true
             }
         });
     }
 
     /// Keeps what the load `id` gave, `kept` and its policy, when it is still the running one, and gives what follows
-    /// the value's changes. A queued refresh starts.
-    fn finish(
-        self: &Arc<Self>,
-        id: u64,
-        key: K,
-        kept: Option<(V, Policy)>,
-    ) -> Option<Arc<Tell<V>>> {
+    /// the value's changes, and the queued refresh to spawn.
+    fn finish(self: &Arc<Self>, id: u64, key: K, kept: Option<(V, Policy)>) -> Finished<K, V> {
         let mut state = self.lock();
         // Not the running load any more: invalidated while it ran, it keeps nothing.
-        let running = state.running.take_if(|running| running.id == id)?;
+        let Some(running) = state.running.take_if(|running| running.id == id) else {
+            return Finished {
+                tell: None,
+                launch: None,
+            };
+        };
         let now = Instant::now();
         let loaded = kept.is_some();
 
         state.tried = Some(now);
         if let Some((value, policy)) = kept {
             state.kept = Some(Kept {
+                id,
                 value,
                 at: now,
                 policy,
@@ -351,17 +450,58 @@ where
             }
         }
 
-        if let Some(queued) = running.queued {
-            self.start_queued(&mut state, queued);
-        }
+        let launch = running
+            .queued
+            .map(|queued| self.start_queued(&mut state, queued));
+        let tell = state.tell.clone().filter(|_| loaded);
 
-        state.tell.clone().filter(|_| loaded)
+        Finished { tell, launch }
     }
 
     fn lock(&self) -> MutexGuard<'_, State<K, V>> {
         // The user's code that runs under the lock is the `Clone` of a key or a value, before any change of the state:
         // a panic in it leaves the state as it was.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<K, V> Launch<K, V>
+where
+    K: Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    /// Spawns the load. Outside a runtime, as when a load's future is dropped with its runtime, the load is dropped,
+    /// and its guard frees the slot.
+    pub(crate) fn spawn(self) {
+        let Ok(runtime) = Handle::try_current() else {
+            return;
+        };
+
+        runtime.spawn(Slot::run(self.guard, self.queued));
+    }
+}
+
+impl<K, V> Drop for Guard<K, V>
+where
+    K: Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    fn drop(&mut self) {
+        let launch = {
+            let mut state = self.slot.lock();
+            // Ended, or invalidated: the slot is no longer this load's.
+            let Some(running) = state.running.take_if(|running| running.id == self.id) else {
+                return;
+            };
+
+            running
+                .queued
+                .map(|queued| self.slot.start_queued(&mut state, queued))
+        };
+
+        if let Some(launch) = launch {
+            launch.spawn();
+        }
     }
 }
 
@@ -376,7 +516,7 @@ where
     loop {
         let Some(strong) = slot.upgrade() else { return };
         let ended = strong.ended.notified();
-        let due = {
+        let (due, launch) = {
             let mut state = strong.lock();
             let warm = match (&state.warm, &state.kept, state.tried) {
                 (Some(key), Some(kept), Some(tried)) if !strong.gone.load(Ordering::Acquire) => {
@@ -393,14 +533,15 @@ where
             };
 
             match &state.running {
-                Some(_) => None,
-                None if due > Instant::now() => Some(due),
-                None => {
-                    drop(strong.start(&mut state, key));
-                    None
-                }
+                Some(_) => (None, None),
+                None if due > Instant::now() => (Some(due), None),
+                None => (None, Some(strong.start(&mut state, key).1)),
             }
         };
+
+        if let Some(launch) = launch {
+            launch.spawn();
+        }
 
         match due {
             // `ended` was made before the lock was taken, so before the load could end: it cannot miss its end.

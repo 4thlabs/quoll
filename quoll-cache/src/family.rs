@@ -1,7 +1,10 @@
 //! The slots of a cache, one per key, at most `capacity` keys, the least recently read evicted first.
+//!
+//! The map grows as keys come, so that a cache of one value holds one key's room. The bound is kept by hand rather
+//! than by the map, so that a key whose load runs is never evicted: its readers and a new read would get two loads.
+//! Past the bound while every older key loads, the map holds more keys until the next one comes.
 
 use std::hash::Hash;
-use std::mem;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -30,6 +33,7 @@ pub(crate) struct WeakFamily<K, V> {
 struct Inner<K, V> {
     chooser: Chooser<K, V>,
     loader: Loader<K, V>,
+    capacity: NonZeroUsize,
     slots: Mutex<Slots<K, V>>,
 }
 
@@ -54,7 +58,8 @@ where
             inner: Arc::new(Inner {
                 chooser,
                 loader,
-                slots: Mutex::new(LruCache::new(capacity)),
+                capacity,
+                slots: Mutex::new(LruCache::unbounded()),
             }),
         }
     }
@@ -89,12 +94,16 @@ where
     pub(crate) fn invalidate_all(&self) {
         let slots = {
             let mut slots = self.inner.lock();
-            let capacity = slots.cap();
+            let mut taken = Vec::with_capacity(slots.len());
 
-            mem::replace(&mut *slots, LruCache::new(capacity))
+            while let Some((_, slot)) = slots.pop_lru() {
+                taken.push(slot);
+            }
+
+            taken
         };
 
-        for (_, slot) in slots {
+        for slot in slots {
             slot.leave();
         }
     }
@@ -145,14 +154,35 @@ where
             Arc::clone(&self.inner.chooser),
             Arc::clone(&self.inner.loader),
         );
-        let evicted = slots.push(key.clone(), Arc::clone(&slot));
+        slots.put(key.clone(), Arc::clone(&slot));
+
+        let evicted = Self::evict(&mut slots, self.inner.capacity, key);
 
         drop(slots);
-        if let Some((_, evicted)) = evicted {
+        for evicted in evicted {
             evicted.leave();
         }
 
         slot
+    }
+
+    /// Evicts the keys least recently read past `capacity`, but `new` and the keys whose load runs.
+    fn evict(slots: &mut Slots<K, V>, capacity: NonZeroUsize, new: &K) -> Vec<Arc<Slot<K, V>>> {
+        let mut evicted = Vec::new();
+
+        while slots.len() > capacity.get() {
+            // The iterator goes from the key read last to the key read first.
+            let oldest = slots
+                .iter()
+                .rev()
+                .find(|(key, slot)| *key != new && !slot.is_loading())
+                .map(|(key, _)| key.clone());
+            let Some(oldest) = oldest else { break };
+
+            evicted.extend(slots.pop(&oldest));
+        }
+
+        evicted
     }
 }
 

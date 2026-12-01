@@ -78,10 +78,11 @@ cargo quoll dev                                                    # the notes s
   the TypeScript.
 - `examples/docker/`: a contract of the Docker Engine API, which the example only calls, and a command line that uses
   it. Its test against a real daemon is skipped when no daemon answers, except in CI.
-- `docs/`: `spec.md`, the coding rules, and the user guides, indexed by `docs/README.md`.
+- `docs/`: `spec.md`, `cache.md`, the spec of `quoll-cache`, the coding rules, and the user guides, indexed by
+  `docs/README.md`.
 
-  `docs/guides/` is also the crate `quoll-guides`. Its doctests compile and run the Rust blocks of each guide and of
-  the README:
+  `docs/guides/` is also the crate `quoll-guides`. Its doctests compile and run the Rust blocks of each guide, of
+  `docs/cache.md` and of the README:
 
   - a block that needs a network is `rust,no_run`;
   - a block of tests is `rust,test_harness`;

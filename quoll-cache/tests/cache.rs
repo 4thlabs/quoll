@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use quoll_cache::{Cache, Expiry, Policy, Tags};
+use quoll_cache::{Cache, Expiry, One, Policy, Tags};
 use tokio::sync::watch;
 use tokio::time::{Instant, advance, sleep, timeout};
 
@@ -289,11 +289,11 @@ async fn a_warm_value_that_fails_is_tried_again_fresh_after() {
     source.change();
     sleep(100 * SECOND).await;
 
-    let loads = source.loads();
-
-    assert!(
-        (9..=10).contains(&loads),
-        "one try per 11 s, no loop: {loads}"
+    // Loads start at 0 s, then 11 s, 22 s... 99 s: one try 10 s after each ends.
+    assert_eq!(
+        source.loads(),
+        10,
+        "one try per 11 s, no loop and no backoff"
     );
     assert_eq!(
         value.get().await.ok(),
@@ -728,7 +728,7 @@ async fn an_expiry_gives_each_key_its_policy() {
 struct Broken(AtomicBool);
 
 impl Expiry<u64> for Broken {
-    fn policy(&self, _: &quoll_cache::One, _: &u64) -> Policy {
+    fn policy(&self, _: &One, _: &u64) -> Policy {
         assert!(!self.0.swap(false, Ordering::SeqCst), "the expiry broke");
 
         Policy::fresh(60 * SECOND)
@@ -818,4 +818,247 @@ async fn an_informer() {
     sleep(602 * SECOND).await;
     assert_eq!(containers.get().await.ok(), Some(3));
     assert_eq!(source.loads(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_start_from_the_value_kept() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+
+    let mut changes = value.changes();
+
+    value.refresh().await.unwrap();
+
+    let told = timeout(60 * SECOND, changes.next()).await;
+
+    assert!(
+        told.is_err(),
+        "the reload that kept 1 again is no change: {told:?}"
+    );
+    source.change();
+    value.refresh().await.unwrap();
+    assert_eq!(changes.next().await, Some(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_end_at_once_when_the_value_is_invalidated_during_a_load() {
+    let source = Source::new(5 * SECOND);
+    let cache = keyed(Policy::fresh(60 * SECOND), &source);
+
+    cache.get(1).await.unwrap();
+    cache.get(2).await.unwrap();
+
+    let (mut one, mut two) = (cache.changes(1), cache.changes(2));
+
+    drop(cache.refresh(1));
+    drop(cache.refresh(2));
+    source.started(4).await;
+
+    let asked = Instant::now();
+
+    cache.invalidate(&1);
+    assert_eq!(one.next().await, None);
+    cache.invalidate_all();
+    assert_eq!(two.next().await, None);
+    assert_eq!(asked.elapsed(), Duration::ZERO, "not once the loads end");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_queued_at_an_invalidation_still_loads() {
+    let source = Source::new(5 * SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+
+    drop(value.refresh());
+    source.started(1).await;
+    source.change();
+
+    let queued = value.refresh();
+
+    value.invalidate();
+    assert_eq!(
+        queued.await.ok(),
+        Some(2),
+        "a load that started after the call"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_that_ends_during_an_invalidated_load_loads_nothing() {
+    let source = Source::new(5 * SECOND);
+    let cache = keyed(Policy::fresh(60 * SECOND), &source);
+
+    // The load holds its key's slot past the window, which then finds the key invalidated.
+    drop(cache.refresh(1));
+    source.started(1).await;
+    cache.refresh_after(1, SECOND);
+    cache.invalidate(&1);
+    sleep(10 * SECOND).await;
+    assert_eq!(source.loads(), 1);
+}
+
+/// A policy from the value: warm while it is 1, fresh for a minute after.
+struct ByValue;
+
+impl Expiry<u64> for ByValue {
+    fn policy(&self, _: &One, value: &u64) -> Policy {
+        match value {
+            1 => Policy::fresh(10 * SECOND).warm(),
+            _ => Policy::fresh(60 * SECOND),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expiry_is_asked_again_at_each_load() {
+    let source = Source::new(SECOND);
+    let value: Cache<u64> = Cache::builder()
+        .source(&source)
+        .expire_after(ByValue)
+        .build(|source: Arc<Source>, _| source.load());
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.change();
+    source.ended(2).await;
+    sleep(100 * SECOND).await;
+    assert_eq!(source.loads(), 2, "2 is not warm: no reload after it");
+    assert_eq!(value.get().await.ok(), Some(2));
+    assert_eq!(source.loads(), 3, "2 expired a minute after its load");
+}
+
+/// An error with a cause.
+#[derive(Debug)]
+struct Down(std::io::Error);
+
+impl std::fmt::Display for Down {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the daemon is down")
+    }
+}
+
+impl std::error::Error for Down {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_error_keeps_the_source_of_the_loaders_error() {
+    let value: Cache<u64> = Cache::builder()
+        .build(|(), _| async { Err::<u64, _>(Down(std::io::Error::other("connection refused"))) });
+    let error = value.get().await.unwrap_err();
+
+    assert_eq!(error.to_string(), "the daemon is down");
+    assert_eq!(
+        std::error::Error::source(&error).map(ToString::to_string),
+        Some("connection refused".to_owned())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cache_holds_10_000_keys_by_default() {
+    let source = Source::new(Duration::ZERO);
+    let cache = keyed(Policy::fresh(60 * SECOND), &source);
+
+    for key in 0..=10_000 {
+        cache.get(key).await.unwrap();
+    }
+
+    cache.get(1).await.unwrap();
+    assert_eq!(source.loads(), 10_001, "1 is kept");
+    cache.get(0).await.unwrap();
+    assert_eq!(source.loads(), 10_002, "0 was evicted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_whose_load_runs_is_not_evicted() {
+    let source = Source::new(SECOND);
+    let cache: Cache<u32, u32> = Cache::builder()
+        .source(&source)
+        .expire_after(Policy::fresh(60 * SECOND))
+        .max_capacity(1)
+        .build(|source: Arc<Source>, key| async move { source.load().await.map(|_| key) });
+
+    let (one, two, again) = tokio::join!(cache.get(1), cache.get(2), cache.get(1));
+
+    assert_eq!(
+        (one.ok(), two.ok(), again.ok()),
+        (Some(1), Some(2), Some(1))
+    );
+    assert_eq!(source.loads(), 2, "the readers of 1 share its load");
+}
+
+/// Checks that `cache` holds one key, keeps a value 10 s, loads from `source` and joined `tags`.
+async fn check_settings(cache: &Cache<u64, Service>, source: &Source, tags: &Tags<Service>) {
+    let (forgejo, gitea) = (Service("forgejo"), Service("gitea"));
+
+    cache.get(forgejo.clone()).await.unwrap();
+    cache.get(gitea).await.unwrap();
+    cache.get(forgejo.clone()).await.unwrap();
+    assert_eq!(source.loads(), 3, "one key: gitea evicted forgejo");
+
+    advance(11 * SECOND).await;
+    cache.get(forgejo.clone()).await.unwrap();
+    assert_eq!(source.loads(), 4, "fresh for 10 s");
+
+    tags.invalidate(&forgejo);
+    cache.get(forgejo).await.unwrap();
+    assert_eq!(source.loads(), 5, "the tags invalidate it");
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_builder_method_keeps_the_other_settings() {
+    let ten_seconds = Policy::fresh(10 * SECOND);
+
+    let (source, tags) = (Source::new(Duration::ZERO), Tags::new());
+    let cache = Cache::builder()
+        .max_capacity(1)
+        .tags(&tags)
+        .expire_after(ten_seconds)
+        .source(&source)
+        .build(|source: Arc<Source>, _| source.load());
+
+    check_settings(&cache, &source, &tags).await;
+
+    let (source, tags) = (Source::new(Duration::ZERO), Tags::new());
+    let cache = Cache::builder()
+        .source(&source)
+        .expire_after(ten_seconds)
+        .tags(&tags)
+        .max_capacity(1)
+        .build(|source: Arc<Source>, _| source.load());
+
+    check_settings(&cache, &source, &tags).await;
+}
+
+#[test]
+fn a_load_dropped_with_its_runtime_frees_its_key() {
+    let paused = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    };
+    let source = Source::new(60 * SECOND);
+    let value = cached(Policy::fresh(600 * SECOND), &source);
+    let first = paused();
+    let queued = first.block_on(async {
+        drop(value.refresh());
+        source.started(1).await;
+        value.refresh()
+    });
+
+    drop(first);
+    paused().block_on(async {
+        let queued = timeout(SECOND, queued).await.expect("it does not hang");
+
+        assert!(
+            queued.is_err_and(|error| !error.is_panic()),
+            "dropped, not a panic"
+        );
+        assert_eq!(value.get().await.ok(), Some(1), "the next read loads");
+        assert_eq!(value.refresh().await.ok(), Some(1));
+    });
 }
