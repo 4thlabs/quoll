@@ -68,8 +68,16 @@ pub(crate) struct Table<K, V> {
     entries: LruCache<K, Entry<V>>,
     /// The ids of the loads and of the workers, unique in the cache: an orphan's ids never match a new entry's.
     ids: u64,
-    /// The runtime of the last worker spawned, for a call from a thread with no runtime.
-    handle: Option<Handle>,
+    /// The runtime of the last worker spawned, for a call from a thread with no runtime, until a worker spawned on it
+    /// is dropped before its end: the runtime is then gone.
+    handle: Option<Seen>,
+}
+
+/// A runtime the cache spawned a worker on, and the id of that worker, which tells the workers spawned on it from
+/// the workers spawned on a runtime seen after it.
+struct Seen {
+    handle: Handle,
+    spawn: u64,
 }
 
 /// All the state of one key.
@@ -111,8 +119,8 @@ pub(crate) enum Touch {
 pub(crate) enum Found<V> {
     /// A value to give at once.
     Ready(Arc<Kept<V>>),
-    /// A load to wait for.
-    Wait(Done<V>),
+    /// A load to wait for, and whether this read asked for it.
+    Wait { done: Done<V>, asked: bool },
 }
 
 /// What a change of an entry leaves its key with.
@@ -171,7 +179,7 @@ impl<V> Entry<V> {
     /// The value at once while it is fresh or stale, a stale one asking for a reload, else the load to wait for.
     pub(crate) fn read(&mut self, now: Instant) -> Found<V> {
         let Some(kept) = self.kept.clone() else {
-            return Found::Wait(self.join());
+            return self.join();
         };
         let age = now.saturating_duration_since(kept.at);
 
@@ -188,7 +196,7 @@ impl<V> Entry<V> {
             return Found::Ready(kept);
         }
 
-        Found::Wait(self.join())
+        self.join()
     }
 
     /// Asks for a load, which starts once the running one ends, and gives its end.
@@ -221,11 +229,20 @@ impl<V> Entry<V> {
             .subscribe()
     }
 
-    /// The end of the running load, else of the load asked for.
-    fn join(&mut self) -> Done<V> {
-        match &self.loading {
-            Some(loading) => loading.done.clone(),
-            None => self.refresh(),
+    /// The end of the running load, else of the load asked for, which this read asks for when no other did.
+    fn join(&mut self) -> Found<V> {
+        if let Some(loading) = &self.loading {
+            return Found::Wait {
+                done: loading.done.clone(),
+                asked: false,
+            };
+        }
+
+        let asked = self.next.is_none();
+
+        Found::Wait {
+            done: self.refresh(),
+            asked,
         }
     }
 
@@ -291,17 +308,22 @@ where
         self.entries.peek_mut(key).expect("found or made above")
     }
 
-    /// Evicts the keys least recently read past `capacity`, but `new` and the keys whose load runs or is asked for:
+    /// Evicts the keys least recently read past `capacity`, but `new` and the keys whose load runs or is about to:
     /// their readers and a new read would get two loads. Past the bound while every older key loads, the table holds
     /// more keys until the next one comes.
     fn evict(&mut self, new: &K, capacity: NonZeroUsize, dropped: &mut Vec<Entry<V>>) {
         while self.entries.len() > capacity.get() {
-            // The iterator goes from the key read last to the key read first.
+            // The iterator goes from the key read last to the key read first. A load asked for with no worker waits for
+            // a runtime: evicted, it ends for whoever awaits it.
             let oldest = self
                 .entries
                 .iter()
                 .rev()
-                .find(|(key, entry)| *key != new && entry.loading.is_none() && entry.next.is_none())
+                .find(|(key, entry)| {
+                    *key != new
+                        && entry.loading.is_none()
+                        && (entry.next.is_none() || entry.worker.is_none())
+                })
                 .map(|(key, _)| key.clone());
             let Some(oldest) = oldest else { break };
 
@@ -364,19 +386,22 @@ where
             return Settle::Idle;
         }
 
-        let handle = match Handle::try_current() {
-            Ok(handle) => {
-                self.handle = Some(handle.clone());
-                handle
-            }
-            Err(_) => match &self.handle {
-                Some(handle) => handle.clone(),
-                None => return Settle::Waits,
-            },
-        };
         // The key's `Clone` is the user's code: a panic in it leaves no worker record without its task.
         let key = key.clone();
         let id = self.ids;
+        let (handle, seen) = match Handle::try_current() {
+            Ok(handle) => {
+                self.handle = Some(Seen {
+                    handle: handle.clone(),
+                    spawn: id,
+                });
+                (handle, id)
+            }
+            Err(_) => match &self.handle {
+                Some(seen) => (seen.handle.clone(), seen.spawn),
+                None => return Settle::Waits,
+            },
+        };
         let wake = Arc::new(Notify::new());
 
         self.ids += 1;
@@ -386,7 +411,7 @@ where
             until: None,
         });
 
-        Settle::Spawn(Spawn::new(handle, inner, key, id, wake))
+        Settle::Spawn(Spawn::new(handle, inner, key, id, seen, wake))
     }
 
     /// What the worker `worker` of `key` does next.
@@ -485,17 +510,36 @@ where
         }
     }
 
-    /// Clears the worker `worker` of `key`, dropped before its end with its runtime: the key keeps its value, its
-    /// window and its warm policy, and its next call starts a worker. Gives the load asked for, which ends for whoever
-    /// awaits it once it is dropped, out of the lock.
-    pub(crate) fn forget(&mut self, key: &K, worker: u64) -> Option<Ends<V>> {
+    /// Clears the worker `worker` of `key`, spawned on the runtime of the worker `seen`, and dropped before its end
+    /// with that runtime: the key keeps its value, its window and its warm policy, and its next call starts a worker.
+    /// The cache forgets that runtime, so that a call from a thread with no runtime no longer spawns on it.
+    ///
+    /// The load the worker ran ends with it, and so does the load asked for after it, given back to be dropped out
+    /// of the lock. A load asked for that it had not started waits for the key's next call.
+    pub(crate) fn forget(&mut self, key: &K, worker: u64, seen: u64) -> Option<Ends<V>> {
+        if self
+            .handle
+            .as_ref()
+            .is_some_and(|handle| handle.spawn == seen)
+        {
+            self.handle = None;
+        }
+
         let entry = self
             .entries
             .peek_mut(key)
             .filter(|entry| entry.worker.as_ref().is_some_and(|own| own.id == worker))?;
 
         entry.worker = None;
-        entry.loading = None;
+        entry.loading.take()?;
         entry.next.take()
+    }
+
+    /// Takes back the load that a read asked for and that no one awaits: no runtime runs it, and the read panics.
+    pub(crate) fn unask(&mut self, key: &K) -> Option<Ends<V>> {
+        self.entries
+            .peek_mut(key)?
+            .next
+            .take_if(|next| next.receiver_count() == 0)
     }
 }

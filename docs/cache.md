@@ -178,11 +178,12 @@ fn main() {
 
 ### Runtimes
 
-- A load runs on the Tokio runtime of the call that starts it, else on the runtime the cache last ran a load on.
+- A load runs on the Tokio runtime of the call that starts it, else on the runtime the cache last ran a load on, while
+  that one runs.
 - A `get` that must load with neither panics, as `tokio::spawn` does: "quoll-cache: get must be called within a
   Tokio runtime".
 - `refresh`, `refresh_after` and the invalidations never panic. With neither runtime, their load waits in the cache
-  for the key's next call.
+  for the key's next call. A key evicted meanwhile ends it, with an `Error` that is not a panic.
 - A runtime that stops ends the load running on it and the refresh queued after it. Their readers get an `Error`
   that is not a panic. The value kept stays, and the window and the warm reloads go on from the key's next call.
 
@@ -327,8 +328,8 @@ fn main() {
 - A warm value whose reload fails is tried again `fresh` after. There is no other backoff.
 - A load that panics gives each reader that waits for it an `Error` whose `is_panic()` is true. The kept value stays,
   and the next read loads again.
-- A panic in the `PartialEq` or the `Drop` of a value, after its load, is caught and logged at `WARN`. The key goes on
-  loading.
+- A panic in the `PartialEq` of a value, or in the `Drop` of a value the cache replaces, invalidates or evicts, is caught
+  and logged at `WARN`. The key goes on loading, and the call that invalidated or evicted it returns.
 - In a quoll handler, `?` turns an `Error` into a `quoll::Error`. The one the load gave, when it was one, keeps its
   status and its text.
 - Any other error, or a panic, is answered 502 with the status alone, as an internal error is. The server logs it,

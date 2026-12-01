@@ -9,7 +9,7 @@ use reqwest::Url;
 mod shared;
 
 #[cfg(feature = "server")]
-pub(crate) use shared::stripped_copy;
+pub(crate) use shared::stripped_load_error;
 
 /// `url` without its credentials, its query and its fragment: `http://localhost:8080/api/notes`.
 pub(crate) fn redacted(url: &Url) -> String {

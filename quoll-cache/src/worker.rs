@@ -10,10 +10,13 @@
 //! As the loads of a key run in turn, a key's values are kept and told in the order its loads start.
 //!
 //! A worker's future owns one [`Guard`]. Dropped before its end, with its runtime, the guard clears the worker's
-//! record and its load. The key's next call then starts a new worker. The guard never spawns.
+//! record and its load, and the cache forgets that runtime. The key's next call then starts a new worker. The guard
+//! never spawns. A runtime that is gone drops a worker before it starts: the load it was to run waits for the key's
+//! next call.
 
 use std::hash::Hash;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use futures_util::FutureExt;
@@ -33,6 +36,8 @@ pub(crate) struct Spawn<K, V> {
     inner: Weak<Inner<K, V>>,
     key: K,
     id: u64,
+    /// The id of the worker that the cache saw `handle`'s runtime with.
+    seen: u64,
     wake: Arc<Notify>,
 }
 
@@ -45,6 +50,13 @@ where
     inner: Weak<Inner<K, V>>,
     key: K,
     id: u64,
+    seen: u64,
+    /// Whether the worker was polled: a runtime that is gone drops it before.
+    started: bool,
+    /// Whether the worker ran to its end: then there is nothing to clear.
+    ended: bool,
+    /// Set when the worker is dropped before it started, for the caller that spawns it.
+    lost: Arc<AtomicBool>,
 }
 
 impl<K, V> Spawn<K, V>
@@ -57,6 +69,7 @@ where
         inner: &Arc<Inner<K, V>>,
         key: K,
         id: u64,
+        seen: u64,
         wake: Arc<Notify>,
     ) -> Self {
         Self {
@@ -64,23 +77,44 @@ where
             inner: Arc::downgrade(inner),
             key,
             id,
+            seen,
             wake,
         }
     }
 
-    /// Spawns the worker. Its task holds no `Arc` of the cache while it sleeps or loads: the cache dropped ends it.
-    pub(crate) fn spawn(self) {
+    /// Spawns the worker, and gives whether its runtime took it. A runtime that is gone drops it at once, here: the
+    /// key's work then waits for its next call. Its task holds no `Arc` of the cache while it sleeps or loads: the
+    /// cache dropped ends it.
+    pub(crate) fn spawn(self) -> bool {
+        let lost = Arc::new(AtomicBool::new(false));
         let guard = Guard {
             inner: self.inner,
             key: self.key,
             id: self.id,
+            seen: self.seen,
+            started: false,
+            ended: false,
+            lost: Arc::clone(&lost),
         };
 
         drop(self.handle.spawn(work(guard, self.wake)));
+
+        !lost.load(Ordering::Acquire)
     }
 }
 
-async fn work<K, V>(guard: Guard<K, V>, wake: Arc<Notify>)
+async fn work<K, V>(mut guard: Guard<K, V>, wake: Arc<Notify>)
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    guard.started = true;
+    steps(&guard, &wake).await;
+    guard.ended = true;
+}
+
+/// The steps of a worker, until its key has nothing left to do, is no longer its own, or its cache is dropped.
+async fn steps<K, V>(guard: &Guard<K, V>, wake: &Notify)
 where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
@@ -100,7 +134,7 @@ where
             }
             Step::Load { id, ends } => {
                 drop(inner);
-                load(&guard, id, ends).await;
+                load(guard, id, ends).await;
             }
         }
     }
@@ -172,9 +206,9 @@ where
     dropped(before);
 }
 
-/// Drops `value`, out of every lock. The user's `Drop` of a value may panic: it is caught, so that the key keeps its
-/// worker.
-fn dropped<V>(value: Option<Arc<Kept<V>>>) {
+/// Drops `value`, which holds the user's values, out of every lock. Their `Drop` may panic: it is caught and logged,
+/// so that a worker keeps running, and a call that evicts or invalidates keys returns.
+pub(crate) fn dropped<T>(value: T) {
     if panic::catch_unwind(AssertUnwindSafe(|| drop(value))).is_err() {
         tracing::warn!("the drop of a cached value panicked");
     }
@@ -194,11 +228,19 @@ where
     V: Clone + Send + Sync + 'static,
 {
     fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+
+        if !self.started {
+            self.lost.store(true, Ordering::Release);
+        }
+
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
         // Taken out of the lock first, so that its awaiters are told out of it.
-        let next = inner.lock().forget(&self.key, self.id);
+        let next = inner.lock().forget(&self.key, self.id, self.seen);
 
         drop(next);
     }

@@ -35,11 +35,11 @@ use crate::{Changes, Error, Refresh};
 /// A value has at most one load running. The readers that come during it wait for it, and share what it gives. The
 /// load runs in a task of its own: a reader that leaves stops nothing, and what the load gives is kept.
 ///
-/// A load runs on the Tokio runtime of the call that starts it, else on the runtime the cache last ran a load on. Only
-/// a [`get`](Cache::get) that must load panics with neither. A `refresh`, a `refresh_after` or an invalidation with
-/// neither never panics: its load waits for the key's next call. A runtime that stops ends the load running on it and
-/// the refresh queued after it, with an [`Error`]. The value kept stays, and the window and the warm reloads go on
-/// from the key's next call.
+/// A load runs on the Tokio runtime of the call that starts it, else on the runtime the cache last ran a load on, while
+/// it runs. Only a [`get`](Cache::get) that must load panics with neither. A `refresh`, a `refresh_after` or an
+/// invalidation with neither never panics: its load waits for the key's next call, or ends with an [`Error`] if the key
+/// is evicted first. A runtime that stops ends the load running on it and the refresh queued after it, with an
+/// [`Error`]. The value kept stays, and the window and the warm reloads go on from the key's next call.
 ///
 /// A cache holds 10 000 keys at most, or the bound of [`max_capacity`](crate::CacheBuilder::max_capacity). A new key
 /// past the bound evicts the key least recently read, with its value and its warm reloads.
@@ -112,8 +112,8 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
     ///
     /// # Panics
     ///
-    /// With "quoll-cache: get must be called within a Tokio runtime", as `tokio::spawn` does, when it must load and no
-    /// Tokio runtime runs here, nor ran a load of this cache before.
+    /// With "quoll-cache: get must be called within a Tokio runtime", as `tokio::spawn` does, when it must load, no
+    /// Tokio runtime runs here, and the runtime the cache last ran a load on, if any, has stopped.
     pub async fn get(&self) -> Result<V, Error> {
         self.family.get(()).await
     }
@@ -159,8 +159,8 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     ///
     /// # Panics
     ///
-    /// With "quoll-cache: get must be called within a Tokio runtime", as `tokio::spawn` does, when it must load and no
-    /// Tokio runtime runs here, nor ran a load of this cache before.
+    /// With "quoll-cache: get must be called within a Tokio runtime", as `tokio::spawn` does, when it must load, no
+    /// Tokio runtime runs here, and the runtime the cache last ran a load on, if any, has stopped.
     pub async fn get(&self, key: K) -> Result<V, Error> {
         self.family.get(key).await
     }

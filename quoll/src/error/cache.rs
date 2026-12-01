@@ -64,31 +64,30 @@ use super::Error;
 /// ```
 impl From<quoll_cache::Error> for Error {
     fn from(error: quoll_cache::Error) -> Self {
-        match error.downcast_ref::<Error>() {
+        match innermost(&error).downcast_ref::<Error>() {
             Some(error) => error.clone(),
             None => Error::internal_of(StatusCode::BAD_GATEWAY, logged(error)),
         }
     }
 }
 
+/// The error of the load that failed first: a load that passes on another cache's error with `?` holds that error.
+fn innermost(error: &quoll_cache::Error) -> &quoll_cache::Error {
+    let mut error = error;
+
+    while let Some(inner) = error.downcast_ref::<quoll_cache::Error>() {
+        error = inner;
+    }
+
+    error
+}
+
 /// What the server logs of `error`. Its readers share it, so that the URLs of its reqwest errors are taken out of a
 /// copy of its messages, rather than out of the error itself as [`Error::internal`] does.
 fn logged(error: quoll_cache::Error) -> Box<dyn StdError + Send + Sync> {
     #[cfg(feature = "client")]
-    {
-        // The cache's error shows the load's error, its message and its sources, but hides its type.
-        let hidden = error
-            .downcast_ref::<reqwest::Error>()
-            .map(|hidden| hidden as &(dyn StdError + 'static))
-            .or_else(|| {
-                error
-                    .downcast_ref::<reqwest_middleware::Error>()
-                    .map(|hidden| hidden as &(dyn StdError + 'static))
-            });
-
-        if let Some(copy) = crate::__private::client::stripped_copy(&error, hidden) {
-            return copy;
-        }
+    if let Some(copy) = crate::__private::client::stripped_load_error(&error, innermost(&error)) {
+        return copy;
     }
 
     Box::new(error)
@@ -254,6 +253,24 @@ mod tests {
 
         assert!(!String::from_utf8_lossy(&body).contains("secret-repo"));
         assert!(log.contains("secret-repo"), "logged: {log}");
+    }
+
+    #[tokio::test]
+    async fn the_error_of_a_load_passed_on_by_another_cache_keeps_its_status() {
+        let note: Cache<String> = Cache::builder()
+            .build(|(), _| async { Err::<String, _>(Error::not_found("no such note")) });
+        let title: Cache<String> =
+            Cache::builder()
+                .source(&note)
+                .build(|note: Cache<String>, _| async move {
+                    let text = note.get().await?;
+
+                    Ok::<_, quoll_cache::Error>(text.to_uppercase())
+                });
+        let error = <Error>::from(title.get().await.unwrap_err());
+
+        assert_eq!(error.status(), Some(StatusCode::NOT_FOUND));
+        assert_eq!(error.to_string(), "no such note (404)");
     }
 
     #[tokio::test]
