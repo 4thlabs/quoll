@@ -166,7 +166,8 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
   - moves the entries of `[Unreleased]` under the new version and its date, and updates the links at the bottom;
   - sets `version` in the root's `Cargo.toml`, then runs `cargo update --workspace` at the root and
     `cargo update -p quoll -p quoll-macros -p quoll-redact` in each example, with `-p quoll-cache` in the notes
-    example, whose `Cargo.lock` holds it through the feature `server`;
+    example, whose `Cargo.lock` holds it through the feature `server`, and `cargo update -p quoll-cache` in
+    `benches/cache`;
   - raises every tag written in the docs, the README and the examples' comments, those of `quoll-cache` included.
     This command finds them all:
 
