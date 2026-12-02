@@ -6,9 +6,12 @@ use std::time::Duration;
 ///
 /// - [`fresh(d)`](Policy::fresh): for `d` after its load ends, a read gets the value as it is.
 /// - [`.stale(s)`](Policy::stale): for `s` after that, a read still gets it at once, and starts a reload in the
-///   background. Past both, the value is expired: a read waits for a new load.
-/// - [`.warm()`](Policy::warm): the value is reloaded `fresh` after each load ends, with no reader, from its first
-///   load on.
+///   background, unless the last load failed less than its wait ago. Past both, the value is expired: a read waits
+///   for a new load.
+/// - [`.warm()`](Policy::warm): the value is reloaded with no reader at 9/10 of `fresh` after each load ends, from
+///   its first load on.
+/// - [`.retry(first)`](Policy::retry): after a failed load, a load with no reader, a stale read's or a warm one, waits
+///   `first`, doubled at each failure in a row, up to `fresh`. 2 s by default.
 ///
 /// A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
 /// `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it. With a `stale`, it is kept for
@@ -27,7 +30,7 @@ use std::time::Duration;
 /// const SWR: Policy = Policy::fresh(MINUTE).stale(Duration::from_secs(600));
 /// /// Refresh-ahead.
 /// const AHEAD: Policy = Policy::fresh(MINUTE).warm();
-/// /// An informer: loaded at the start, reloaded at each event, and every 10 minutes as the net for a lost event.
+/// /// An informer: loaded at the start, reloaded at each event, and every 9 minutes as the net for a lost event.
 /// const INFORMER: Policy = Policy::fresh(Duration::from_secs(600)).stale(Duration::MAX).warm();
 /// /// Coalescing alone.
 /// const COALESCE: Policy = Policy::fresh(Duration::ZERO);
@@ -38,7 +41,11 @@ pub struct Policy {
     fresh: Duration,
     stale: Duration,
     warm: bool,
+    retry: Duration,
 }
+
+/// The wait after a first failed load, by default.
+const RETRY: Duration = Duration::from_secs(2);
 
 impl Policy {
     /// A value fresh for `fresh` after its load ends, then expired, and never reloaded with no reader.
@@ -48,17 +55,21 @@ impl Policy {
             fresh,
             stale: Duration::ZERO,
             warm: false,
+            retry: RETRY,
         }
     }
 
     /// The value is still read at once for `stale` after it stops being fresh, and each such read starts a reload in
-    /// the background. `Duration::MAX` keeps it for ever.
+    /// the background, unless the last load failed less than its wait ago: see [`retry`](Policy::retry).
+    /// `Duration::MAX` keeps it for ever.
     #[must_use]
     pub const fn stale(self, stale: Duration) -> Self {
         Self { stale, ..self }
     }
 
-    /// The value is reloaded `fresh` after each load ends, with no reader, from its first load on.
+    /// The value is reloaded with no reader at 9/10 of `fresh` after each load ends, from its first load on. The last
+    /// tenth of `fresh` is the reload's budget: a load that ends within it leaves no reader waiting, with or without a
+    /// `stale`. After a failed load, the reload waits as [`retry`](Policy::retry) says.
     ///
     /// # Panics
     ///
@@ -82,6 +93,34 @@ impl Policy {
         Self { warm: true, ..self }
     }
 
+    /// After a failed load, a load with no reader waits `first`, doubled at each failure in a row, up to `fresh`. A
+    /// stale read meanwhile gets the stale value and starts nothing, and a warm reload starts at the end of the wait.
+    /// A read with no usable value, a [`refresh`](crate::Cache::refresh) and the end of a
+    /// [`refresh_after`](crate::Cache::refresh_after) window load at once. A success, an invalidation or an eviction
+    /// ends the wait. 2 s by default.
+    ///
+    /// `Duration::ZERO` tries again at the next read. A warm reload then still waits 9/10 of `fresh`, so that it does
+    /// not loop on a source that fails.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use quoll_cache::Policy;
+    ///
+    /// /// Stale for a day, and tried again 10 s after a failure, then 20 s, 40 s... up to 10 minutes.
+    /// const PATIENT: Policy = Policy::fresh(Duration::from_secs(600))
+    ///     .stale(Duration::from_secs(24 * 3600))
+    ///     .retry(Duration::from_secs(10));
+    /// # let _ = PATIENT;
+    /// ```
+    #[must_use]
+    pub const fn retry(self, first: Duration) -> Self {
+        Self {
+            retry: first,
+            ..self
+        }
+    }
+
     pub(crate) fn fresh_for(&self) -> Duration {
         self.fresh
     }
@@ -93,6 +132,13 @@ impl Policy {
 
     pub(crate) fn is_warm(&self) -> bool {
         self.warm
+    }
+
+    /// The wait after a failed load, when the last load before it failed after `before`.
+    pub(crate) fn retry_after(&self, before: Option<Duration>) -> Duration {
+        before
+            .map_or(self.retry, |wait| wait.saturating_mul(2))
+            .min(self.fresh)
     }
 }
 

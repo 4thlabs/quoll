@@ -64,7 +64,7 @@ impl<T, A> Tagged<T> for (T, A) {
 }
 
 /// What a built cache joins: nothing, [`NoTags`], or the [`Tags`] of its builder.
-pub trait Join<V, K: Shape>: sealed::Sealed {
+pub trait Join<V, K: Shape>: sealed::Joins {
     /// Adds `cache` to the members of the tags, if any.
     #[doc(hidden)]
     fn join(&self, cache: &Cache<V, K>);
@@ -74,13 +74,13 @@ pub trait Join<V, K: Shape>: sealed::Sealed {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoTags;
 
-impl sealed::Sealed for NoTags {}
+impl sealed::Joins for NoTags {}
 
 impl<V, K: Shape> Join<V, K> for NoTags {
     fn join(&self, _: &Cache<V, K>) {}
 }
 
-impl<T> sealed::Sealed for Tags<T> {}
+impl<T> sealed::Joins for Tags<T> {}
 
 impl<V, K, T> Join<V, K> for Tags<T>
 where

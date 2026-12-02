@@ -27,18 +27,21 @@ use crate::Error;
 use crate::family::Inner;
 use crate::table::{Ends, Finished, Kept, Outcome, Step};
 
-/// A worker to spawn once the lock is released. A runtime that is gone drops its future at once, in the caller's
-/// thread, and its guard takes the lock.
+/// A worker to spawn once the lock is released. It owns its guard from the moment its record is written: dropped
+/// unspawned, by a panic before the lock is released, it clears the record. A runtime that is gone drops its future
+/// at once, in the caller's thread, and its guard takes the lock.
 #[must_use = "a worker runs once it is spawned"]
-pub(crate) struct Spawn<K, V> {
+pub(crate) struct Spawn<K, V>
+where
+    K: Clone + Eq + Hash + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
     handle: Handle,
-    inner: Weak<Inner<K, V>>,
-    key: K,
-    id: u64,
+    guard: Guard<K, V>,
     wake: Arc<Notify>,
 }
 
-/// What clears a worker's record when its future is dropped before its end, whatever the reason.
+/// What clears a worker's record when the worker is dropped before its end, spawned or not, whatever the reason.
 struct Guard<K, V>
 where
     K: Clone + Eq + Hash + Send + Sync + 'static,
@@ -63,26 +66,30 @@ where
         id: u64,
         wake: Arc<Notify>,
     ) -> Self {
-        Self {
-            handle,
+        let guard = Guard {
             inner: Arc::downgrade(inner),
             key,
             id,
+            ended: false,
+        };
+
+        Self {
+            handle,
+            guard,
             wake,
         }
     }
 
     /// Spawns the worker. Its task holds no `Arc` of the cache while it sleeps or loads: the cache dropped ends it.
     pub(crate) fn spawn(self) {
-        let guard = Guard {
-            inner: self.inner,
-            key: self.key,
-            id: self.id,
-            ended: false,
-        };
+        let Self {
+            handle,
+            guard,
+            wake,
+        } = self;
 
         // A runtime that stops drops the worker at once, here: its guard ends the key's loads.
-        drop(self.handle.spawn(work(guard, self.wake)));
+        drop(handle.spawn(work(guard, wake)));
     }
 }
 
@@ -152,10 +159,7 @@ where
     let kept = outcome.as_ref().ok().cloned();
     let finished = match guard.inner.upgrade() {
         Some(inner) => inner.lock().finish(key, id, kept.clone(), now),
-        None => Finished {
-            tell: None,
-            replaced: None,
-        },
+        None => Finished::orphan(),
     };
 
     // From here on, the code that runs is the user's: `Display`, `PartialEq`, `Drop`. A panic in it is caught, so that
@@ -179,8 +183,11 @@ fn deliver<V>(
     if let Err(error) = &outcome
         && ends.receiver_count() == 0
     {
-        // No reader waits for it: a stale reload, a warm one, a window's, or a refresh nobody awaits.
-        tracing::warn!(%error, "a cached value failed to load, and no reader waited for it");
+        // No reader waits for it: a stale reload, a warm one, a window's, or a refresh nobody awaits. An orphan's key
+        // waits for nothing: the field is left out.
+        let retry_in = finished.retry_in.map(tracing::field::debug);
+
+        tracing::warn!(%error, retry_in, "a cached value failed to load, and no reader waited for it");
     }
 
     // The readers have their answer before the user's `PartialEq` runs for what follows the changes.

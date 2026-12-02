@@ -359,6 +359,33 @@ fn a_read_that_must_load_from_a_thread_with_no_runtime_once_the_last_one_stopped
 }
 
 #[test]
+fn a_read_that_must_load_from_a_thread_with_no_runtime_evicts_no_key() {
+    let loads = Arc::new(AtomicUsize::new(0));
+    let keys: Cache<u32, u32> = Cache::builder().source(&loads).max_capacity(1).build(
+        |loads: Arc<AtomicUsize>, key: u32| async move {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, String>(key)
+        },
+    );
+    let runtime = paused();
+
+    assert_eq!(runtime.block_on(keys.get(1)).ok(), Some(1));
+
+    let off = keys.clone();
+    let read = std::thread::spawn(move || {
+        let mut read = std::pin::pin!(off.get(2));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+        let _ = read.as_mut().poll(&mut cx);
+    })
+    .join();
+
+    assert!(read.is_err(), "it panics");
+    assert_eq!(runtime.block_on(keys.get(1)).ok(), Some(1));
+    assert_eq!(loads.load(Ordering::SeqCst), 1, "1 is still kept");
+}
+
+#[test]
 fn refreshes_that_wait_for_a_runtime_keep_the_cache_to_its_bound() {
     let keys: Cache<u32, u32> = Cache::builder()
         .max_capacity(100)

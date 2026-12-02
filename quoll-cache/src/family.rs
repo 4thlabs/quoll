@@ -71,7 +71,14 @@ where
     pub(crate) async fn get(&self, key: K) -> Result<V, Error> {
         let now = Instant::now();
         let runtime = Handle::try_current().is_ok();
-        let found = self.with_entry(&key, Touch::Read, |entry| entry.read(now, runtime));
+        let touch = if runtime {
+            Touch::Read
+        } else {
+            Touch::ReadFound
+        };
+        let found = self
+            .with_entry(&key, touch, |entry| entry.read(now, runtime))
+            .unwrap_or(Found::NoRuntime);
 
         match found {
             // The user's `Clone` runs out of the lock.
@@ -83,7 +90,7 @@ where
     }
 
     pub(crate) fn refresh(&self, key: K) -> Done<V> {
-        self.with_entry(&key, Touch::Other, Entry::refresh)
+        self.with_made(&key, Entry::refresh)
     }
 
     pub(crate) fn refresh_after(&self, key: K, window: Duration) {
@@ -92,14 +99,14 @@ where
             return;
         };
 
-        self.with_entry(&key, Touch::Other, |entry| entry.refresh_after(end));
+        self.with_made(&key, |entry| entry.refresh_after(end));
     }
 
     pub(crate) fn changes(&self, key: &K) -> Changes<V>
     where
         V: PartialEq,
     {
-        Changes::new(self.with_entry(key, Touch::Other, Entry::changes))
+        Changes::new(self.with_made(key, Entry::changes))
     }
 
     pub(crate) fn invalidate(&self, key: &K) {
@@ -125,13 +132,18 @@ where
         }
     }
 
-    /// Runs `change` on the entry of `key`, made when it has none, then gives the key a worker if it needs one: the
-    /// one way the state of a key changes from outside its worker.
-    fn with_entry<R>(&self, key: &K, touch: Touch, change: impl FnOnce(&mut Entry<V>) -> R) -> R {
+    /// Runs `change` on the entry of `key`, then gives the key a worker if it needs one: the one way the state of a
+    /// key changes from outside its worker. `None` when the key has no entry and `touch` makes none.
+    fn with_entry<R>(
+        &self,
+        key: &K,
+        touch: Touch,
+        change: impl FnOnce(&mut Entry<V>) -> R,
+    ) -> Option<R> {
         let mut dropped = Vec::new();
         let (result, settled) = {
             let mut table = self.inner.lock();
-            let entry = table.entry(key, touch, self.inner.capacity, &mut dropped);
+            let entry = table.entry(key, touch, self.inner.capacity, &mut dropped)?;
             let result = change(entry);
 
             (result, table.settle(key, &self.inner))
@@ -144,7 +156,13 @@ where
             spawn.spawn();
         }
 
-        result
+        Some(result)
+    }
+
+    /// [`with_entry`](Self::with_entry) on the entry of `key`, made when it has none, for a call that does not read.
+    fn with_made<R>(&self, key: &K, change: impl FnOnce(&mut Entry<V>) -> R) -> R {
+        self.with_entry(key, Touch::Other, change)
+            .expect("a touch that is no read makes the entry")
     }
 
     /// Removes the keys that `chosen` gives, under the lock, then drops what they held and spawns the workers of the
@@ -163,6 +181,7 @@ where
 
         // What follows the changes of each key removed ends with its entry.
         worker::dropped(dropped);
+
         for spawn in spawns {
             spawn.spawn();
         }

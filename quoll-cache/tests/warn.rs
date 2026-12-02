@@ -1,6 +1,6 @@
-//! A failure that no reader waits for is logged at `WARN`. The test is alone in its binary: tracing keeps whether a
-//! callsite is enabled for the whole process, and the tests of other files, which run with no subscriber, would turn it
-//! off.
+//! A failure that no reader waits for is logged at `WARN`. The tests are alone in their binary, each with its
+//! subscriber: tracing keeps whether a callsite is enabled for the whole process, and the tests of other files, which
+//! run with no subscriber, would turn it off.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use quoll_cache::{Cache, Policy};
 use tokio::sync::watch;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use tracing_subscriber::util::SubscriberInitExt;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -67,7 +67,7 @@ async fn a_failure_no_reader_waits_for_is_logged_at_warn() {
     );
 
     value.get().await.unwrap();
-    // The warm reload starts 10 s after the second load ends, and fails a second later.
+    // The warm reload starts 9 s after the second load ends, and fails a second later.
     ended
         .subscribe()
         .wait_for(|count| *count >= 3)
@@ -77,5 +77,67 @@ async fn a_failure_no_reader_waits_for_is_logged_at_warn() {
         logs.text().contains("WARN") && logs.text().contains("the source is down"),
         "{}",
         logs.text()
+    );
+    assert!(
+        logs.text().contains("retry_in=2s"),
+        "the wait before the next try: {}",
+        logs.text()
+    );
+}
+
+/// Logs to `logs` in this thread, until the guard is dropped.
+fn logging(logs: &Logs) -> tracing::subscriber::DefaultGuard {
+    let writer = logs.clone();
+
+    tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish()
+        .set_default()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_source_that_fails_at_once_is_asked_five_times_in_its_first_minute_whatever_the_reads() {
+    let logs = Logs::default();
+    let _logging = logging(&logs);
+    let loads = Arc::new(watch::Sender::new(0));
+    // An informer: the first load gives a value, and each one after fails at once.
+    let value: Cache<u32> = Cache::builder()
+        .source(&loads)
+        .expire_after(Policy::fresh(600 * SECOND).stale(Duration::MAX).warm())
+        .build(|loads: Arc<watch::Sender<u32>>, _| async move {
+            loads.send_modify(|count| *count += 1);
+            match *loads.borrow() {
+                1 => Ok(1),
+                _ => Err("connection refused".to_owned()),
+            }
+        });
+    let tried = || (*loads.borrow() - 1, logs.text().matches(" WARN ").count());
+
+    value.get().await.unwrap();
+    // The warm reload at 540 s is the first to fail. From then on, a thousand reads a second.
+    sleep(540 * SECOND).await;
+
+    let down = Instant::now();
+    let mut first_minute = None;
+
+    while down.elapsed() < 120 * SECOND {
+        assert_eq!(value.get().await.ok(), Some(1), "fresh, then stale");
+        if first_minute.is_none() && down.elapsed() >= 60 * SECOND {
+            first_minute = Some(tried());
+        }
+
+        sleep(Duration::from_millis(1)).await;
+    }
+
+    assert_eq!(
+        first_minute,
+        Some((5, 5)),
+        "at 540, 542, 546, 554 and 570 s"
+    );
+    assert_eq!(
+        tried(),
+        (6, 6),
+        "then at 602 s: a stale read starts nothing in the wait"
     );
 }

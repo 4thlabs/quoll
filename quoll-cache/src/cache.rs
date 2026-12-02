@@ -75,8 +75,13 @@ pub trait Shape: Clone + Send + Sync + 'static + sealed::Sealed {
 }
 
 pub(crate) mod sealed {
-    /// Only this crate implements [`Shape`](super::Shape) and [`Join`](crate::Join).
+    /// Only this crate implements [`Shape`](super::Shape): for [`One`](super::One), and for every
+    /// [`Key`](super::Key), whose blanket impl leaves no other type to implement it for.
     pub trait Sealed {}
+
+    /// Only this crate implements [`Join`](crate::Join): for [`NoTags`](crate::NoTags) and [`Tags`](crate::Tags).
+    /// A seal of its own, as every key is [`Sealed`].
+    pub trait Joins {}
 }
 
 impl sealed::Sealed for One {}

@@ -1,7 +1,7 @@
 # Caching
 
 > [!NOTE]
-> **Validated** by the maintainer on 2026-12-01.
+> **Validated** by the maintainer on 2026-12-02.
 
 **`quoll-cache`** keeps values on the server: any async call of the app, kept in a `Cache` field of its state. A value
 is loaded once, read by many, and kept by time, by event, or by both. It is a crate of its own, in this repository,
@@ -53,6 +53,7 @@ impl Policy {
     pub const fn fresh(fresh: Duration) -> Self;
     pub const fn stale(self, stale: Duration) -> Self;
     pub const fn warm(self) -> Self;
+    pub const fn retry(self, first: Duration) -> Self;  // the first wait after a failed load, 2 s by default
 }
 pub trait Expiry<V, K = One> { fn policy(&self, key: &K, value: &V) -> Policy; }   // Policy implements it
 
@@ -103,10 +104,15 @@ async fn main() -> Result<(), quoll_cache::Error> {
 A `Policy` says how long a value is used once it is loaded.
 
 - **`fresh(d)`**: for `d` after its load ends, a read gets the value as it is.
-- **`.stale(s)`**: for `s` after that, a read still gets it at once, and starts a reload in the background. Past
-  both, the value is expired: a read waits for a new load. `stale` is zero by default. `Duration::MAX` keeps the value
-  for ever.
-- **`.warm()`**: the value is reloaded `fresh` after each load ends, with no reader, from its first load on.
+- **`.stale(s)`**: for `s` after that, a read still gets it at once, and starts a reload in the background, unless
+  the last load failed less than its wait ago (see [Errors and panics](#errors-and-panics)). Past both, the value is
+  expired: a read waits for a new load. `stale` is zero by default. `Duration::MAX` keeps the value for ever.
+- **`.warm()`**: the value is reloaded with no reader at 9/10 of `fresh` after each load ends, from its first load on.
+  The last tenth of `fresh` is the reload's budget: a reload that ends within it leaves no reader waiting, with or
+  without a `stale`. A value fresh for a minute, whose load takes a second, starts its reload 54 s after each load
+  ends, and no read waits.
+- **`.retry(first)`**: after a failed load, the next load with no reader waits `first`, doubled at each failure in a
+  row, up to `fresh`. 2 s by default (see [Errors and panics](#errors-and-panics)).
 - A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
   `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it. With a `stale`, it is kept for
   its `stale`.
@@ -128,13 +134,17 @@ const TTL: Policy = Policy::fresh(MINUTE);
 const SWR: Policy = Policy::fresh(MINUTE).stale(Duration::from_secs(600));
 /// Refresh-ahead.
 const AHEAD: Policy = Policy::fresh(MINUTE).warm();
-/// An informer: loaded at the start, reloaded at each event, and every 10 minutes as the net for a lost event.
+/// An informer: loaded at the start, reloaded at each event, and every 9 minutes as the net for a lost event.
 const INFORMER: Policy = Policy::fresh(Duration::from_secs(600)).stale(Duration::MAX).warm();
 /// Coalescing alone.
 const COALESCE: Policy = Policy::fresh(Duration::ZERO);
+/// Stale-while-revalidate on a source slow to come back: tried again 10 s after a failure, 20 s, 40 s, then a minute.
+const PATIENT: Policy = Policy::fresh(MINUTE)
+    .stale(Duration::from_secs(600))
+    .retry(Duration::from_secs(10));
 
 fn main() {
-    let _ = (TTL, SWR, AHEAD, INFORMER, COALESCE);
+    let _ = (TTL, SWR, AHEAD, INFORMER, COALESCE, PATIENT);
 }
 ```
 
@@ -189,7 +199,31 @@ fn main() {
 - On a `current_thread` runtime, a load runs only while that runtime is driven, inside its `block_on`. A reader on
   another runtime waits for it. The cache cannot detect it, as tokio cannot.
 - A runtime that stops ends the load running on it and the refresh queued after it. Their readers get an `Error`
-  that is not a panic. The value kept stays, and the window and the warm reloads go on from the key's next call.
+  that is not a panic: "the load of a cached value was dropped before it ended". The value kept stays, and the window
+  and the warm reloads go on from the key's next call.
+
+```rust
+use quoll_cache::Cache;
+
+fn main() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let config: Cache<String> =
+        Cache::builder().build(|(), _| async { Ok::<_, String>("debug = false".to_owned()) });
+    let handle = runtime.handle().clone();
+    let off = config.clone();
+
+    // A thread with no runtime of its own enters one: the refresh loads on it.
+    let refreshed = std::thread::spawn(move || {
+        let _entered = handle.enter();
+
+        off.refresh()
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(runtime.block_on(async { refreshed.await }).unwrap(), "debug = false");
+}
+```
 
 ## Events
 
@@ -327,20 +361,30 @@ fn main() {
 - A load that fails gives its error to the readers that wait for it, as a `quoll_cache::Error`. Every reader of that
   load gets a clone of it.
 - The `Error` shows as the loader's error, keeps its `source()`, and gives it back by `downcast_ref::<E>()`.
-- Nothing is kept of a failed load: the next read loads again.
+- Nothing is kept of a failed load. A read with no usable value loads again, and gets the error of its own load.
 - A reload that fails leaves the value it would have replaced, while that value is stale.
+- After a failed load, a load with no reader waits: 2 s, doubled at each failure in a row, up to `fresh`. A stale
+  read meanwhile gets the stale value and starts nothing. A warm reload starts at the end of the wait. Against a
+  source that fails at once, a value read a thousand times a second is loaded 5 times in the first minute, then once
+  per `fresh`.
+- A read with no usable value, a `refresh`, awaited or not, and the end of a `refresh_after` window load at once,
+  whatever the wait. A success ends the wait, and so does an invalidation or an eviction. `changes()` sees nothing of
+  a failure.
+- `Policy::retry(first)` sets the first wait. `Duration::ZERO` tries again at the next read, and a warm reload still
+  waits 9/10 of `fresh`, so that it never loops on a source that fails.
 - A failure that no reader waits for is logged at `WARN`, through `tracing`: a stale reload, a warm one, or a refresh
-  nobody awaits.
-- A warm value whose reload fails is tried again `fresh` after. There is no other backoff.
-- A load that panics gives each reader that waits for it an `Error` whose `is_panic()` is true. The kept value stays,
-  and the next read loads again.
+  nobody awaits. The field `retry_in` gives the wait before the next load with no reader.
+- A load, or an `Expiry`, that panics gives each reader that waits for it an `Error` whose `is_panic()` is true. The
+  kept value stays, and the next read loads again.
 - A panic in the `PartialEq` of a value, in the `Drop` of a value the cache replaces, invalidates or evicts, or in the
   `Display` of an error the cache logs, is caught and logged at `WARN`. The key goes on loading, and the call that
   invalidated or evicted it returns.
 - In a quoll handler, `?` turns an `Error` into a `quoll::Error`. The one the load gave, when it was one, keeps its
-  status and its text.
-- Any other error, or a panic, is answered 502 with the status alone, as an internal error is. The server logs it,
-  with its sources, through `tracing`. Its text never reaches the response, as it may hold a URL with its key.
+  status, its headers and its text.
+- Any other error, or a panic, is answered 502 with the status alone, as an internal error is:
+  `{"type":"about:blank","title":"Bad Gateway","status":502}`. The server logs it with its sources, through
+  `tracing`, each reqwest URL there without its credentials, its query and its fragment. Its text never reaches the
+  response, as it may hold a URL with its key.
 - The error of an api with `#[error(F)]`, a `quoll::Error<F>`, is converted in the load with
   `.map_err(<quoll::Error>::from)`, so that it keeps its status, its headers and its text. Unconverted, it is a 502 that
   is logged, and whose text is never sent.
@@ -470,4 +514,4 @@ fn main() {
 - The feature `server` depends on `quoll-cache`.
 - `quoll::Error` is `Clone`, its sources in an `Arc`, as the readers of one load share its error.
 - `From<quoll_cache::Error> for quoll::Error`: the error the load gave, when it was a `quoll::Error`. Any other is a
-  502 of the server's own, logged with its sources and answered with its status alone.
+  502 of the server's own, logged with its sources, the URLs stripped, and answered with its status alone.
