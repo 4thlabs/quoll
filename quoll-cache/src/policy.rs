@@ -11,7 +11,7 @@ use std::time::Duration;
 /// - [`.warm()`](Policy::warm): the value is reloaded with no reader at 9/10 of `fresh` after each load ends, from
 ///   its first load on.
 /// - [`.retry(first)`](Policy::retry): after a failed load, a load with no reader, a stale read's or a warm one, waits
-///   `first`, doubled at each failure in a row, up to `fresh`. 2 s by default.
+///   `first`, doubled at each failure in a row, up to `fresh`, or `first` when `fresh` is shorter. 2 s by default.
 ///
 /// A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
 /// `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it. With a `stale`, it is kept for
@@ -93,13 +93,14 @@ impl Policy {
         Self { warm: true, ..self }
     }
 
-    /// After a failed load, a load with no reader waits `first`, doubled at each failure in a row, up to `fresh`. A
+    /// After a failed load, a load with no reader waits `first`, doubled at each failure in a row, up to `fresh`, or
+    /// `first` when `fresh` is shorter. A
     /// stale read meanwhile gets the stale value and starts nothing, and a warm reload starts at the end of the wait.
     /// A read with no usable value, a [`refresh`](crate::Cache::refresh) and the end of a
     /// [`refresh_after`](crate::Cache::refresh_after) window load at once. A success, an invalidation or an eviction
     /// ends the wait. 2 s by default.
     ///
-    /// `Duration::ZERO` tries again at the next read. A warm reload then still waits 9/10 of `fresh`, so that it does
+    /// A `first` above `fresh` is kept. `Duration::ZERO` tries again at the next read. A warm reload then still waits 9/10 of `fresh`, so that it does
     /// not loop on a source that fails.
     ///
     /// ```
@@ -138,7 +139,8 @@ impl Policy {
     pub(crate) fn retry_after(&self, before: Option<Duration>) -> Duration {
         before
             .map_or(self.retry, |wait| wait.saturating_mul(2))
-            .min(self.fresh)
+            // Never under `first`: a value fresh for less than its retry would otherwise wait less than it says.
+            .min(self.fresh.max(self.retry))
     }
 }
 
