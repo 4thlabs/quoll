@@ -50,15 +50,24 @@ const REDACTED: &str = "[redacted]";
 
 /// `text`, each token after a `Bearer ` replaced: the token of RFC 6750, `Authorization: Bearer <token>`, as a client
 /// error or a log may write it.
+///
+/// The scheme's name is read in any case, as RFC 9110 has it. Written `Bearer`, any token after it goes. Written
+/// otherwise, `bearer` or `BEARER`, the word is also prose, `the bearer of the token`: the token goes when it comes
+/// after a `:` or a `=`, as a header writes it, or when it holds a digit or one of `-._~+/=`, as a token does.
 fn without_bearer(text: &str) -> Cow<'_, str> {
+    const WORD: &[u8] = b"bearer";
+
     let bytes = text.as_bytes();
     let mut out = String::new();
     let mut done = 0;
     let mut at = 0;
 
-    while let Some(found) = text[at..].find("Bearer") {
+    while let Some(found) = bytes.get(at..).and_then(|rest| {
+        rest.windows(WORD.len())
+            .position(|word| word.eq_ignore_ascii_case(WORD))
+    }) {
         let start = at + found;
-        let mut token = start + "Bearer".len();
+        let mut token = start + WORD.len();
 
         at = token;
 
@@ -67,10 +76,7 @@ fn without_bearer(text: &str) -> Cow<'_, str> {
             continue;
         }
 
-        let spaces = bytes[token..]
-            .iter()
-            .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
-            .count();
+        let spaces = blanks(&bytes[token..]);
 
         if spaces == 0 {
             continue;
@@ -80,13 +86,27 @@ fn without_bearer(text: &str) -> Cow<'_, str> {
 
         let length = bytes[token..]
             .iter()
-            .take_while(|&&byte| {
-                byte.is_ascii_alphanumeric()
-                    || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=')
-            })
+            .take_while(|&&byte| byte.is_ascii_alphanumeric() || is_token_mark(byte))
             .count();
 
         if length == 0 {
+            continue;
+        }
+
+        let written = &bytes[token..token + length];
+        let before = &bytes[..start];
+        let mark = before.len()
+            - before
+                .iter()
+                .rev()
+                .take_while(|&&byte| is_blank(byte))
+                .count();
+        let header = mark > 0 && matches!(before[mark - 1], b':' | b'=');
+        let tokenish = written
+            .iter()
+            .any(|&byte| byte.is_ascii_digit() || is_token_mark(byte));
+
+        if &bytes[start..start + WORD.len()] != b"Bearer" && !header && !tokenish {
             continue;
         }
 
@@ -102,6 +122,21 @@ fn without_bearer(text: &str) -> Cow<'_, str> {
 
     out.push_str(&text[done..]);
     Cow::Owned(out)
+}
+
+/// The marks of RFC 6750's `b64token`, besides letters and digits.
+fn is_token_mark(byte: u8) -> bool {
+    matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=')
+}
+
+/// A space or a tab.
+fn is_blank(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
+}
+
+/// The spaces and tabs that begin `bytes`.
+fn blanks(bytes: &[u8]) -> usize {
+    bytes.iter().take_while(|&&byte| is_blank(byte)).count()
 }
 
 /// `text`, each URL in it without its credentials, its query and its fragment.
@@ -154,11 +189,13 @@ fn scheme_start(before: &str) -> usize {
     start
 }
 
-/// Where the URL that goes on at `from` ends: at a space, a quote or an angle bracket, less a punctuation mark that
-/// ends a sentence or a closing bracket with no opening one in the URL, as `(https://...)` writes it.
+/// Where the URL that goes on at `from` ends: at a space, a double quote, a backtick or an angle bracket, less a
+/// punctuation mark that ends a sentence, a single quote, or a closing bracket with no opening one in the URL, as
+/// `(https://...)` writes it. A single quote inside goes on: a URL does not encode it in a path or a password,
+/// `/users/o'brien`.
 fn url_end(text: &str, from: usize) -> usize {
     let mut end = text[from..]
-        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`'))
         .map_or(text.len(), |at| from + at);
 
     // The brackets of the URL, counted once: each closing one trimmed is one less, so that the trim stays linear.
@@ -178,7 +215,7 @@ fn url_end(text: &str, from: usize) -> usize {
             return end;
         };
         let trailing = match last {
-            '.' | ',' | ';' | ':' | '!' => true,
+            '.' | ',' | ';' | ':' | '!' | '\'' => true,
             _ => match pairs.iter().position(|(_, close)| *close == last) {
                 Some(at) if opened[at] < closed[at] => {
                     closed[at] -= 1;
@@ -196,13 +233,18 @@ fn url_end(text: &str, from: usize) -> usize {
 }
 
 /// `url` without its credentials, its query and its fragment; `authority` is where its authority begins, after `://`.
+///
+/// The credentials go up to the last `@` of the URL, and the host comes after it: a password may hold a `/`, a `?` or
+/// a `#` that it does not encode, `postgres://app:Zx9/k+Q@db:5432/notes`, so the user and the password always go. An
+/// `@` in a path or a query is read the same way, and the URL then loses its host, never a secret.
 fn stripped_url(url: &str, authority: usize) -> String {
     let tail = &url[authority..];
-    let host_end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
-    let host = match tail[..host_end].rfind('@') {
-        Some(at) => &tail[at + 1..host_end],
-        None => &tail[..host_end],
+    let tail = match tail.rfind('@') {
+        Some(at) => &tail[at + 1..],
+        None => tail,
     };
+    let host_end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+    let host = &tail[..host_end];
     let path = &tail[host_end..];
     let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
 
@@ -314,6 +356,35 @@ mod tests {
                 "two: http://a/ and http://b/",
             ),
             ("http://127.0.0.1:1/today", "http://127.0.0.1:1/today"),
+            // A single quote, which a URL does not encode in a path or a password, goes on.
+            (
+                "GET http://api.example/users/o'brien?api_key=K failed",
+                "GET http://api.example/users/o'brien failed",
+            ),
+            ("http://ana:pa'ss@h/ refused", "http://h/ refused"),
+            (
+                "fetching 'https://x.example/p?key=s3cret' failed",
+                "fetching 'https://x.example/p' failed",
+            ),
+            // A `/`, a `?` or a `#` that a password does not encode: the credentials go up to the last `@`.
+            (
+                "cannot reach postgres://app:Zx9/k+Q@db:5432/notes",
+                "cannot reach postgres://db:5432/notes",
+            ),
+            (
+                "redis://:pa#ss@cache:6379 refused",
+                "redis://cache:6379 refused",
+            ),
+            ("redis://:pa?ss@cache:6379/0", "redis://cache:6379/0"),
+            // The cost of that rule: an `@` in a path or a query takes the host with it, never leaves a secret.
+            (
+                "https://medium.example/@ana/post?key=s3cret",
+                "https://ana/post",
+            ),
+            (
+                "https://h.example/p?email=ana@x.example",
+                "https://x.example",
+            ),
         ];
 
         for (text, expected) in cases {
@@ -357,6 +428,24 @@ mod tests {
                 "GET https://x.example/p?key=s3cret with Bearer s3cret",
                 "GET https://x.example/p with Bearer [redacted]",
             ),
+            // The scheme's name in any case, as RFC 9110 reads it.
+            (
+                "authorization: bearer opaquetoken",
+                "authorization: bearer [redacted]",
+            ),
+            (
+                "Authorization=BEARER opaquetoken",
+                "Authorization=BEARER [redacted]",
+            ),
+            (
+                "invalid bearer eyJhbGciOi.c2ln",
+                "invalid bearer [redacted]",
+            ),
+            ("rejected: BEARER t0ken", "rejected: BEARER [redacted]"),
+            (
+                "the bEaReR abc-def was refused",
+                "the bEaReR [redacted] was refused",
+            ),
         ];
 
         for (text, expected) in cases {
@@ -366,6 +455,9 @@ mod tests {
         for text in [
             "a Bearer, then nothing",
             "the bearer of the token",
+            "The BEARER of the token",
+            "bearer authentication failed",
+            "bearer: none given",
             "UnBearer s3cret",
             "Bearer",
             "Bearer \"quoted\"",
@@ -386,6 +478,10 @@ mod tests {
             "a://b?c ".repeat(mebibyte / 8),
             "Bearer ".repeat(mebibyte / 7),
             "Bearer t ".repeat(mebibyte / 9),
+            "bearer ".repeat(mebibyte / 7),
+            "x: bearer of ".repeat(mebibyte / 13),
+            format!("http://{}@", "@".repeat(mebibyte)),
+            "a'b://c'@d ".repeat(mebibyte / 11),
         ];
 
         for shape in shapes {
