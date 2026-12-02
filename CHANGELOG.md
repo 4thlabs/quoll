@@ -23,6 +23,8 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.12.0" }
   `Cache::builder()`, and `?` into a `quoll::Error`, now `Clone` ([#156](https://github.com/4thlabs/quoll/issues/156)).
 - **`quoll::log::Scrubbed`**: masks URL userinfo, sensitive values and `Bearer` tokens as `REDACTED` in every log line,
   in place; add `.with_writer(|| quoll::log::Scrubbed::new(std::io::stdout()))` ([#156](https://github.com/4thlabs/quoll/issues/156)).
+- **Known limits of `Scrubbed`**: single quotes in JSON, escapes in a JSON value, spaces in a quoted value, spaced
+  names, `with_keys` names beyond `[A-Za-z0-9_-]`, Basic, API-key and cookie headers ([#162](https://github.com/4thlabs/quoll/issues/162)).
 
 ### Changed
 

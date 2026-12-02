@@ -606,16 +606,36 @@ tracing_subscriber::fmt()
   `x-amz-signature`, `x-goog-credential` and `x-goog-signature`.
 - `key`, `auth` and `sig` also name fields that are no secret, such as `key=user:42`. They are masked only in a query
   or a fragment. A JSON value that is not a string, `"token":12345`, is kept.
-- A `Bearer` token shows as `Bearer REDACTED`. `Bearer` is read in any case. Written in lowercase, the token is
-  masked after an `authorization` name, as in `"authorization":"bearer …"`. Elsewhere it is masked when it looks
-  like one: it holds a digit or one of `-._~+/=`, or is 16 characters long or more. So `bearer token expired`,
-  `realm="api"` and `bearer status=500` stay as they are.
+- A `Bearer` token shows as `Bearer REDACTED`. `Bearer`, written so, masks the word after it, but a `name=value`:
+  `Bearer token expired` shows as `Bearer REDACTED expired`. Written in another case, the token is masked after an
+  `authorization` name, as in `"authorization":"bearer …"`. Elsewhere it is masked when it looks like one: it holds a
+  digit or one of `-._~+/=`, or is 16 characters long or more. So `bearer token expired`, `realm="api"` and
+  `bearer status=500` stay as they are.
 - A value ends at a quote, a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the
-  writer never eats the field after it. A JSON member is the exception: its value goes up to its closing quote. So
-  elsewhere, a secret that holds one of those bytes shows the part after it: `password=ab,cd` shows as
-  `password=REDACTED,cd`.
+  writer never eats the field after it. So a secret that holds one of those bytes shows the part after it:
+  `password=ab,cd` shows as `password=REDACTED,cd`.
 - After a port, an `@` in the path reads as the end of a password: `http://localhost:3000/@ana` shows as
   `http://REDACTED:REDACTED@ana`. An `@` in the query, `?email=ana@x.example`, ends no password.
+
+### What the writer misses
+
+In these cases, part of a secret reaches the log. Issue [#162](https://github.com/4thlabs/quoll/issues/162) is
+about fixing them.
+
+- A single-quoted value inside a JSON string is not masked. `{"message":"login with password='hunter2'"}` stays as
+  it is, and so does `{"dsn":"token: 'abc'"}`. The text formats give `password='REDACTED'`.
+- A JSON member's value is masked only up to its first escaped byte, `\"` or `\\`. The rest is logged:
+  `{"password":"ab\"cd"}` shows as `{"password":"REDACTED\"cd"}`.
+- A quoted value outside a JSON member is masked only up to its first space:
+  `password: "correct horse battery staple"` shows as `password: "REDACTED horse battery staple"`, and
+  `token="abc def"` as `token="REDACTED def"`.
+- A name is read over letters, digits, `_` and `-` alone. A key given to `with_keys` with any other byte, such as
+  `user.pin` or `filter[token]`, has no effect.
+- A name with a space before its `=` or `:` is not matched: `password = "hunter2"`, as TOML and config dumps write
+  it, or `"token" : "abc"`.
+- Only `Bearer` tokens are masked among credentials written in a header. `authorization: Basic dXNlcjpwYXNzd29yZA==`,
+  `x-api-key: abc123` and cookies stay as they are, unless the app marks the header sensitive with
+  `HeaderValue::set_sensitive`, so that its `Debug` shows `Sensitive`. quoll's client marks the ones it adds.
 
 The app adds its own keys with `Scrubbed::with_keys`, which takes them by value, such as names read from its config.
 The writer keeps them once, and `to` makes the writer of each event, which shares them:
@@ -633,7 +653,8 @@ tracing_subscriber::fmt()
 
 As with every framework, what does not go through the writer is the app's to keep clean:
 
-- A secret under a name that is not in the list, and not added with `with_keys`.
+- A secret under a name that is not in the list, and not added with `with_keys`, and the cases of
+  [What the writer misses](#what-the-writer-misses).
 - What is written elsewhere: `eprintln!`, the app's own response bodies, and another layer, such as an OpenTelemetry
   or a Sentry exporter. Their own pipelines redact, like the OpenTelemetry Collector's `redaction` processor. The span
   of `client::trace` records a failure's messages in `error.message` and `error.cause_chain` as they came, and an

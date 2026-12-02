@@ -56,13 +56,30 @@ use crate::text::scrubbed_bytes;
 ///
 /// Every other pair of a query stays, so that a log still says what was asked.
 ///
-/// A `bearer` written in another case is a token after an `authorization` name, `"authorization":"bearer …"`, or when
-/// it looks like one: a digit, a sign of RFC 6750's `b64token`, or 16 characters or more. So `bearer token expired`
-/// and `realm="api"` stay.
+/// `Bearer`, written so, masks the word after it, but a `name=value`: `Bearer token expired` shows as
+/// `Bearer REDACTED expired`. A `bearer` written in another case is a token after an `authorization` name,
+/// `"authorization":"bearer …"`, or when it looks like one: a digit, a sign of RFC 6750's `b64token`, or 16
+/// characters or more. So `bearer token expired` and `realm="api"` stay.
 ///
 /// A value ends at a quote, a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the
-/// scan never eats what follows it. A JSON member is the exception: its value goes up to its closing quote. So
-/// elsewhere, a secret that holds one of those bytes shows the part after it: `password=ab,cd` as `REDACTED,cd`.
+/// scan never eats what follows it. So a secret that holds one of those bytes shows the part after it:
+/// `password=ab,cd` as `REDACTED,cd`.
+///
+/// # Limits
+///
+/// In these cases, part of a secret reaches the log. [#162](https://github.com/4thlabs/quoll/issues/162) is about fixing them.
+///
+/// - A single-quoted value inside a JSON string is not masked: `{"message":"login with password='hunter2'"}` stays
+///   as it is, and so does `{"dsn":"token: 'abc'"}`.
+/// - A JSON member's value is masked only up to its first escaped byte, `\"` or `\\`, and the rest is logged:
+///   `{"password":"ab\"cd"}` shows as `{"password":"REDACTED\"cd"}`.
+/// - A quoted value outside a JSON member is masked only up to its first space:
+///   `password: "correct horse battery staple"` shows as `password: "REDACTED horse battery staple"`.
+/// - A name is read over letters, digits, `_` and `-` alone: see [`with_keys`](Scrubbed::with_keys).
+/// - A name with a space before its `=` or `:` is not matched: `password = "hunter2"`, `"token" : "abc"`.
+/// - Among the credentials of a header, only a `Bearer` token is masked: `authorization: Basic dXNlcjpwYXNzd29yZA==`,
+///   `x-api-key: abc123` and cookies stay, unless the app marks the header sensitive, so that its `Debug` shows
+///   `Sensitive`.
 #[derive(Debug, Clone)]
 pub struct Scrubbed<W> {
     inner: W,
@@ -77,8 +94,11 @@ impl<W: Write> Scrubbed<W> {
         Self { inner, keys: None }
     }
 
-    /// Scrubs what is written to `inner`, the values of `keys` masked too: the names of the app's own query keys that
-    /// hold a secret, compared in any case.
+    /// Scrubs what is written to `inner`, the values of `keys` masked too: the names of the app's own keys that hold a
+    /// secret, compared in any case.
+    ///
+    /// The scan reads a name over letters, digits, `_` and `-` alone. A key with any other byte, such as `user.pin` or
+    /// `filter[token]`, has no effect ([#162](https://github.com/4thlabs/quoll/issues/162)).
     pub fn with_keys(inner: W, keys: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let keys: Arc<[String]> = keys.into_iter().map(Into::into).collect();
 
