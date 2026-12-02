@@ -579,8 +579,8 @@ action back when the server returns.
 
 quoll logs through `tracing`. The errors it logs are fields, with their sources, as they were returned: a 500's cause,
 a cached value's failure, a client's call. A key that `client::key` adds is not in them, because each scheme keeps
-its own secret out, unless a middleware after `key` wraps the error in a type of its own. Any other secret written in a log is the writer's to take out: a password in a DSN, a token in
-another API's text, a key in the app's own URL.
+its own secret out, unless a middleware after `key` wraps the error in a type of its own. Any other secret written in
+a log is the writer's to take out: a password in a DSN, a token in another API's text, a key in the app's own URL.
 
 `quoll::log::Scrubbed` is that writer. The app gives it to its subscriber, as in the example above:
 
@@ -592,16 +592,30 @@ tracing_subscriber::fmt()
 
 - The fmt layer writes each event in one write, and `Scrubbed` scrubs it whole: the event's fields, its message and
   the fields of its spans. That holds in every format: full, compact, pretty and JSON, with ANSI colours or not.
-- Each URL, of any scheme, loses its credentials: `postgres://app:hunter2@db:5432/notes` shows as
-  `postgres://db:5432/notes`.
-- In a URL's query and fragment, the value of a sensitive key shows as `REDACTED`, and every other pair stays:
-  `?city=paris&api_key=REDACTED`. The keys are compared in any case. They are `access_token`, `api_key`, `api-key`,
-  `apikey`, `auth`, `awsaccesskeyid`, `client_secret`, `id_token`, `key`, `passwd`, `password`, `pwd`,
+- The writer replaces the bytes of each secret with `REDACTED` where they are, and writes every other byte as it is.
+  A mask never covers a quote, a backtick, a backslash or a control byte, ESC and the line's end included. So a JSON
+  line still parses, and an ANSI line keeps its codes. Bytes that are not UTF-8 pass through.
+- The userinfo of each URL, of any scheme, is masked, and its host stays:
+  `postgres://app:hunter2@db:5432/notes` shows as `postgres://REDACTED:REDACTED@db:5432/notes`.
+- The value of a sensitive name is masked wherever it is written: in a URL's query or fragment, a hash route
+  included (`#/callback?access_token=REDACTED&state=s1`), in logfmt (`token=REDACTED`), in a JSON member
+  (`"password":"REDACTED"`) and in a `Debug` (`password: Some("REDACTED")`). Every other pair stays:
+  `?city=paris&api_key=REDACTED`. The names are compared in any case. They are `access_token`, `api_key`,
+  `api-key`, `apikey`, `auth`, `awsaccesskeyid`, `client_secret`, `id_token`, `key`, `passwd`, `password`, `pwd`,
   `refresh_token`, `secret`, `sig`, `signature`, `token`, `x-amz-credential`, `x-amz-security-token`,
   `x-amz-signature`, `x-goog-credential` and `x-goog-signature`.
-- A `Bearer` token shows as `Bearer [redacted]`. `Bearer` is read in any case. Written in lowercase, as prose writes
-  it, the token goes when it follows a `:` or a `=`, holds a digit or one of `-._~+/=`, or is 16 characters long or
-  more. So `the bearer of the token` stays as it is.
+- `key`, `auth` and `sig` also name fields that are no secret, such as `key=user:42`. They are masked only in a query
+  or a fragment. A JSON value that is not a string, `"token":12345`, is kept.
+- A `Bearer` token shows as `Bearer REDACTED`. `Bearer` is read in any case. Written in lowercase, the token is
+  masked after an `authorization` name, as in `"authorization":"bearer …"`. Elsewhere it is masked when it looks
+  like one: it holds a digit or one of `-._~+/=`, or is 16 characters long or more. So `bearer token expired`,
+  `realm="api"` and `bearer status=500` stay as they are.
+- A value ends at a quote, a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the
+  writer never eats the field after it. A JSON member is the exception: its value goes up to its closing quote. So
+  elsewhere, a secret that holds one of those bytes shows the part after it: `password=ab,cd` shows as
+  `password=REDACTED,cd`.
+- After a port, an `@` in the path reads as the end of a password: `http://localhost:3000/@ana` shows as
+  `http://REDACTED:REDACTED@ana`. An `@` in the query, `?email=ana@x.example`, ends no password.
 
 The app adds its own keys with `Scrubbed::with_keys`, which takes them by value, such as names read from its config.
 The writer keeps them once, and `to` makes the writer of each event, which shares them:
@@ -619,8 +633,7 @@ tracing_subscriber::fmt()
 
 As with every framework, what does not go through the writer is the app's to keep clean:
 
-- The `Debug` of a `url::Url` field writes the URL's parts as fields, with no `://`, so the writer does not read it as
-  a URL. Log a URL with `%url`, its `Display`.
+- A secret under a name that is not in the list, and not added with `with_keys`.
 - What is written elsewhere: `eprintln!`, the app's own response bodies, and another layer, such as an OpenTelemetry
   or a Sentry exporter. Their own pipelines redact, like the OpenTelemetry Collector's `redaction` processor. The span
   of `client::trace` records a failure's messages in `error.message` and `error.cause_chain` as they came, and an

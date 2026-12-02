@@ -64,17 +64,20 @@ cargo quoll dev                                                    # the notes s
 - `quoll-cache/`: values kept in memory, `Cache` and its builder, with no dependency on `quoll`. Users depend on it
   from git, at the same tag as `quoll`. `quoll`'s feature `server` depends on it, for `From<quoll_cache::Error>`. Its
   spec is `docs/cache.md`, whose Rust blocks the guides' crate runs.
-- `quoll-redact/`: `Scrubbed`, an `io::Write` wrapper that scrubs each write: URL credentials, the values of
-  sensitive query keys and `Bearer` tokens. `quoll` re-exports it as `quoll::log::Scrubbed`, which the guides and the
-  examples give their `tracing` subscriber. It has no feature and no dependency, and users never name it: its API
-  follows quoll's. Its tests hold the scan's corpus, false positives included.
+- `quoll-redact/`: `Scrubbed`, an `io::Write` wrapper that scrubs each write. It masks URL userinfo, the values of
+  sensitive names and `Bearer` tokens as `REDACTED` in place, and keeps every other byte. `quoll` re-exports it as
+  `quoll::log::Scrubbed`, which the guides and the examples give their `tracing` subscriber. It has no feature and no
+  dependency, and users never name it: its API follows quoll's. Its tests hold the scan's corpus, false positives
+  included, and the property test: random lines whose delimiters, ANSI codes and JSON must survive the scrub. A mask
+  never covers a byte of `is_quoting`: a new rule of the scan keeps that, and the property test checks it.
 
   Secrets are kept out at their source and at the logger, never in the error types. An error that quoll or
   quoll-cache keeps is the error given. A helper that adds a secret takes it back out on the way up, as
   `client::key` does with its query pairs, or marks it sensitive, as its headers are. A new log point of quoll
   records an error as a field, never the `Debug` of a foreign value such as a `url::Url`. quoll's
-  `tests/scrubbed_logs.rs` runs the family of secrets through every log and every reader, and
-  `tests/key_taken_back.rs` every observer above `key`: a new row or a new column goes there.
+  `tests/scrubbed_logs.rs` runs the family of secrets through every log and every reader,
+  `tests/log_family.rs` every format of a line times every place of a secret, and `tests/key_taken_back.rs` every
+  observer above `key`: a new row or a new column goes there.
 - `quoll-cli/`: the binary `cargo-quoll`, which runs `cargo quoll gen`, `build` and `dev`. A workspace configures it in
   its `[workspace.metadata.quoll]`, like the notes example does. It does not depend on `quoll`: it runs the contract's
   binary. Its tests run it on a small workspace under `tests/fixture/`, copied for each test. The fixture's server and

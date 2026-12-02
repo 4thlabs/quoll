@@ -21,8 +21,8 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.12.0" }
 
 - **`quoll-cache`**: values loaded once for every reader, fresh then stale, warm, refreshed by event, with `Tags`;
   `Cache::builder()`, and `?` into a `quoll::Error`, now `Clone` ([#156](https://github.com/4thlabs/quoll/issues/156)).
-- **`quoll::log::Scrubbed`**: scrubs URL credentials, sensitive query values and `Bearer` tokens from every log line;
-  add `.with_writer(|| quoll::log::Scrubbed::new(std::io::stdout()))` ([#156](https://github.com/4thlabs/quoll/issues/156)).
+- **`quoll::log::Scrubbed`**: masks URL userinfo, sensitive values and `Bearer` tokens as `REDACTED` in every log line,
+  in place; add `.with_writer(|| quoll::log::Scrubbed::new(std::io::stdout()))` ([#156](https://github.com/4thlabs/quoll/issues/156)).
 
 ### Changed
 

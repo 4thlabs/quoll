@@ -7,5 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dev-dependencies]
+# The property test writes its lines into JSON, and checks the scrubbed ones still parse.
+serde_json = "1"
+
 [lints]
 workspace = true

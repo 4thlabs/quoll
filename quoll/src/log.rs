@@ -3,9 +3,8 @@
 //!
 //! quoll logs the errors it keeps as fields, with their sources, as the app returned them. A key that
 //! `client::key` adds is not in them: each scheme keeps its own secret out, unless a middleware after `key` wraps the
-//! error in a type of its own. Every other secret written in a log, a
-//! password in a DSN, a token in another API's URL or text, is the writer's to take out, in quoll's lines and in the
-//! app's own:
+//! error in a type of its own. Every other secret written in a log, a password in a DSN, a token in another API's URL
+//! or text, is the writer's to take out, in quoll's lines and in the app's own:
 //!
 //! ```
 //! tracing_subscriber::fmt()
@@ -14,15 +13,17 @@
 //! ```
 //!
 //! The fmt layer writes each event in one write, its spans' fields included, in text, in JSON and with ANSI colours,
-//! and the writer scrubs it whole: each URL loses its credentials, the values of its sensitive query keys show as
-//! `REDACTED`, and each `Bearer` token as `Bearer [redacted]`. The app adds its own keys with
+//! and the writer scrubs it whole. It replaces the bytes of each secret with `REDACTED` where they are, and writes every
+//! other byte as it is, so that a JSON line still parses and an ANSI line keeps its codes: the userinfo of each URL,
+//! the value of each sensitive name, in a query, a fragment, logfmt, JSON or a `Debug`, and each `Bearer` token.
+//! [`Scrubbed`] gives the rules and their limits. The app adds its own keys with
 //! [`Scrubbed::with_keys`], by value, and [`Scrubbed::to`] makes the writer of each event, which shares them.
 //!
 //! # What stays the app's
 //!
 //! As in every framework, what does not go through the writer is the app's:
 //!
-//! - the `Debug` of a `url::Url` field, which writes its parts with no `://`: log a URL with `%url`, its `Display`;
+//! - a secret under a name that is neither in the list nor added with [`Scrubbed::with_keys`];
 //! - what is written elsewhere: `eprintln!`, the app's own response bodies, another layer such as an OpenTelemetry or a
 //!   Sentry exporter, whose own pipeline redacts. The span of `client::trace` records a failure's messages in
 //!   `error.message` and `error.cause_chain` as they came: an exporter sends them past the writer;
