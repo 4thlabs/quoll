@@ -4,13 +4,17 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::task::Poll;
 use std::time::Duration;
 
 use quoll_cache::{Cache, Changes, Expiry, Policy};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
+use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -257,33 +261,150 @@ async fn a_key_no_longer_followed_has_no_task() {
     let mut tab = value.changes();
 
     assert_eq!(next(&mut tab).await, "ok(1)");
-    sleep(SECOND).await;
-    assert_eq!(
-        metrics.num_alive_tasks(),
-        1,
-        "the worker sleeps until 54 min"
-    );
-    drop(tab);
+    // The worker that `next` started runs its first step, and sleeps until the warm reload at 54 min.
+    yield_now().await;
+    assert_eq!(metrics.num_alive_tasks(), 1, "the worker sleeps");
+
     let dropped = tokio::time::Instant::now();
 
-    let settled = timeout(SECOND, async {
-        while metrics.num_alive_tasks() != 0 {
-            sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await;
-
-    assert!(
-        settled.is_ok(),
-        "{} tasks after the last follower",
-        metrics.num_alive_tasks()
+    drop(tab);
+    // Woken, the worker exits at its next step: no time passes, and nothing else runs meanwhile.
+    yield_now().await;
+    assert_eq!(
+        metrics.num_alive_tasks(),
+        0,
+        "no task after the last follower"
     );
-    assert!(
-        dropped.elapsed() < SECOND,
-        "exited at {:?}",
-        dropped.elapsed()
-    );
+    assert_eq!(dropped.elapsed(), Duration::ZERO);
     assert_eq!(source.loads(), 1);
+}
+
+// A value kept for the followers alone goes with the last of them.
+#[tokio::test(start_paused = true)]
+async fn a_value_kept_for_its_followers_alone_goes_with_the_last_one() {
+    let source = Source::new();
+    let cache = keyed(LONG, 2, &source);
+
+    cache.get(1).await.unwrap();
+    source.zero.store(true, SeqCst);
+
+    let tab = cache.changes(9);
+
+    cache.get(9).await.unwrap();
+    drop(tab);
+    source.zero.store(false, SeqCst);
+    cache.get(2).await.unwrap();
+    cache.get(1).await.unwrap();
+    assert_eq!(source.loads(), 3, "key 9 left no entry to evict key 1 for");
+}
+
+// A follower of a key invalidated or evicted before its first `next`.
+#[tokio::test(start_paused = true)]
+async fn a_follower_of_a_key_gone_before_its_first_next_ends_at_once() {
+    let source = Source::new();
+    let cache = keyed(LONG, 2, &source);
+
+    cache.get(1).await.unwrap();
+
+    let mut invalidated = cache.changes(1);
+
+    cache.invalidate(&1);
+    assert_eq!(next(&mut invalidated).await, "end", "not the value removed");
+
+    cache.get(2).await.unwrap();
+
+    let mut evicted = cache.changes(2);
+
+    cache.get(3).await.unwrap();
+    cache.get(4).await.unwrap();
+    assert_eq!(next(&mut evicted).await, "end", "not the value evicted");
+}
+
+/// A value whose `Drop` panics once `breaks` is set, at the first of its clones dropped then.
+#[derive(Debug, Clone)]
+struct Fragile(Arc<AtomicBool>);
+
+impl PartialEq for Fragile {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Drop for Fragile {
+    fn drop(&mut self) {
+        assert!(!self.0.swap(false, SeqCst), "the value's Drop panicked");
+    }
+}
+
+// The last value of a key gone, which only its follower's channel still holds.
+#[tokio::test(start_paused = true)]
+async fn a_follower_dropped_after_its_key_drops_the_last_value_with_its_panic_caught() {
+    let breaks = Arc::new(AtomicBool::new(false));
+    let value: Cache<Fragile> = Cache::builder()
+        .source(&breaks)
+        .build(|breaks: Arc<AtomicBool>, _| async move { Ok::<_, String>(Fragile(breaks)) });
+
+    value.get().await.unwrap();
+
+    let tab = value.changes();
+
+    value.invalidate();
+    breaks.store(true, SeqCst);
+    drop(tab);
+    assert!(!breaks.load(SeqCst), "dropped there, its panic caught");
+}
+
+// A follower that waits while its key's worker runs on a runtime that stops.
+#[test]
+fn a_waiting_follower_restarts_the_reloads_once_its_keys_runtime_stops() {
+    let loads = Arc::new(AtomicU64::new(0));
+    let value: Cache<u64> = Cache::builder()
+        .source(&loads)
+        .expire_after(Policy::fresh(Duration::from_millis(200)).stale(Duration::MAX))
+        .build(|loads: Arc<AtomicU64>, _| async move {
+            Ok::<_, String>(loads.fetch_add(1, SeqCst) + 1)
+        });
+    let first = real_time();
+    // The follower's first `next` starts the key's worker on the first runtime.
+    let mut tab = first.block_on(async {
+        value.get().await.unwrap();
+
+        let mut tab = value.changes();
+
+        assert_eq!(tab.next().await.map(Result::ok), Some(Some(1)));
+        tab
+    });
+    let (waiting, waits) = std::sync::mpsc::channel();
+    let follower = std::thread::spawn(move || {
+        real_time().block_on(async move {
+            let mut next = std::pin::pin!(tab.next());
+            let polled = poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx).is_pending())).await;
+
+            assert!(polled, "the follower waits");
+            waiting.send(()).unwrap();
+            timeout(10 * SECOND, next).await
+        })
+    });
+
+    waits.recv().unwrap();
+    // The worker is dropped with its runtime, while the follower waits on its own.
+    drop(first);
+
+    let told = follower.join().unwrap();
+
+    assert_eq!(
+        told.ok().flatten().map(Result::ok),
+        Some(Some(2)),
+        "reloaded on the follower's runtime"
+    );
+}
+
+/// A runtime of one thread, on real time.
+fn real_time() -> Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
 }
 
 // A runtime that stops while a key is followed.
@@ -439,11 +560,27 @@ async fn each_follower_compares_each_new_value_once() {
     }
 
     COMPARED.set(0);
-    for version in [2, 2, 3, 3, 4, 4] {
+    for (version, differs) in [
+        (2, true),
+        (2, false),
+        (3, true),
+        (3, false),
+        (4, true),
+        (4, false),
+    ] {
         source.version.store(version, SeqCst);
         value.refresh().await.unwrap();
+
+        // One poll of each follower: it compares the value with the one it gave last, and tells it or waits.
         for tab in &mut tabs {
-            let _ = timeout(Duration::from_millis(1), tab.next()).await;
+            let polled = poll_fn(|cx| Poll::Ready(pin!(tab.next()).poll(cx))).await;
+            let told = match polled {
+                Poll::Ready(Some(Ok(told))) => Some(told.version),
+                Poll::Pending => None,
+                other => panic!("{other:?}"),
+            };
+
+            assert_eq!(told, differs.then_some(version), "version {version}");
         }
     }
 

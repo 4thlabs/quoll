@@ -23,8 +23,9 @@ use crate::worker::{discard, dropped};
 ///
 /// While a `Changes` of a key lives, the key is reloaded as a [warm](crate::Policy::warm) one is, at 9/10 of its
 /// `fresh`. Once the last one is dropped, it goes back to its policy. Each [`next`](Changes::next) is a call of the
-/// key: a `Changes` made where no Tokio runtime runs, or left on a runtime that stopped, starts the key's reloads at its
-/// next `next`. While it follows a key, a value usable for no time is kept for it, and a read still waits for a load.
+/// key: a `Changes` made where no Tokio runtime runs, or left on a runtime that stopped, starts the key's reloads at
+/// its next `next`, even one that waits. While it follows a key, a value usable for no time is kept for it, and a read
+/// still waits for a load.
 ///
 /// It gives the latest state: a value or a failure that came and went while nothing waited is not seen. Each `Changes`
 /// compares, in its own task, the value it is told with the one it gave last: one `PartialEq` per follower and per
@@ -48,8 +49,9 @@ use crate::worker::{discard, dropped};
 /// # let _ = follow;
 /// ```
 pub struct Changes<V> {
-    /// Declared before `key`, so that it is dropped first: the key's drop then counts the followers left.
-    told: watch::Receiver<Told<V>>,
+    /// Dropped first, in [`Drop`], where the user's `Drop` of the last value it holds is caught: the key's drop then
+    /// counts the followers left. `None` only as it drops.
+    told: Option<watch::Receiver<Told<V>>>,
     key: Box<dyn Followed>,
     /// What this follower gave last.
     seen: Seen<V>,
@@ -77,7 +79,7 @@ impl<V> Changes<V> {
         same: fn(&V, &V) -> bool,
     ) -> Self {
         Self {
-            told,
+            told: Some(told),
             key,
             seen: Seen::Nothing,
             same,
@@ -96,18 +98,34 @@ impl<V: Clone> Changes<V> {
     /// kept, and then at the first failure of each row of failures. The value kept stays, and the next success is
     /// told even when its value is equal.
     pub async fn next(&mut self) -> Option<Result<V, Error>> {
-        // A call of the key: a follower made where no runtime ran starts the key's warm reloads here.
-        self.key.call();
-
         loop {
+            // A call of the key at each pass: a follower made where no runtime ran, or whose key's runtime stopped
+            // while it waited, gives the key a worker here.
+            self.key.call();
+
+            let told = self
+                .told
+                .as_mut()
+                .expect("the receiver, until the follower drops");
+
+            // The value invalidated, evicted, or its cache dropped: the last state is no longer the key's.
+            if told.has_changed().is_err() {
+                return None;
+            }
+
             // The `Arc`s taken out of the channel's lock, then the user's `PartialEq` and `Clone` run out of it.
-            let state = self.told.borrow_and_update().clone();
+            let state = told.borrow_and_update().clone();
 
             if let Some(told) = self.tell(state) {
                 return Some(told);
             }
 
-            self.told.changed().await.ok()?;
+            let told = self
+                .told
+                .as_mut()
+                .expect("the receiver, until the follower drops");
+
+            told.changed().await.ok()?;
         }
     }
 
@@ -151,8 +169,12 @@ fn differ<V>(same: fn(&V, &V) -> bool, before: &V, after: &V) -> bool {
 
 impl<V> Drop for Changes<V> {
     fn drop(&mut self) {
-        // The value it gave last may be the last of its `Arc`s: the user's `Drop`, caught.
-        dropped(mem::replace(&mut self.seen, Seen::Nothing));
+        // The value it gave last, and the state the channel holds once its entry is gone, may hold the last of their
+        // `Arc`s: the user's `Drop`, caught.
+        dropped((
+            self.told.take(),
+            mem::replace(&mut self.seen, Seen::Nothing),
+        ));
     }
 }
 

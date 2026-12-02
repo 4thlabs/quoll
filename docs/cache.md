@@ -121,7 +121,8 @@ A `Policy` says how long a value is used once it is loaded.
   read and cut a `first` above `fresh`.
 - A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
   `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it. While a `Changes` follows its
-  key, it is kept for its followers, and a read still waits for a load (see [Changes](#changes)). With a `stale`, it
+  key, it is kept for its followers until the last one is dropped, and a read still waits for a load (see
+  [Changes](#changes)). With a `stale`, it
   is kept for its `stale`.
 - `warm()` on a `fresh` of zero changes nothing: such a value has no time to be reloaded ahead in.
   `Policy::fresh(Duration::ZERO).warm()` is `Policy::fresh(Duration::ZERO)`, from a `const`, from config or from an
@@ -320,12 +321,12 @@ async fn main() -> Result<(), quoll_cache::Error> {
   comparison per follower and per change, out of every lock. `PartialEq` is needed for `changes()` alone, and one
   that panics counts as a change.
 - A value usable for no time, `fresh` of zero and no `stale`, is kept while a `Changes` follows its key, for its
-  followers: they are told it, and a read still waits for a load.
+  followers: they are told it, and a read still waits for a load. It goes with the last of them.
 - A followed value is warm. While a `Changes` of a key lives, the key is reloaded as a warm value is, at 9/10 of
   `fresh` after each load ends, and after a failure as `retry` says. Its followers share each load. Once the last one
   is dropped, the key goes back to its policy at once, and a value that is not warm is no longer reloaded with no
-  reader. A warm value loads as it does with no follower. A `fresh` of zero is never reloaded so. Changed on 2026-12-02: a
-  follower reloaded nothing, and `next()` gave `Option<V>`, with no state first and no failure.
+  reader. A warm value loads as it does with no follower. A `fresh` of zero is never reloaded so. Changed on
+  2026-12-02: a follower reloaded nothing, and `next()` gave `Option<V>`, with no state first and no failure.
 
 ```rust
 use quoll_cache::Cache;
@@ -415,10 +416,10 @@ fn main() {
 - A failure that no reader waits for is logged at `WARN`, through `tracing`, with its sources: a stale reload, a warm
   one, or a refresh nobody awaits. The field `retry_in` gives when the cache loads the value again on its own: its
   warm reload, the end of a `refresh_after` window, or a refresh asked while the load ran, which loads at once
-  (`retry_in=0ns`). A read with no usable value or a `refresh` may load it sooner. A value that is neither warm nor followed is loaded
-  again only by a read, and the field is left out: a stale read once the wait is over, any read once the value is
-  expired. Changed on 2026-12-02: the field gave the earliest stale read that could reload, which no load followed
-  when nothing read the value.
+  (`retry_in=0ns`). A read with no usable value or a `refresh` may load it sooner. A value that is neither warm nor
+  followed is loaded again only by a read, and the field is left out: a stale read once the wait is over, any read
+  once the value is expired. Changed on 2026-12-02: the field gave the earliest stale read that could reload, which
+  no load followed when nothing read the value.
 - The error each reader gets is the load's error, as the load returned it: its text, its sources and its `Debug`.
   `downcast_ref` gives it back by its type.
 - A secret written in it, a password in a DSN, a token in a URL's query, is kept out of the logs by the writer of the

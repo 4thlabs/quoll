@@ -267,9 +267,9 @@ impl<K, V> Drop for Follower<K, V> {
 
         if let Some(inner) = self.inner.upgrade() {
             let mut removed = Vec::new();
-            let told = inner.lock().unfollow(self.hash, &key, &mut removed);
+            let taken = inner.lock().unfollow(self.hash, &key, &mut removed);
 
-            worker::dropped((told, removed));
+            worker::dropped((taken, removed));
         }
 
         // The last `Arc` of a key removed from its table may be this one.
