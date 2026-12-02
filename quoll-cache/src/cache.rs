@@ -42,7 +42,8 @@ use crate::{Changes, Error, Refresh};
 /// there waits: its load starts at the key's next call, or ends with an [`Error`] if the key is evicted first. On a
 /// `current_thread` runtime, a load runs only while that runtime is driven, and a reader on another runtime waits for
 /// it. A runtime that stops ends the load running on it and the refresh queued after it, with an [`Error`]. The value
-/// kept stays, and the window and the warm reloads go on from the key's next call.
+/// kept stays, and the window and the warm reloads go on from the key's next call. Each [`Changes::next`] is a call
+/// of its key.
 ///
 /// The runtime needs its timers: `enable_time` or `enable_all` on its builder, which `#[tokio::main]` and
 /// `#[tokio::test]` turn on. On a runtime without them, the worker of a warm key or of a window panics in tokio as it

@@ -120,8 +120,9 @@ A `Policy` says how long a value is used once it is loaded.
   Changed on 2026-12-02: the wait stopped at `fresh` even below `first`, which made a `fresh` of zero load at every
   read and cut a `first` above `fresh`.
 - A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
-  `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it. With a `stale`, it is kept for
-  its `stale`.
+  `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it. While a `Changes` follows its
+  key, it is kept for its followers, and a read still waits for a load (see [Changes](#changes)). With a `stale`, it
+  is kept for its `stale`.
 - `warm()` on a `fresh` of zero changes nothing: such a value has no time to be reloaded ahead in.
   `Policy::fresh(Duration::ZERO).warm()` is `Policy::fresh(Duration::ZERO)`, from a `const`, from config or from an
   `Expiry`. Changed on 2026-12-02: it panicked, and did not compile in a `const`.
@@ -216,6 +217,8 @@ fn main() {
 - A runtime that stops ends the load running on it and the refresh queued after it. Their readers get an `Error`
   that is not a panic: "the load of a cached value was dropped before it ended". The value kept stays, and the window
   and the warm reloads go on from the key's next call.
+- A `Changes`' `next()` is a call of its key. A `Changes` made on a thread with no runtime, or left on a runtime that
+  stopped, starts the key's warm reloads at its next `next()`, on the runtime that polls it.
 
 ```rust
 use quoll_cache::Cache;
@@ -308,13 +311,20 @@ async fn main() -> Result<(), quoll_cache::Error> {
   of a row of failures, and the first success after it, even when its value is equal. The source down for 2 h gives
   one `Err`, whatever the number of failed loads, and one `Ok` when it is back.
 - A failed load with no value kept tells nothing: its readers get its error.
-- It gives the latest state. A value or a failure that came and went while nothing waited is not seen.
-- `next()` gives `None` once the value is gone: the cache dropped, or the value invalidated or evicted.
-- The values are compared only where `changes()` is called: `PartialEq` is needed there alone.
+- It gives the latest state. A value or a failure that came and went while nothing waited is not seen: a failure
+  that ended before the next `next()` tells nothing.
+- A value past `fresh + stale` is still the value kept: a follower is told it first, then its reload.
+- `next()` gives `None` once the value is gone: the cache dropped, or the value invalidated or evicted. A followed key
+  is evicted as any other key is, and its followers end.
+- Each follower compares, in its own task, the value it is told with the one it gave last, by `PartialEq`: one
+  comparison per follower and per change, out of every lock. `PartialEq` is needed for `changes()` alone, and one
+  that panics counts as a change.
+- A value usable for no time, `fresh` of zero and no `stale`, is kept while a `Changes` follows its key, for its
+  followers: they are told it, and a read still waits for a load.
 - A followed value is warm. While a `Changes` of a key lives, the key is reloaded as a warm value is, at 9/10 of
   `fresh` after each load ends, and after a failure as `retry` says. Its followers share each load. Once the last one
-  is dropped, the key goes back to its policy, and a value that is not warm is no longer reloaded with no reader. A
-  warm value loads as it does with no follower. A `fresh` of zero is never reloaded so. Changed on 2026-12-02: a
+  is dropped, the key goes back to its policy at once, and a value that is not warm is no longer reloaded with no
+  reader. A warm value loads as it does with no follower. A `fresh` of zero is never reloaded so. Changed on 2026-12-02: a
   follower reloaded nothing, and `next()` gave `Option<V>`, with no state first and no failure.
 
 ```rust
@@ -464,10 +474,11 @@ async fn main() {
   on 2026-12-02: it panicked.
 - A new key past the bound evicts the key least recently read, with its value and its warm reloads.
 - `changes(key)` and `refresh_after(key, window)` on a key with no entry yet make one, which counts toward the bound
-  as a read key does. Many such keys that are never read evict the values that are.
+  as a read key does. Many such keys that are never read evict the values that are. An entry that `changes(key)`
+  made goes when its last `Changes` is dropped, if nothing else holds it.
 - The bound counts keys, not bytes.
 - A key costs no task while it has nothing to do. A warm key, a followed one, or one that waits for its window, costs
-  one task, which sleeps.
+  one task, which sleeps. Once its last follower is dropped, a key that is neither warm nor waiting costs none.
 
 ## Tests
 

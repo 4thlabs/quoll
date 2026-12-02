@@ -14,8 +14,9 @@ use std::time::Duration;
 ///   `first`, doubled at each failure in a row, up to `fresh`, or `first` when `fresh` is shorter. 2 s by default.
 ///
 /// A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
-/// `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it. With a `stale`, it is kept for
-/// its `stale`.
+/// `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it, unless a
+/// [`Changes`](crate::Changes) follows its key: then it is kept for its followers, and a read still waits for a load.
+/// With a `stale`, it is kept for its `stale`.
 ///
 /// ```
 /// use std::time::Duration;

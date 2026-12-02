@@ -5,10 +5,12 @@
 //! left to do. There is no other task. An idle key costs none, and a warm or followed key one that sleeps.
 //!
 //! The table decides each step, under the lock. The user's code runs out of it, and a panic in it is caught: the
-//! key's `Clone`, the loader and the expiry in one `catch_unwind`, and what comes after a load in another, the
-//! `Display` of its error, the `PartialEq` of what follows the changes and the `Drop` of the values. The worker finds
-//! its entry by the key's stored hash and as the same `Arc`, with no `Hash` or `Eq` of the user's. It then goes on to
-//! the key's next load. As the loads of a key run in turn, a key's values are kept and told in the order its loads start.
+//! key's `Clone`, the loader and the expiry in one `catch_unwind`, and what comes after a load in another, the `Drop`
+//! of what it replaced and the `Display` of its error. What follows the changes is told by the table, under the lock,
+//! as the load ends: what runs after the lock is the user's code alone, and nothing of the key's state waits for it.
+//! The worker finds its entry by the key's stored hash and as the same `Arc`, with no `Hash` or `Eq` of the user's. It
+//! then goes on to the key's next load. As the loads of a key run in turn, a key's values are kept and told in the
+//! order its loads start.
 //!
 //! A worker runs on the runtime it was spawned on until it exits. Its future owns one [`Guard`]. Dropped before its
 //! end, whatever the cause (its runtime stops, before or after it started, or a panic of the crate's own), the guard
@@ -27,7 +29,7 @@ use tokio::time::Instant;
 
 use crate::Error;
 use crate::family::Inner;
-use crate::table::{Ends, Failure, Finished, Kept, Outcome, Step, Tell};
+use crate::table::{Ends, Finished, Kept, Outcome, Step};
 
 /// A worker to spawn once the lock is released. It owns its guard from the moment its record is written: dropped
 /// unspawned, by a panic before the lock is released, it clears the record. A runtime that is gone drops its future
@@ -133,8 +135,8 @@ where
     }
 }
 
-/// One load: the loader awaited and the policy chosen, a panic of either caught, then the value kept, given to the
-/// readers, and told.
+/// One load: the loader awaited and the policy chosen, a panic of either caught, then the value kept and told, and
+/// given to the readers.
 async fn load<K, V>(guard: &Guard<K, V>, id: u64, ends: Ends<V>)
 where
     K: Clone + Send + Sync + 'static,
@@ -159,7 +161,7 @@ where
         Err(Error::panicked())
     });
     let now = Instant::now();
-    let outcome = loaded.map(|(value, policy)| Arc::new(Kept::new(id, value, now, policy)));
+    let outcome = loaded.map(|(value, policy)| Arc::new(Kept::new(value, now, policy)));
     let finished = match guard.inner.upgrade() {
         Some(inner) => inner
             .lock()
@@ -167,9 +169,16 @@ where
         None => Finished::orphan(),
     };
 
-    // From here on, the code that runs is the user's: `Display`, `PartialEq`, `Drop`. A panic in it is caught, so that
-    // the worker goes on to the key's next load.
-    let tail = AssertUnwindSafe(|| deliver(finished, id, outcome, ends));
+    // No reader waits for it: a stale reload, a warm one, a window's, or a refresh nobody awaits. Counted before the
+    // readers have their answer, after which they leave.
+    let unread = ends.receiver_count() == 0;
+
+    // The readers have their answer at once: no user code runs in it.
+    ends.send_replace(Some(outcome.clone()));
+
+    // From here on, the code that runs is the user's: `Drop`, `Display`. A panic in it is caught, so that the worker goes
+    // on to the key's next load. Nothing after it is left to do.
+    let tail = AssertUnwindSafe(|| deliver(finished, &outcome, unread));
 
     if let Err(payload) = panic::catch_unwind(tail) {
         discard(payload);
@@ -177,15 +186,15 @@ where
     }
 }
 
-/// Gives the outcome of the load `id` to its readers and to what follows the changes.
-fn deliver<V>(finished: Finished<V>, id: u64, outcome: Outcome<V>, ends: Ends<V>) {
-    dropped((finished.replaced, finished.replaced_failure));
+/// What comes after a load, its state told and its readers answered: the `Drop` of what it replaced, then the
+/// `WARN` of a failure no reader waited for.
+fn deliver<V>(finished: Finished<V>, outcome: &Outcome<V>, unread: bool) {
+    dropped(finished.replaced);
 
-    if let Err(error) = &outcome
-        && ends.receiver_count() == 0
+    if let Err(error) = outcome
+        && unread
     {
-        // No reader waits for it: a stale reload, a warm one, a window's, or a refresh nobody awaits. An orphan's key
-        // waits for nothing: the field is left out.
+        // An orphan's key waits for nothing: the field is left out.
         let retry_in = finished.retry_in.map(tracing::field::debug);
 
         // With its sources, as the load gave it: the app's writer scrubs what the logs show of it.
@@ -195,76 +204,6 @@ fn deliver<V>(finished: Finished<V>, id: u64, outcome: Outcome<V>, ends: Ends<V>
             "a cached value failed to load, and no reader waited for it"
         );
     }
-
-    // The readers have their answer before the user's `PartialEq` runs for what follows the changes.
-    ends.send_replace(Some(outcome.clone()));
-
-    let Some(tell) = finished.tell else {
-        return;
-    };
-
-    match outcome {
-        Ok(kept) => tell_value(&tell, kept),
-        Err(error) => tell_failure(&tell, Failure { id, error }),
-    }
-}
-
-/// Tells the value a load kept, when it differs from the one told before it, or when it is the first success after a
-/// failure, even with the same value.
-fn tell_value<V>(tell: &Tell<V>, kept: Arc<Kept<V>>) {
-    // What the value replaces, the user's `Drop` of the value and of the error, is dropped out of the channel's lock.
-    let mut before = (None, None);
-
-    tell.told.send_if_modified(|told| {
-        // A later load was told first: this one is older.
-        let later = |id| id > kept.id;
-
-        if told.kept.as_ref().is_some_and(|last| later(last.id))
-            || told
-                .failure
-                .as_ref()
-                .is_some_and(|failure| later(failure.id))
-        {
-            return false;
-        }
-
-        before.1 = told.failure.take();
-
-        let recovered = before.1.is_some();
-
-        if let Some(last) = &told.kept
-            && !recovered
-            && !differ(tell.same, &last.value, &kept.value)
-        {
-            return false;
-        }
-
-        before.0 = told.kept.replace(kept);
-        true
-    });
-    dropped(before);
-}
-
-/// Tells the first failure of a row. The failures after it are kept for what starts to follow the changes, and not
-/// told.
-fn tell_failure<V>(tell: &Tell<V>, failure: Failure) {
-    let id = failure.id;
-    // The error replaced, or this one when it is older, is dropped out of the channel's lock.
-    let mut before = Some(failure);
-
-    tell.told.send_if_modified(|told| {
-        if told.kept.as_ref().is_some_and(|last| last.id > id)
-            || told.failure.as_ref().is_some_and(|last| last.id > id)
-        {
-            return false;
-        }
-
-        let first = told.failure.is_none();
-
-        before = mem::replace(&mut told.failure, before.take());
-        first
-    });
-    dropped(before);
 }
 
 /// Drops `value`, which holds the user's values, out of every lock. Their `Drop` may panic: it is caught and logged,
@@ -276,18 +215,9 @@ pub(crate) fn dropped<T>(value: T) {
     }
 }
 
-/// Whether `before` and `after` differ, by the user's `PartialEq`. A panic in it is caught, and counts as a change.
-fn differ<V>(same: fn(&V, &V) -> bool, before: &V, after: &V) -> bool {
-    panic::catch_unwind(AssertUnwindSafe(|| !same(before, after))).unwrap_or_else(|payload| {
-        discard(payload);
-        tracing::warn!("the comparison of two cached values panicked");
-        true
-    })
-}
-
 /// Drops the payload of a panic caught. Its `Drop`, the user's, may panic too: that second payload is leaked, never
 /// dropped, so that nothing panics out of the catch. Only a payload whose `Drop` panics leaks.
-fn discard(payload: Box<dyn Any + Send>) {
+pub(crate) fn discard(payload: Box<dyn Any + Send>) {
     if let Err(again) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
         mem::forget(again);
     }

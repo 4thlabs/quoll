@@ -1,0 +1,506 @@
+//! What follows the changes of a value, on each path that changes its value, its failure or its followers: a value
+//! kept for no time, a log that panics, a follower made with no runtime or left on a runtime that stopped, the last
+//! follower gone, and the latest state told rather than each event.
+
+use std::cell::Cell;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::time::Duration;
+
+use quoll_cache::{Cache, Changes, Expiry, Policy};
+use tokio::runtime::Runtime;
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// A value, and whether its policy keeps it for no time.
+#[derive(Debug, Clone)]
+struct Value {
+    version: u64,
+    zero: bool,
+}
+
+thread_local! {
+    /// The comparisons made on this thread: a test on one thread counts its own.
+    static COMPARED: Cell<u64> = const { Cell::new(0) };
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        COMPARED.set(COMPARED.get() + 1);
+        self.version == other.version
+    }
+}
+
+/// The error of a load, whose `Display` panics when it is garbled.
+#[derive(Debug)]
+struct Down {
+    garbled: bool,
+}
+
+impl fmt::Display for Down {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        assert!(!self.garbled, "the error's Display panicked");
+        f.write_str("the source is down")
+    }
+}
+
+impl std::error::Error for Down {}
+
+#[derive(Default)]
+struct Source {
+    version: AtomicU64,
+    started: watch::Sender<u64>,
+    fail: AtomicBool,
+    garbled: AtomicBool,
+    zero: AtomicBool,
+}
+
+impl Source {
+    fn new() -> Arc<Self> {
+        let source = Self::default();
+
+        source.version.store(1, SeqCst);
+        Arc::new(source)
+    }
+
+    fn loads(&self) -> u64 {
+        *self.started.borrow()
+    }
+
+    async fn started(&self, n: u64) {
+        let mut started = self.started.subscribe();
+
+        started.wait_for(|count| *count >= n).await.unwrap();
+    }
+
+    async fn load(self: Arc<Self>) -> Result<Value, Down> {
+        let version = self.version.load(SeqCst);
+
+        self.started.send_modify(|count| *count += 1);
+        sleep(SECOND).await;
+        if self.fail.load(SeqCst) {
+            return Err(Down {
+                garbled: self.garbled.load(SeqCst),
+            });
+        }
+
+        Ok(Value {
+            version,
+            zero: self.zero.load(SeqCst),
+        })
+    }
+}
+
+/// `policy`, but for no time for a value that says so.
+struct ZeroWhenAsked(Policy);
+
+impl<K> Expiry<Value, K> for ZeroWhenAsked {
+    fn policy(&self, _: &K, value: &Value) -> Policy {
+        if value.zero {
+            Policy::fresh(Duration::ZERO)
+        } else {
+            self.0
+        }
+    }
+}
+
+fn cached(policy: Policy, source: &Arc<Source>) -> Cache<Value> {
+    Cache::builder()
+        .source(source)
+        .expire_after(ZeroWhenAsked(policy))
+        .build(|source: Arc<Source>, _| source.load())
+}
+
+fn keyed(policy: Policy, capacity: usize, source: &Arc<Source>) -> Cache<Value, u32> {
+    Cache::builder()
+        .source(source)
+        .max_capacity(capacity)
+        .expire_after(ZeroWhenAsked(policy))
+        .build(|source: Arc<Source>, key: u32| async move {
+            let value = source.load().await?;
+
+            Ok::<_, Down>(Value {
+                version: u64::from(key),
+                ..value
+            })
+        })
+}
+
+const LONG: Policy = Policy::fresh(Duration::from_secs(60)).stale(Duration::MAX);
+
+/// What the next change says within 30 s: `ok(version)`, `failed`, `end`, or `nothing`.
+async fn next(changes: &mut Changes<Value>) -> String {
+    match timeout(30 * SECOND, changes.next()).await {
+        Err(_) => "nothing".to_owned(),
+        Ok(None) => "end".to_owned(),
+        Ok(Some(Ok(value))) => format!("ok({})", value.version),
+        Ok(Some(Err(_))) => "failed".to_owned(),
+    }
+}
+
+fn paused() -> Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+}
+
+// A success kept for no time, after a failure.
+#[tokio::test(start_paused = true)]
+async fn a_success_kept_for_no_time_ends_the_failure() {
+    let source = Source::new();
+    let value = cached(LONG, &source);
+
+    value.get().await.unwrap();
+
+    let mut tab = value.changes();
+
+    assert_eq!(next(&mut tab).await, "ok(1)");
+    source.fail.store(true, SeqCst);
+    assert!(value.refresh().await.is_err());
+    assert_eq!(next(&mut tab).await, "failed");
+
+    source.fail.store(false, SeqCst);
+    source.zero.store(true, SeqCst);
+    assert!(value.refresh().await.is_ok());
+    assert_eq!(next(&mut tab).await, "ok(1)", "the recovery is told");
+    assert_eq!(
+        next(&mut value.changes()).await,
+        "ok(1)",
+        "a later follower is not told the old failure"
+    );
+}
+
+// A value kept for no time, with no failure before it.
+#[tokio::test(start_paused = true)]
+async fn a_value_kept_for_no_time_is_told() {
+    let source = Source::new();
+    let value = cached(LONG, &source);
+
+    value.get().await.unwrap();
+
+    let mut tab = value.changes();
+
+    assert_eq!(next(&mut tab).await, "ok(1)");
+    source.version.store(2, SeqCst);
+    source.zero.store(true, SeqCst);
+    value.refresh().await.unwrap();
+    assert_eq!(next(&mut tab).await, "ok(2)");
+    assert_eq!(
+        next(&mut value.changes()).await,
+        "ok(2)",
+        "a later follower starts from the same state"
+    );
+}
+
+// The `Display` of the WARN panics.
+#[tokio::test(start_paused = true)]
+async fn a_display_that_panics_in_the_warn_still_tells_the_failure_and_its_end() {
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::io::sink)
+        .finish();
+    let _logged = tracing::subscriber::set_default(subscriber);
+    let source = Source::new();
+    let value = cached(LONG, &source);
+
+    value.get().await.unwrap();
+
+    let mut tab = value.changes();
+
+    assert_eq!(next(&mut tab).await, "ok(1)");
+    source.fail.store(true, SeqCst);
+    source.garbled.store(true, SeqCst);
+    // No reader: the failure is logged, and its `Display` panics.
+    drop(value.refresh());
+    assert_eq!(next(&mut tab).await, "failed");
+    assert_eq!(next(&mut value.changes()).await, "failed");
+
+    source.fail.store(false, SeqCst);
+    value.refresh().await.unwrap();
+    assert_eq!(next(&mut tab).await, "ok(1)", "back with the same value");
+}
+
+// A follower made on a thread with no runtime.
+#[test]
+fn a_follower_made_with_no_runtime_keeps_its_value_warm() {
+    let source = Source::new();
+    let value = cached(Policy::fresh(10 * SECOND).stale(Duration::MAX), &source);
+    let runtime = paused();
+
+    runtime.block_on(value.get()).unwrap();
+
+    let off = value.clone();
+    let mut tab = std::thread::spawn(move || off.changes()).join().unwrap();
+
+    runtime.block_on(async {
+        assert_eq!(next(&mut tab).await, "ok(1)");
+        assert!(
+            timeout(60 * SECOND, source.started(2)).await.is_ok(),
+            "reloaded as a warm value"
+        );
+    });
+}
+
+// The worker of a key no longer followed.
+#[tokio::test(start_paused = true)]
+async fn a_key_no_longer_followed_has_no_task() {
+    let source = Source::new();
+    let value = cached(Policy::fresh(3600 * SECOND).stale(Duration::MAX), &source);
+    let metrics = tokio::runtime::Handle::current().metrics();
+
+    value.get().await.unwrap();
+
+    let mut tab = value.changes();
+
+    assert_eq!(next(&mut tab).await, "ok(1)");
+    sleep(SECOND).await;
+    assert_eq!(
+        metrics.num_alive_tasks(),
+        1,
+        "the worker sleeps until 54 min"
+    );
+    drop(tab);
+    let dropped = tokio::time::Instant::now();
+
+    let settled = timeout(SECOND, async {
+        while metrics.num_alive_tasks() != 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+
+    assert!(
+        settled.is_ok(),
+        "{} tasks after the last follower",
+        metrics.num_alive_tasks()
+    );
+    assert!(
+        dropped.elapsed() < SECOND,
+        "exited at {:?}",
+        dropped.elapsed()
+    );
+    assert_eq!(source.loads(), 1);
+}
+
+// A runtime that stops while a key is followed.
+#[test]
+fn a_followed_key_whose_runtime_stopped_is_warm_again_at_its_followers_next_call() {
+    let source = Source::new();
+    let value = cached(Policy::fresh(10 * SECOND).stale(Duration::MAX), &source);
+    let mut tab = {
+        let first = paused();
+
+        first.block_on(async {
+            value.get().await.unwrap();
+
+            let mut tab = value.changes();
+
+            assert_eq!(next(&mut tab).await, "ok(1)");
+            tab
+        })
+        // Its worker sleeps there, and is dropped with it.
+    };
+
+    paused().block_on(async {
+        source.version.store(2, SeqCst);
+        assert_eq!(next(&mut tab).await, "ok(2)", "reloaded on this runtime");
+    });
+}
+
+// An entry that a follower made and left empty.
+#[tokio::test(start_paused = true)]
+async fn a_follower_that_leaves_a_key_with_nothing_removes_its_entry() {
+    let source = Source::new();
+    let cache = keyed(LONG, 2, &source);
+
+    cache.get(1).await.unwrap();
+    drop(cache.changes(9));
+    cache.get(2).await.unwrap();
+    cache.get(1).await.unwrap();
+    assert_eq!(source.loads(), 2, "key 9 left no entry to evict key 1 for");
+}
+
+// A failure that came and went while the follower did not wait.
+#[tokio::test(start_paused = true)]
+async fn a_failure_that_came_and_went_unseen_tells_nothing() {
+    let source = Source::new();
+    let value = cached(LONG, &source);
+
+    value.get().await.unwrap();
+
+    let mut tab = value.changes();
+
+    assert_eq!(next(&mut tab).await, "ok(1)");
+    source.fail.store(true, SeqCst);
+    assert!(value.refresh().await.is_err());
+    source.fail.store(false, SeqCst);
+    value.refresh().await.unwrap();
+    assert_eq!(
+        next(&mut tab).await,
+        "nothing",
+        "the latest state is the one it has"
+    );
+}
+
+// A follower made during a load.
+#[tokio::test(start_paused = true)]
+async fn a_follower_made_during_a_load_starts_from_the_value_kept() {
+    let source = Source::new();
+    let value = cached(LONG, &source);
+
+    value.get().await.unwrap();
+    source.version.store(2, SeqCst);
+
+    let refreshed = value.refresh();
+
+    source.started(2).await;
+
+    let mut tab = value.changes();
+
+    assert_eq!(next(&mut tab).await, "ok(1)");
+    refreshed.await.unwrap();
+    assert_eq!(next(&mut tab).await, "ok(2)");
+}
+
+// A follower made before any value, then a read.
+#[tokio::test(start_paused = true)]
+async fn a_follower_made_before_any_value_is_told_the_first_and_keeps_it_warm() {
+    let source = Source::new();
+    let value = cached(Policy::fresh(10 * SECOND).stale(Duration::MAX), &source);
+    let mut tab = value.changes();
+
+    assert_eq!(next(&mut tab).await, "nothing", "no value, no load");
+    value.get().await.unwrap();
+    assert_eq!(next(&mut tab).await, "ok(1)");
+    source.version.store(2, SeqCst);
+    assert_eq!(next(&mut tab).await, "ok(2)", "reloaded at 9 s");
+}
+
+// A followed key evicted, invalidated, or its cache dropped.
+#[tokio::test(start_paused = true)]
+async fn a_followed_key_evicted_invalidated_or_dropped_ends_its_followers() {
+    let source = Source::new();
+    let cache = keyed(LONG, 2, &source);
+
+    cache.get(1).await.unwrap();
+
+    let (mut evicted, mut invalidated) = (cache.changes(1), cache.changes(2));
+
+    cache.get(2).await.unwrap();
+    assert_eq!(next(&mut evicted).await, "ok(1)");
+    cache.get(3).await.unwrap();
+    assert_eq!(
+        next(&mut evicted).await,
+        "end",
+        "evicted: key 1 was read least recently"
+    );
+    assert_eq!(next(&mut invalidated).await, "ok(2)");
+    cache.invalidate(&2);
+    assert_eq!(next(&mut invalidated).await, "end");
+
+    let mut dropped = cache.changes(3);
+
+    assert_eq!(next(&mut dropped).await, "ok(3)");
+    drop(cache);
+    assert_eq!(next(&mut dropped).await, "end");
+}
+
+// A load that fails with no value kept tells nothing.
+#[tokio::test(start_paused = true)]
+async fn a_failure_with_no_value_kept_tells_nothing() {
+    let source = Source::new();
+    let value = cached(LONG, &source);
+    let mut tab = value.changes();
+
+    source.fail.store(true, SeqCst);
+    assert!(value.get().await.is_err());
+    assert_eq!(next(&mut tab).await, "nothing");
+    source.fail.store(false, SeqCst);
+    value.get().await.unwrap();
+    assert_eq!(next(&mut tab).await, "ok(1)");
+}
+
+// Each follower compares each value it is told with the one it gave last: 3 values that differ and 3 that do not.
+#[tokio::test(start_paused = true)]
+async fn each_follower_compares_each_new_value_once() {
+    let source = Source::new();
+    let value = cached(LONG, &source);
+
+    value.get().await.unwrap();
+
+    let mut tabs = [value.changes(), value.changes(), value.changes()];
+
+    for tab in &mut tabs {
+        assert_eq!(next(tab).await, "ok(1)");
+    }
+
+    COMPARED.set(0);
+    for version in [2, 2, 3, 3, 4, 4] {
+        source.version.store(version, SeqCst);
+        value.refresh().await.unwrap();
+        for tab in &mut tabs {
+            let _ = timeout(Duration::from_millis(1), tab.next()).await;
+        }
+    }
+
+    assert_eq!(COMPARED.get(), 6 * 3, "6 loads, 3 followers");
+}
+
+// Followers come and go on several threads while the key loads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followers_that_come_and_go_while_the_key_loads_leave_it_consistent() {
+    let version = Arc::new(AtomicU64::new(0));
+    let value: Cache<u64> = Cache::builder()
+        .source(&version)
+        .expire_after(Policy::fresh(Duration::from_secs(600)))
+        .build(|version: Arc<AtomicU64>, _| async move {
+            tokio::task::yield_now().await;
+            Ok::<_, String>(version.load(SeqCst))
+        });
+
+    value.get().await.unwrap();
+
+    let tasks: Vec<_> = (0..8)
+        .map(|task| {
+            let (value, version) = (value.clone(), Arc::clone(&version));
+
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    if task % 2 == 0 {
+                        version.fetch_add(1, SeqCst);
+                        value.refresh().await.unwrap();
+                    } else {
+                        let mut changes = value.changes();
+                        let first = changes.next().await.unwrap().unwrap();
+
+                        assert!(first <= version.load(SeqCst));
+                    }
+                }
+            })
+        })
+        .collect();
+
+    for task in tasks {
+        task.await.unwrap();
+    }
+
+    let kept = value.get().await.unwrap();
+    let mut changes = value.changes();
+
+    assert_eq!(changes.next().await.unwrap().unwrap(), kept);
+    drop(changes);
+
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let settled = timeout(10 * SECOND, async {
+        while metrics.num_alive_tasks() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    assert!(settled.is_ok(), "{} tasks", metrics.num_alive_tasks());
+}
