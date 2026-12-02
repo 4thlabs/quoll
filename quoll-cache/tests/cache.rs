@@ -934,6 +934,68 @@ async fn a_refresh_queued_at_an_invalidation_loads_after_the_running_one_and_is_
     assert_eq!(source.loads(), 2);
 }
 
+/// Invalidates a value while its load runs 5 s, then reads it with `read`, which needs a load.
+async fn read_after_an_invalidation<F>(case: &str, read: impl FnOnce(Cache<u64>) -> F)
+where
+    F: Future<Output = Result<u64, quoll_cache::Error>>,
+{
+    let source = Source::new(5 * SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+    let start = Instant::now();
+
+    drop(value.refresh());
+    source.started(1).await;
+    source.change();
+    value.invalidate();
+
+    let (got, ()) = tokio::join!(read(value.clone()), async {
+        sleep(4 * SECOND).await;
+        assert_eq!(source.loads(), 1, "{case}: no load beside the orphan");
+        source.started(2).await;
+        assert_eq!(start.elapsed(), 5 * SECOND, "{case}: once the orphan ended");
+    });
+
+    assert_eq!(got.ok(), Some(2), "{case}: the new load's value");
+    assert_eq!(start.elapsed(), 10 * SECOND, "{case}");
+    assert_eq!(value.get().await.ok(), Some(2), "{case}: kept");
+    assert_eq!(source.loads(), 2, "{case}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_after_an_invalidation_loads_once_the_running_load_ends() {
+    read_after_an_invalidation("get", |value| async move { value.get().await }).await;
+    read_after_an_invalidation("refresh", |value| async move { value.refresh().await }).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_whose_invalidated_load_runs_is_not_evicted() {
+    let source = Source::new(5 * SECOND);
+    let cache: Cache<u32, u32> = Cache::builder()
+        .source(&source)
+        .expire_after(Policy::fresh(60 * SECOND))
+        .max_capacity(1)
+        .build(|source: Arc<Source>, key| async move { source.load().await.map(|_| key) });
+    let start = Instant::now();
+
+    drop(cache.refresh(1));
+    source.started(1).await;
+    cache.invalidate(&1);
+
+    // Evicted by the read of 2, the key would lose its worker, and its next read would load beside the orphan.
+    let (two, one) = tokio::join!(cache.get(2), async {
+        source.started(2).await;
+        cache.get(1).await
+    });
+
+    assert_eq!((two.ok(), one.ok()), (Some(2), Some(1)));
+    assert_eq!(
+        start.elapsed(),
+        10 * SECOND,
+        "the read of 1 loads once its orphan ended"
+    );
+    assert_eq!(source.loads(), 3);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_window_that_ends_during_an_invalidated_load_loads_nothing() {
     let source = Source::new(5 * SECOND);

@@ -37,7 +37,6 @@ server = [
 client = [
     "dep:bytes",
     # The URLs of the client's errors and of `Error::internal`, stripped by the code quoll-cache strips with.
-    "dep:quoll-redact",
     "quoll-redact/reqwest-middleware",
     "dep:futures-util",
     "dep:reqwest",
@@ -77,7 +76,9 @@ percent-encoding = "2"
 pin-project-lite = "0.2"
 quoll-macros = { version = "0.12.0", path = "../quoll-macros" }
 quoll-cache = { version = "0.12.0", path = "../quoll-cache", optional = true }
-quoll-redact = { version = "0.12.0", path = "../quoll-redact", optional = true }
+# The URLs of reqwest's errors in `Error::internal`, stripped as quoll-cache strips them: always, so that any build
+# whose features reach reqwest strips them. With none, it strips nothing and has no dependency.
+quoll-redact = { version = "0.12.0", path = "../quoll-redact" }
 # TLS through rustls with the platform's roots, and the system's proxy settings, as reqwest's defaults have them.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"], optional = true }
 reqwest-middleware = { version = "0.5", optional = true }
@@ -114,6 +115,8 @@ url = { version = "2", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]
+# A server whose caches strip reqwest's URLs with no `client`: `Error::internal` strips them in that build too.
+quoll-cache = { path = "../quoll-cache", features = ["reqwest"] }
 # Validates the OpenAPI documents of the tests against the official schema of OpenAPI 3.1.
 jsonschema = { version = "0.61", default-features = false }
 schemars = "1"

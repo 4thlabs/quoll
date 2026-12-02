@@ -169,3 +169,36 @@ async fn the_failure_of_a_key_that_keeps_no_value_has_no_retry_in() {
     );
     assert!(!logs.text().contains("retry_in"), "{}", logs.text());
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_failure_of_a_value_that_nothing_reloads_alone_has_no_retry_in() {
+    let logs = Logs::default();
+    let _logging = logging(&logs);
+    let ended = Arc::new(watch::Sender::new(0));
+    // The first load gives a value, and each one after fails.
+    let value: Cache<u32> = Cache::builder()
+        .source(&ended)
+        .expire_after(Policy::fresh(60 * SECOND))
+        .build(|ended: Arc<watch::Sender<u32>>, _| async move {
+            ended.send_modify(|count| *count += 1);
+            match *ended.borrow() {
+                1 => Ok(1),
+                _ => Err("the source is down".to_owned()),
+            }
+        });
+
+    value.get().await.unwrap();
+    // A refresh nobody awaits: neither warm nor read stale, the value is loaded again only by a reader.
+    drop(value.refresh());
+    ended
+        .subscribe()
+        .wait_for(|count| *count >= 2)
+        .await
+        .unwrap();
+    assert!(
+        logs.text().contains("the source is down"),
+        "{}",
+        logs.text()
+    );
+    assert!(!logs.text().contains("retry_in"), "{}", logs.text());
+}

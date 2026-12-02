@@ -381,7 +381,8 @@ fn main() {
 - `Policy::retry(first)` sets the first wait. `Duration::ZERO` tries again at the next read, and a warm reload still
   waits 9/10 of `fresh`, so that it never loops on a source that fails.
 - A failure that no reader waits for is logged at `WARN`, through `tracing`, with its sources: a stale reload, a warm
-  one, or a refresh nobody awaits. The field `retry_in` gives the wait before the next load with no reader.
+  one, or a refresh nobody awaits. The field `retry_in` gives the wait before the next load with no reader. It is
+  there only for a value that has one: a warm value, or one read stale.
 - With the feature `reqwest`, or quoll's `client`, each reqwest URL in a load's error has no credentials, no query
   and no fragment: in the error each reader gets, in the `WARN` and in a quoll server's log. The scheme, the host, the
   port and the path stay. A reqwest error that the load returns, alone or in a reqwest-middleware error, keeps its
@@ -422,6 +423,8 @@ async fn main() {
 
 - A cache holds 10 000 keys at most. `max_capacity(n)` sets another bound.
 - A new key past the bound evicts the key least recently read, with its value and its warm reloads.
+- `changes(key)` and `refresh_after(key, window)` on a key with no entry yet make one, which counts toward the bound
+  as a read key does. Many such keys that are never read evict the values that are.
 - The bound counts keys, not bytes.
 - A key costs no task while it has nothing to do. A warm key, or one that waits for its window, costs one task, which
   sleeps.
@@ -526,9 +529,12 @@ fn main() {
 ## What quoll changes
 
 - The feature `server` depends on `quoll-cache`.
-- The feature `client` strips the URLs of reqwest's errors by the same code as quoll-cache, the crate `quoll-redact`,
-  which users never name. It does not depend on `quoll-cache`. `Error::internal` strips a reqwest error among the
-  sources of an error type of the app's own too: the server then logs a copy of the messages.
+- quoll strips the URLs of reqwest's errors by the same code as quoll-cache, the crate `quoll-redact`, which users
+  never name. quoll always depends on it, and its feature `client` turns the stripping on. `client` does not depend
+  on `quoll-cache`.
+- `Error::internal` strips in every build where the stripping is on: with `client`, or with quoll-cache's `reqwest`
+  in a server without `client`. It also strips a reqwest error among the sources of the app's own error type, and
+  the server then logs a copy of the messages.
 - `quoll::Error` is `Clone`, its sources in an `Arc`, as the readers of one load share its error.
 - `From<quoll_cache::Error> for quoll::Error`: the error the load gave, when it was a `quoll::Error`. Any other is a
   502 of the server's own, logged with its sources, the URLs stripped, and answered with its status alone.

@@ -2,4 +2,4 @@
 //! query, where a query scheme sends its key, and its fragment. The rule is quoll-redact's, which quoll-cache follows
 //! too.
 
-pub(crate) use quoll_redact::{redacted, shown, strip_urls};
+pub(crate) use quoll_redact::{redacted, strip_urls};

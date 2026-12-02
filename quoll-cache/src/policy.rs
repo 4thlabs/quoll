@@ -134,6 +134,11 @@ impl Policy {
         self.warm
     }
 
+    /// Whether a value is ever reloaded with no reader waiting: warm, or read stale while it reloads.
+    pub(crate) fn reloads_alone(&self) -> bool {
+        self.warm || !self.stale.is_zero()
+    }
+
     /// The wait after a failed load, when the last load before it failed after `before`.
     pub(crate) fn retry_after(&self, before: Option<Duration>) -> Duration {
         before

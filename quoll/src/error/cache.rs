@@ -154,8 +154,8 @@ mod tests {
         );
     }
 
-    /// The URLs of reqwest's errors, which the client's feature strips.
-    #[cfg(feature = "client")]
+    /// The URLs of reqwest's errors. quoll's `client` strips them, and so does quoll-cache's `reqwest`, which the
+    /// dev-dependency turns on: these tests run in a server without `client` too.
     mod urls {
         use super::*;
 
@@ -280,6 +280,32 @@ mod tests {
             let (log, _) = logged_by(|| error.into_response());
 
             assert!(log.contains("the forecast failed"), "{log}");
+            assert!(
+                log.contains("http://127.0.0.1:1/today"),
+                "its source: {log}"
+            );
+            assert!(!log.contains("s3cret"), "{log}");
+        }
+
+        #[tokio::test]
+        async fn an_internal_error_given_by_a_load_logs_a_reqwest_source_without_its_query() {
+            let url = "http://127.0.0.1:1/today?city=paris&key=s3cret";
+            // The quoll::Error goes up as it was: cloned, its source the one `Error::internal` made.
+            let forecast: Cache<String> = Cache::builder().build(move |(), _| async move {
+                let fetched = reqwest::get(url).await.map_err(Fetch);
+
+                Ok::<_, Error>(
+                    fetched
+                        .map_err(Error::internal)?
+                        .text()
+                        .await
+                        .unwrap_or_default(),
+                )
+            });
+            let error = Error::from(forecast.get().await.unwrap_err());
+            let (log, response) = logged_by(|| error.into_response());
+
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
             assert!(
                 log.contains("http://127.0.0.1:1/today"),
                 "its source: {log}"
