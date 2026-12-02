@@ -99,6 +99,17 @@ impl<V: Clone> Changes<V> {
     /// told even when its value is equal.
     pub async fn next(&mut self) -> Option<Result<V, Error>> {
         loop {
+            let told = self
+                .told
+                .as_mut()
+                .expect("the receiver, until the follower drops");
+
+            // The value invalidated, evicted, or its cache dropped: the last state is no longer the key's, and a new
+            // entry of the key is not this follower's to call.
+            if told.has_changed().is_err() {
+                return None;
+            }
+
             // A call of the key at each pass: a follower made where no runtime ran, or whose key's runtime stopped
             // while it waited, gives the key a worker here.
             self.key.call();
@@ -107,11 +118,6 @@ impl<V: Clone> Changes<V> {
                 .told
                 .as_mut()
                 .expect("the receiver, until the follower drops");
-
-            // The value invalidated, evicted, or its cache dropped: the last state is no longer the key's.
-            if told.has_changed().is_err() {
-                return None;
-            }
 
             // The `Arc`s taken out of the channel's lock, then the user's `PartialEq` and `Clone` run out of it.
             let state = told.borrow_and_update().clone();
