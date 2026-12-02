@@ -1447,3 +1447,21 @@ async fn an_invalidation_that_panics_leaves_no_key_without_its_worker() {
 
     assert!(read.is_ok_and(|read| read.is_ok()), "1 gets a worker again");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_window_that_ends_during_a_load_joins_the_refresh_queued_after_it() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+
+    drop(value.refresh());
+    source.started(1).await;
+    // Both during the first load: one burst, one load after it.
+    value.refresh_after(SECOND / 4);
+    assert!(value.refresh().await.is_ok());
+    sleep(10 * SECOND).await;
+    assert_eq!(
+        source.loads(),
+        2,
+        "the ended window loaded with the refresh"
+    );
+}

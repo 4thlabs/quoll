@@ -713,7 +713,7 @@ impl<E> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0.repr {
             Repr::Problem { status, detail, .. } => write!(f, "{detail} ({})", status.as_u16()),
-            Repr::Internal { .. } => f.write_str("internal error"),
+            Repr::Internal { status, .. } => write!(f, "internal error ({})", status.as_u16()),
             Repr::Upstream {
                 status, message, ..
             } => {
@@ -877,7 +877,7 @@ mod tests {
     fn an_internal_error_keeps_its_source_out_of_its_message() {
         let error = Error::internal("the database is down");
 
-        assert_eq!(error.to_string(), "internal error");
+        assert_eq!(error.to_string(), "internal error (500)");
         assert_eq!(
             error.source().map(ToString::to_string).as_deref(),
             Some("the database is down")

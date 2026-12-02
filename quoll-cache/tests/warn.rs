@@ -141,3 +141,31 @@ async fn a_source_that_fails_at_once_is_asked_five_times_in_its_first_minute_wha
         "then at 602 s: a stale read starts nothing in the wait"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_failure_of_a_key_that_keeps_no_value_has_no_retry_in() {
+    let logs = Logs::default();
+    let _logging = logging(&logs);
+    let ended = Arc::new(watch::Sender::new(0));
+    let value: Cache<u32> =
+        Cache::builder()
+            .source(&ended)
+            .build(|ended: Arc<watch::Sender<u32>>, _| async move {
+                ended.send_modify(|count| *count += 1);
+                Err::<u32, _>("the source is down".to_owned())
+            });
+
+    // A refresh nobody awaits, of a value never loaded: no load waits after it.
+    drop(value.refresh());
+    ended
+        .subscribe()
+        .wait_for(|count| *count >= 1)
+        .await
+        .unwrap();
+    assert!(
+        logs.text().contains("the source is down"),
+        "{}",
+        logs.text()
+    );
+    assert!(!logs.text().contains("retry_in"), "{}", logs.text());
+}
