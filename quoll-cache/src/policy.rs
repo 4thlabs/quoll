@@ -71,26 +71,13 @@ impl Policy {
     /// tenth of `fresh` is the reload's budget: a load that ends within it leaves no reader waiting, with or without a
     /// `stale`. After a failed load, the reload waits as [`retry`](Policy::retry) says.
     ///
-    /// # Panics
-    ///
-    /// When `fresh` is zero, which would reload it without end. In a `const`, it does not compile:
-    ///
-    /// ```compile_fail
-    /// use std::time::Duration;
-    ///
-    /// use quoll_cache::Policy;
-    ///
-    /// const NEVER_FRESH: Policy = Policy::fresh(Duration::ZERO).warm();
-    /// # let _ = NEVER_FRESH;
-    /// ```
+    /// A `fresh` of zero has no time to reload ahead in: `warm` then changes nothing.
     #[must_use]
     pub const fn warm(self) -> Self {
-        assert!(
-            !self.fresh.is_zero(),
-            "a warm value needs a fresh duration above zero"
-        );
-
-        Self { warm: true, ..self }
+        Self {
+            warm: !self.fresh.is_zero(),
+            ..self
+        }
     }
 
     /// After a failed load, a load with no reader waits `first`, doubled at each failure in a row, up to `fresh`, or

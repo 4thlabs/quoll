@@ -2,7 +2,6 @@
 
 use std::error::Error as StdError;
 use std::fmt;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +22,7 @@ use crate::{Cache, Error, Expiry, Join, NoTags, Policy, Tags};
 /// - [`max_capacity`](CacheBuilder::max_capacity): the keys a cache holds, 10 000 without it.
 /// - [`tags`](CacheBuilder::tags): the [`Tags`] each cache joins.
 pub struct CacheBuilder<S, X, G> {
-    capacity: NonZeroUsize,
+    capacity: usize,
     expiry: Arc<X>,
     source: S,
     tags: G,
@@ -70,12 +69,11 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
     /// Each cache holds `keys` keys at most. A new key past the bound evicts the key least recently read, with its
     /// value and its warm reloads. The bound counts keys, not bytes.
     ///
-    /// # Panics
-    ///
-    /// When `keys` is zero.
+    /// Zero keeps no value: only the readers that come during a load share it, as with a `fresh` of zero. Each
+    /// [`build`](CacheBuilder::build) of such a cache logs it at `WARN`.
     #[must_use]
     pub fn max_capacity(&self, keys: usize) -> Self {
-        let capacity = NonZeroUsize::new(keys).expect("a cache holds one key at least");
+        let capacity = keys;
 
         CacheBuilder {
             capacity,
@@ -119,8 +117,13 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
             Box::pin(async move { loading.await.map_err(|error| Error::failed(error.into())) })
         });
         let expiry = Arc::clone(&self.expiry);
-        let chooser: Chooser<K::Inner, V> =
-            Arc::new(move |key, value| expiry.policy(K::as_outer(key), value));
+        // A cache that holds no key keeps no value: the path of a value usable for no time.
+        let chooser: Chooser<K::Inner, V> = if self.capacity == 0 {
+            tracing::warn!("max_capacity(0): this cache keeps nothing");
+            Arc::new(|_, _| Policy::fresh(Duration::ZERO))
+        } else {
+            Arc::new(move |key, value| expiry.policy(K::as_outer(key), value))
+        };
         let cache = Cache {
             family: Family::new(chooser, loader, self.capacity),
         };

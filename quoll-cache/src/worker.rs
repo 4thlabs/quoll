@@ -152,10 +152,10 @@ where
 
         Ok((value, policy))
     });
-    let loaded = attempt
-        .catch_unwind()
-        .await
-        .unwrap_or_else(|_| Err(Error::panicked()));
+    let loaded = attempt.catch_unwind().await.unwrap_or_else(|payload| {
+        forget(payload);
+        Err(Error::panicked())
+    });
     let now = Instant::now();
     let outcome = loaded.map(|(value, policy)| Arc::new(Kept::new(id, value, now, policy)));
     let kept = outcome.as_ref().ok().cloned();
@@ -170,7 +170,8 @@ where
     // the worker goes on to the key's next load.
     let tail = AssertUnwindSafe(|| deliver(finished, outcome, kept, ends));
 
-    if panic::catch_unwind(tail).is_err() {
+    if let Err(payload) = panic::catch_unwind(tail) {
+        forget(payload);
         tracing::warn!("the end of a cached value's load panicked");
     }
 }
@@ -223,17 +224,25 @@ fn deliver<V>(
 /// Drops `value`, which holds the user's values, out of every lock. Their `Drop` may panic: it is caught and logged,
 /// so that a worker keeps running, and a call that evicts or invalidates keys returns.
 pub(crate) fn dropped<T>(value: T) {
-    if panic::catch_unwind(AssertUnwindSafe(|| drop(value))).is_err() {
+    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(value))) {
+        forget(payload);
         tracing::warn!("the drop of a cached key or value panicked");
     }
 }
 
 /// Whether `before` and `after` differ, by the user's `PartialEq`. A panic in it is caught, and counts as a change.
 fn differ<V>(same: fn(&V, &V) -> bool, before: &V, after: &V) -> bool {
-    panic::catch_unwind(AssertUnwindSafe(|| !same(before, after))).unwrap_or_else(|_| {
+    panic::catch_unwind(AssertUnwindSafe(|| !same(before, after))).unwrap_or_else(|payload| {
+        forget(payload);
         tracing::warn!("the comparison of two cached values panicked");
         true
     })
+}
+
+/// Leaks the payload of a panic caught: its `Drop`, the user's, may panic again, out of the catch. A few bytes, once
+/// per panic.
+fn forget(payload: Box<dyn std::any::Any + Send>) {
+    std::mem::forget(payload);
 }
 
 impl<K, V> Guard<K, V> {

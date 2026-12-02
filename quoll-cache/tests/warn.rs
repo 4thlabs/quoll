@@ -704,3 +704,23 @@ async fn a_failure_with_a_refresh_asked_during_its_load_logs_a_retry_in_of_zero(
         .unwrap();
     assert!(logs.text().contains("retry_in=0ns"), "{}", logs.text());
 }
+
+#[test]
+fn a_cache_of_no_key_is_logged_at_warn_as_it_is_built() {
+    let logs = Logs::default();
+    let _logging = logging(&logs);
+    let builder = Cache::builder().max_capacity(0);
+
+    assert!(!logs.text().contains("WARN"), "{}", logs.text());
+
+    let _keys: Cache<u32, u32> = builder.build(|(), key: u32| async move { Ok::<_, String>(key) });
+
+    assert!(
+        logs.text().contains("WARN")
+            && logs
+                .text()
+                .contains("max_capacity(0): this cache keeps nothing"),
+        "{}",
+        logs.text()
+    );
+}

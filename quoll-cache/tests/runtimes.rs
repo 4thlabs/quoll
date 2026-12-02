@@ -4,6 +4,7 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use quoll_cache::{Cache, Policy};
@@ -311,14 +312,32 @@ fn with_no_runtime_ever_a_refresh_waits_for_the_next_call() {
     value.invalidate();
 }
 
-#[test]
-#[should_panic(expected = "quoll-cache: get must be called within a Tokio runtime")]
-fn a_read_that_must_load_with_no_runtime_ever_panics() {
-    let (_, value) = counting(Policy::fresh(600 * SECOND), Duration::ZERO);
-    let mut read = std::pin::pin!(value.get());
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+/// The first poll of `read`, from a thread with no runtime.
+fn first_poll<T>(read: impl Future<Output = T>) -> Poll<T> {
+    let mut read = std::pin::pin!(read);
+    let mut cx = Context::from_waker(Waker::noop());
 
-    let _ = read.as_mut().poll(&mut cx);
+    read.as_mut().poll(&mut cx)
+}
+
+/// The message of a read that must load with no runtime.
+const NO_RUNTIME: &str = "a cached value must load within a Tokio runtime, and none runs here";
+
+#[test]
+fn a_read_that_must_load_with_no_runtime_ever_returns_an_error() {
+    let (loads, value) = counting(Policy::fresh(600 * SECOND), Duration::ZERO);
+    let Poll::Ready(read) = first_poll(value.get()) else {
+        panic!("the read waits");
+    };
+    let error = read.unwrap_err();
+
+    assert_eq!(error.to_string(), NO_RUNTIME);
+    assert!(!error.is_panic());
+    assert!(error.downcast_ref::<std::io::Error>().is_none());
+
+    // The next read, from a runtime, loads.
+    assert_eq!(paused().block_on(value.get()).ok(), Some(1));
+    assert_eq!(loads.ended(), 1);
 }
 
 #[test]
@@ -346,17 +365,18 @@ fn a_refresh_from_a_thread_with_no_runtime_once_the_last_one_stopped_waits_for_t
 }
 
 #[test]
-#[should_panic(expected = "quoll-cache: get must be called within a Tokio runtime")]
-fn a_read_that_must_load_from_a_thread_with_no_runtime_once_the_last_one_stopped_panics() {
+fn a_read_that_must_load_from_a_thread_with_no_runtime_once_the_last_one_stopped_returns_an_error()
+{
     // Nothing is kept: each read loads.
     let (_, value) = counting(Policy::fresh(Duration::ZERO), Duration::ZERO);
 
     paused().block_on(value.get()).unwrap();
 
-    let mut read = std::pin::pin!(value.get());
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let Poll::Ready(read) = first_poll(value.get()) else {
+        panic!("the read waits");
+    };
 
-    let _ = read.as_mut().poll(&mut cx);
+    assert_eq!(read.unwrap_err().to_string(), NO_RUNTIME);
 }
 
 #[test]
@@ -373,15 +393,14 @@ fn a_read_that_must_load_from_a_thread_with_no_runtime_evicts_no_key() {
     assert_eq!(runtime.block_on(keys.get(1)).ok(), Some(1));
 
     let off = keys.clone();
-    let read = std::thread::spawn(move || {
-        let mut read = std::pin::pin!(off.get(2));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let read = std::thread::spawn(move || first_poll(off.get(2)))
+        .join()
+        .unwrap();
 
-        let _ = read.as_mut().poll(&mut cx);
-    })
-    .join();
-
-    assert!(read.is_err(), "it panics");
+    assert!(
+        matches!(read, Poll::Ready(Err(ref error)) if error.to_string() == NO_RUNTIME),
+        "{read:?}"
+    );
     assert_eq!(runtime.block_on(keys.get(1)).ok(), Some(1));
     assert_eq!(loads.load(Ordering::SeqCst), 1, "1 is still kept");
 }

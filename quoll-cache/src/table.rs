@@ -10,7 +10,6 @@
 //! exits. An invalidation while a load runs, or with a load asked for, moves the worker to the key's new entry instead:
 //! the key's next load starts once the running one ends, so that a key has one load at a time.
 
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +31,19 @@ pub(crate) struct Kept<V> {
     /// When its load ended: its freshness counts from then.
     at: Instant,
     policy: Policy,
+}
+
+/// A wait this long or longer never ends: tokio's timer adds a millisecond to each deadline, which the end of the clock
+/// cannot hold. A century, as Caffeine bounds its expiry at 146 years.
+const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
+/// `wait` after `at`, or `None` when it never comes.
+pub(crate) fn after(at: Instant, wait: Duration) -> Option<Instant> {
+    if wait >= NEVER {
+        return None;
+    }
+
+    at.checked_add(wait)
 }
 
 /// What a load gave: its value, or its error, a panic caught.
@@ -249,13 +261,12 @@ impl<V> Entry<V> {
     }
 
     /// When a load with no reader may start: `fresh` after the last load ended, or its wait when it failed. `None`
-    /// when it is past the end of the clock, and never due.
+    /// when that is a century or more, or past the end of the clock, and never due.
     fn reload_due(&self) -> Option<Instant> {
         let kept = self.kept.as_ref()?;
 
-        // Past the end of the clock: never due.
-        self.tried?
-            .checked_add(self.failed.unwrap_or(kept.policy.fresh_for()))
+        // A century or more, or past the end of the clock: never due.
+        after(self.tried?, self.failed.unwrap_or(kept.policy.fresh_for()))
     }
 
     /// When a warm value is reloaded: at 9/10 of `fresh` after the last load ended, so that a load that ends within
@@ -269,8 +280,8 @@ impl<V> Entry<V> {
             _ => fresh - fresh / 10,
         };
 
-        // Past the end of the clock: never due.
-        self.tried?.checked_add(wait)
+        // A century or more, or past the end of the clock: never due.
+        after(self.tried?, wait)
     }
 
     /// Whether the entry holds nothing: no value, no load, no worker, no window and nothing that follows its changes.
@@ -331,7 +342,7 @@ impl<K, V> Table<K, V> {
         hash: u64,
         key: &mut Option<K>,
         touch: Touch,
-        capacity: NonZeroUsize,
+        capacity: usize,
         dropped: &mut Vec<Removed<K, V>>,
     ) -> Option<At>
     where
@@ -366,8 +377,8 @@ impl<K, V> Table<K, V> {
     /// Evicts the keys least recently read past `capacity`, but `new` and the keys whose load runs or is about to:
     /// their readers and a new read would get two loads. Past the bound while every older key loads, the table holds
     /// more keys until the next one comes.
-    fn evict(&mut self, new: At, capacity: NonZeroUsize, dropped: &mut Vec<Removed<K, V>>) {
-        while self.entries.len() > capacity.get() {
+    fn evict(&mut self, new: At, capacity: usize, dropped: &mut Vec<Removed<K, V>>) {
+        while self.entries.len() > capacity {
             // A load asked for with no worker waits for a runtime: evicted, it ends for whoever awaits it.
             let oldest = self.entries.oldest_first().find(|&at| {
                 let entry = self.entries.get(at);
@@ -641,5 +652,24 @@ impl<K, V> Drop for Table<K, V> {
         for removed in self.entries.drain() {
             crate::worker::dropped(removed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_of_a_century_or_more_never_comes() {
+        let now = Instant::now();
+
+        assert_eq!(
+            after(now, NEVER - Duration::from_nanos(1)),
+            now.checked_add(NEVER - Duration::from_nanos(1))
+        );
+        assert!(after(now, NEVER - Duration::from_nanos(1)).is_some());
+        assert_eq!(after(now, NEVER), None);
+        assert_eq!(after(now, Duration::MAX), None);
+        assert_eq!(after(now, Duration::ZERO), Some(now));
     }
 }
