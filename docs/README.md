@@ -4,7 +4,8 @@
 
 Each guide says how to use one part of quoll, with examples to copy. The API documentation says what each item does:
 `cargo doc -p quoll --all-features --open` opens it. [The spec](spec.md) says why the design is what it is.
-[Caching](cache.md) is the spec of `quoll-cache`, the values a server keeps.
+[Caching](cache.md) is the spec of `quoll-cache`, the values a server keeps. [Its benchmarks](cache-benchmarks.md)
+compare it with moka, quick_cache and mini-moka.
 
 In reading order:
 

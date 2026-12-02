@@ -92,6 +92,9 @@ cargo quoll dev                                                    # the notes s
   the TypeScript.
 - `examples/docker/`: a contract of the Docker Engine API, which the example only calls, and a command line that uses
   it. Its test against a real daemon is skipped when no daemon answers, except in CI.
+- `benches/cache/`: the benchmarks of `quoll-cache` against moka, quick_cache and mini-moka, through each one's public
+  API, with divan. It is a workspace of its own, with its own `Cargo.lock`, excluded from the root's: no job of CI
+  builds it. It is run by hand, and `docs/cache-benchmarks.md` holds the command, the machine and the numbers.
 - `docs/`: `spec.md`, `cache.md`, the spec of `quoll-cache`, the coding rules, and the user guides, indexed by
   `docs/README.md`.
 

@@ -1,0 +1,35 @@
+# The benchmarks of quoll-cache against moka, quick_cache and mini-moka, run by hand: `cargo bench` in this directory.
+# A workspace of its own, out of the root's, so that no row of CI builds it. docs/cache-benchmarks.md says how to run
+# it and holds the numbers.
+[workspace]
+
+[package]
+name = "quoll-cache-benches"
+description = "The benchmarks of quoll-cache, against moka, quick_cache and mini-moka."
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Through its public API alone, so that the benches outlive a change of its table.
+quoll-cache = { path = "../../quoll-cache" }
+moka = { version = "0.12", features = ["sync", "future"] }
+quick_cache = "0.7"
+mini-moka = "0.10"
+# The runtime that quoll-cache's loads run on.
+tokio = { version = "1.50", features = ["rt-multi-thread", "time"] }
+
+[dev-dependencies]
+divan = "0.1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[bench]]
+name = "throughput"
+harness = false
+
+[[bench]]
+name = "hit_ratio"
+harness = false
