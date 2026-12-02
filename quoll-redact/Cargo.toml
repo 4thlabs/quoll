@@ -1,6 +1,6 @@
 [package]
 name = "quoll-redact"
-description = "The URLs written in an error without their credentials, query and fragment, and its Bearer tokens, for quoll and quoll-cache"
+description = "A writer that scrubs the URL credentials, sensitive query values and Bearer tokens out of the logs, for quoll"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

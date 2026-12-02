@@ -27,6 +27,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # `test-util` pauses the time of the tests of the caching spec.
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
+# The panic hook of the server guide, which logs through `tracing`.
+tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [lints]

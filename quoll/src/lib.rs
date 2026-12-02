@@ -726,6 +726,7 @@ mod call;
 pub mod client;
 mod created;
 pub(crate) mod error;
+pub mod log;
 pub mod openapi;
 #[cfg(any(feature = "client", feature = "server"))]
 mod order;
