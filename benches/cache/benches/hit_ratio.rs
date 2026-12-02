@@ -10,12 +10,14 @@
 //!   each scan pushed out.
 //!
 //! A read is a hit when the cache's load did not run for it. Beside each ratio are the keys the cache holds after the
-//! trace, once its eviction put off has run: its values still alive, counted by [`Live`].
+//! trace, once its eviction put off has run. A cache that has a `contains_key` says it. quoll-cache has none: its
+//! keys are those whose value is still alive, counted by [`Live`], as it drops the value of a key it evicts.
 //!
 //! The second table runs the reads of `evict` on one thread: a key of 65 536 at random, in a full cache of 1 000. After
 //! 100 000 reads that fill it, it counts the loads of 100 000 more, and how many of the keys held before them are held
 //! after them. An eviction that takes each new key keeps almost none. One that refuses new keys keeps most.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -176,9 +178,11 @@ fn ratio<C: Bench<S = Tracked>>(trace: &[Read], capacity: u64) -> Ratio {
 
     cache.settle();
 
+    let keys: HashSet<u64> = trace.iter().map(|read| read.key).collect();
+
     Ratio {
         hits: hits as f64 / counted as f64,
-        held: Live::held().len(),
+        held: held(&cache, &keys).len(),
     }
 }
 
@@ -197,7 +201,8 @@ fn turnover<C: Bench<S = Tracked>>() -> Turnover {
 
     cache.settle();
 
-    let before = Live::held();
+    let keys: HashSet<u64> = (0..EVICT_KEYS).collect();
+    let before = held(&cache, &keys);
     let loaded = loads.load(Ordering::Relaxed);
 
     for _ in 0..EVICT_READS {
@@ -206,11 +211,29 @@ fn turnover<C: Bench<S = Tracked>>() -> Turnover {
 
     cache.settle();
 
-    let after = Live::held();
+    let after = held(&cache, &keys);
 
     Turnover {
         loads: loads.load(Ordering::Relaxed) - loaded,
         held: after.len(),
         kept: before.intersection(&after).count(),
     }
+}
+
+/// The keys of `keys` that `cache` holds: by its `contains_key`, or by the values alive when it has none. moka drops
+/// the value of a key it evicted later, through crossbeam-epoch, so its values alive would count keys it no longer
+/// holds.
+fn held<C: Bench<S = Tracked>>(cache: &C, keys: &HashSet<u64>) -> HashSet<u64> {
+    let Some(first) = keys.iter().next() else {
+        return HashSet::new();
+    };
+
+    if cache.contains(first).is_none() {
+        return Live::held();
+    }
+
+    keys.iter()
+        .copied()
+        .filter(|key| cache.contains(key) == Some(true))
+        .collect()
 }

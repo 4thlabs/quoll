@@ -1,9 +1,10 @@
 //! The time of a read, on 1 to 16 threads, for each cache and each size of key and value.
 //!
 //! - `hit`: a read of a value the cache holds, one of 1 000 keys at random, in a cache of 10 000.
-//! - `miss`: a read of a key the cache does not hold, which loads it. The key is invalidated before the read, out of
-//!   the time, and the cache never fills. Each thread reads keys of its own, so that no other thread loads them
-//!   between their invalidation and their read.
+//! - `miss`: a read of a key that no thread read before, so it loads. divan makes the keys of a sample before its
+//!   time starts, and drops them after it ends: the drop invalidates them, so that the cache never fills while each
+//!   thread's sample holds fewer than 131 072 / threads keys. Any sample size and any count of threads keep every
+//!   read a miss.
 //! - `mixed`: one of 1 000 keys at random, read 9 times in 10 and invalidated once, so that some reads load. Its time
 //!   is that of an operation, a read or an invalidation.
 //! - `evict`: a read of one of 65 536 keys at random, in a full cache of 1 000: nearly every read loads, and evicts.
@@ -46,36 +47,41 @@ fn main() {
 thread_local! {
     /// The generator of each thread, from a seed of its own.
     static RNG: Cell<Option<Rng>> = const { Cell::new(None) };
-    /// The slot of each thread: its own range of the keys of `miss`.
-    static SLOT: u64 = {
-        let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
-
-        // divan keeps its threads for the whole run: its main thread, and 15 more at most for 16 threads.
-        assert!(slot < SLOTS, "more threads than the slots of `miss`");
-        slot
-    };
-    /// The next key of this thread's range, as an offset in it.
-    static CURSOR: Cell<u64> = const { Cell::new(0) };
+    /// The slot of each thread, which makes its keys of `miss` its own.
+    static SLOT: u64 = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+    /// The keys of `miss` this thread made.
+    static MADE: Cell<u64> = const { Cell::new(0) };
 }
-
-/// The ranges of the keys of `miss`, one per thread.
-const SLOTS: u64 = 16;
 
 /// The slot of the next thread.
 static NEXT_SLOT: AtomicU64 = AtomicU64::new(0);
 
-/// The next key of this thread's own range, in turn. No other thread reads or invalidates it, and a sample's 1 000
-/// reads are all different keys.
-fn own() -> u64 {
-    let range = POOL / SLOTS;
-    let offset = CURSOR.with(|cursor| {
-        let offset = cursor.get();
+/// The keys of `miss` that its caches hold at most: each thread holds those of one sample.
+const UNFILLED: u64 = 2 * POOL;
 
-        cursor.set((offset + 1) % range);
-        offset
+/// A key of `miss` that no thread read before: the thread's slot, then its count. Its decimal form stays under 16
+/// digits, so a large key is still 56 bytes.
+fn fresh() -> u64 {
+    let made = MADE.with(|made| {
+        let count = made.get();
+
+        made.set(count + 1);
+        count
     });
 
-    SLOT.with(|slot| slot * range + offset)
+    SLOT.with(|slot| (slot << 32) | made)
+}
+
+/// The input of a read of `miss`: a fresh key, invalidated when divan drops it, once its sample is timed.
+struct Fresh<'c, C: Bench> {
+    cache: &'c C,
+    key: <C::S as Size>::Key,
+}
+
+impl<C: Bench> Drop for Fresh<'_, C> {
+    fn drop(&mut self) {
+        self.cache.invalidate(&self.key);
+    }
 }
 
 /// The seed of the next thread's generator.
@@ -118,17 +124,14 @@ fn hit<C: Bench>(bencher: Bencher) {
 }
 
 fn miss<C: Bench>(bencher: Bencher) {
-    let keys = keys::<C::S>(POOL);
-    let cache = C::new(2 * POOL, Loads::default());
+    let cache = C::new(UNFILLED, Loads::default());
 
     bencher
-        .with_inputs(|| {
-            let at = own() as usize;
-
-            cache.invalidate(&keys[at]);
-            at
+        .with_inputs(|| Fresh {
+            cache: &cache,
+            key: C::S::key(fresh()),
         })
-        .bench_values(|at| cache.get(&keys[at]));
+        .bench_refs(|fresh| cache.get(&fresh.key));
 }
 
 fn mixed<C: Bench>(bencher: Bencher) {

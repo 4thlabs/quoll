@@ -6,7 +6,7 @@ time a read, on 1 to 16 threads, and count the hit ratio of each cache's evictio
 [#165](https://github.com/4thlabs/quoll/issues/165): the numbers say whether a faster table is worth a study.
 
 The numbers below were measured on 2026-12-02, on `quoll-cache` 0.12.0 at `fa4d7bc`. The tables of `miss` and of the
-hit ratio come from a second run, made after a fix of both benches; the others from the first.
+hit ratio come from a later run, made after fixes of both benches; the others from the first.
 
 ## Running them
 
@@ -30,7 +30,7 @@ cargo bench --bench hit_ratio                   # the hit ratios and what `evict
 The noise to keep in mind:
 
 - The host is shared with other containers. Each run was started once the load average fell to 2. It was 2 to 8
-  during the first run and 2 to 3 during the second, the bench's own threads included. An earlier run under a load
+  during the first run and 1.4 to 2.7 during the later one, the bench's own threads included. An earlier run under a load
   of 11 to 18 gave times that differed from these, either way, by up to 30 % at 1 thread and up to 3.5 times at 4
   threads and more.
 - 16 threads is more than the 10 cores. At 16 threads, two threads share a performance core, or a thread runs on an
@@ -62,9 +62,10 @@ The sizes:
 The benches of `throughput`, on 1, 2, 4, 8 and 16 threads:
 
 - **hit**: a read of one of 1 000 keys at random, all of them held, in a cache of 10 000 keys.
-- **miss**: a read of a key that is not held, so it loads. The key is invalidated before the read, outside the
-  time, and the cache never fills. Each thread reads keys of its own, so that no other thread loads a key between
-  its invalidation and its read: every read timed loads, as a check of the loads showed.
+- **miss**: a read of a key that no thread read before, so it loads. divan makes a sample's keys before its time
+  starts and drops them after it ends. The drop invalidates them, so the cache holds only the keys of the samples
+  running, and never fills under 131 072 of them. A check of the loads found every timed read a miss, with the
+  default sample size and with 20 000 reads a sample on 32 threads.
 - **mixed**: one of 1 000 keys at random. 9 times in 10 it is read, and once it is invalidated. A read after an
   invalidation loads. Its time is that of an operation, a read or an invalidation.
 - **evict**: a read of one of 65 536 keys at random, in a full cache of 1 000 keys. Nearly every read loads, then
@@ -118,21 +119,21 @@ Small:
 
 | threads | quoll-cache | moka sync | moka future | quick_cache | mini-moka |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 6.744 µs | 971.3 ns | 1.362 µs | 110.6 ns | 476.4 ns |
-| 2 | 5.634 µs | 1.875 µs | 2.586 µs | 146.5 ns | 882 ns |
-| 4 | 8.06 µs | 2.679 µs | 3.32 µs | 195.6 ns | 896.2 ns |
-| 8 | 17.37 µs | 3.598 µs | 4.133 µs | 347.5 ns | 1.371 µs |
-| 16 | 39.14 µs | 6.357 µs | 6.934 µs | 474.2 ns | 2.862 µs |
+| 1 | 6.292 µs | 928.6 ns | 1.32 µs | 110.1 ns | 483.4 ns |
+| 2 | 6.089 µs | 1.958 µs | 2.509 µs | 147.7 ns | 867.5 ns |
+| 4 | 8.554 µs | 2.767 µs | 3.263 µs | 224.7 ns | 915.1 ns |
+| 8 | 17.79 µs | 3.65 µs | 4.194 µs | 301.6 ns | 1.462 µs |
+| 16 | 37.89 µs | 6.209 µs | 6.781 µs | 429.7 ns | 2.707 µs |
 
 Large:
 
 | threads | quoll-cache | moka sync | moka future | quick_cache | mini-moka |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 6.639 µs | 1.303 µs | 1.71 µs | 231.6 ns | 673.5 ns |
-| 2 | 6.6 µs | 2.448 µs | 3.028 µs | 291.5 ns | 1.142 µs |
-| 4 | 8.385 µs | 3.253 µs | 3.857 µs | 430.6 ns | 1.272 µs |
-| 8 | 17.29 µs | 4.068 µs | 5.095 µs | 553.2 ns | 1.996 µs |
-| 16 | 37.81 µs | 6.98 µs | 8.396 µs | 955.5 ns | 3.439 µs |
+| 1 | 6.85 µs | 1.183 µs | 1.559 µs | 217.5 ns | 616.6 ns |
+| 2 | 6.783 µs | 2.41 µs | 2.956 µs | 298.5 ns | 1.031 µs |
+| 4 | 8.532 µs | 3.06 µs | 3.692 µs | 390.6 ns | 1.164 µs |
+| 8 | 16.78 µs | 4.045 µs | 4.773 µs | 530.8 ns | 1.531 µs |
+| 16 | 35.64 µs | 7.24 µs | 7.761 µs | 752.9 ns | 2.961 µs |
 
 ### Mixed reads and invalidations
 
@@ -213,19 +214,21 @@ reads warm the cache and are not counted, then 1 000 000 reads are counted. A ca
   scans pushed out.
 
 A read is a hit when the cache's load did not run for it. Beside each ratio are the keys the cache holds after the
-trace. The value of the trace counts its copies alive, so this goes through no API of the caches. moka and
-mini-moka first run the eviction they put off.
+trace, once moka and mini-moka ran the eviction they put off. moka, quick_cache and mini-moka say it through their
+`contains_key`, and their `entry_count` or `len` gives the same count. `quoll-cache` has no such method: its keys
+are those whose value is still alive, as the value of the trace counts its copies, and `quoll-cache` drops the
+value of a key it evicts. The copies alive would not do for moka: its map drops an evicted value later, through
+crossbeam-epoch, and up to 5.6 % more values were still alive.
 
 | trace | capacity | quoll-cache | moka sync | moka future | quick_cache | mini-moka |
 | ----- | -------- | ----------- | --------- | ----------- | ----------- | --------- |
-| zipf | 1000 | 48.9 % (1000 keys) | 57.2 % (1012 keys) | 57.2 % (1013 keys) | 59.2 % (1024 keys) | 57.2 % (1000 keys) |
-| zipf | 10000 | 72.4 % (10000 keys) | 77.8 % (10010 keys) | 77.8 % (10009 keys) | 78.1 % (10048 keys) | 77.9 % (10000 keys) |
-| scan | 1000 | 48.2 % (1000 keys) | 56.8 % (1008 keys) | 56.9 % (1056 keys) | 59.3 % (1024 keys) | 57.0 % (1000 keys) |
-| scan | 10000 | 61.2 % (10000 keys) | 76.1 % (10016 keys) | 76.3 % (10016 keys) | 77.4 % (10048 keys) | 76.3 % (10000 keys) |
+| zipf | 1000 | 48.9 % (1000 keys) | 57.2 % (1000 keys) | 57.3 % (1000 keys) | 59.3 % (1024 keys) | 57.2 % (1000 keys) |
+| zipf | 10000 | 72.4 % (10000 keys) | 77.9 % (10000 keys) | 77.9 % (10000 keys) | 78.1 % (10048 keys) | 77.9 % (10000 keys) |
+| scan | 1000 | 48.2 % (1000 keys) | 56.8 % (1000 keys) | 56.9 % (1000 keys) | 59.3 % (1024 keys) | 57.0 % (1000 keys) |
+| scan | 10000 | 61.2 % (10000 keys) | 76.3 % (10000 keys) | 76.3 % (10000 keys) | 77.4 % (10048 keys) | 76.3 % (10000 keys) |
 
-`quoll-cache` and mini-moka hold their capacity exactly. quick_cache holds 2.4 % more at 1 000 and 0.5 % more at
-10 000, as it rounds the room of each of its shards up. moka holds up to 5.6 % more, as its eviction runs in batches.
-Their ratios are those of a cache that much larger.
+`quoll-cache`, moka and mini-moka hold their capacity exactly. quick_cache holds 2.4 % more at 1 000 and 0.5 % more
+at 10 000, as it rounds the room of each of its shards up: its ratios are those of a cache that much larger.
 
 `quoll-cache` evicts the key least recently read (LRU). moka and mini-moka use TinyLFU, and quick_cache uses
 S3-FIFO. The traces are the same at each run. Between two runs, the ratios of the other caches moved by up to 0.2
@@ -241,14 +244,14 @@ before them are still held.
 | `evict`, 100 000 reads | loads | keys held after | of the keys held before, still held |
 | ---------------------- | ----- | --------------- | ----------------------------------- |
 | quoll-cache | 98518 | 1000 | 17 |
-| moka sync | 98428 | 1032 | 21 |
-| moka future | 98482 | 1003 | 20 |
-| quick_cache | 98423 | 1024 | 487 |
-| mini-moka | 98497 | 1000 | 18 |
+| moka sync | 98364 | 1000 | 24 |
+| moka future | 98444 | 1000 | 19 |
+| quick_cache | 98409 | 1024 | 503 |
+| mini-moka | 98492 | 1000 | 18 |
 
-Every cache loads on about 98.5 % of the reads. `quoll-cache`, moka and mini-moka keep 17 to 21 keys of their 1 000
-or so: they store each new key and evict an old one. So moka and mini-moka do not refuse the keys of this trace, where
-every key is read as often as the others. quick_cache keeps 487 keys of its 1 024. S3-FIFO stores a new key in a
+Every cache loads on 98.4 to 98.5 % of the reads. `quoll-cache`, moka and mini-moka keep 17 to 24 keys of their 1 000:
+they store each new key and evict an old one. So moka and mini-moka do not refuse the keys of this trace, where
+every key is read as often as the others. quick_cache keeps 503 keys of its 1 024. S3-FIFO stores a new key in a
 small queue first, so the new keys mostly evict each other there, and about half of the cache stays. In each column of
 `evict`, a read is then a load, a store and an eviction.
 
@@ -260,13 +263,13 @@ small queue first, so the new keys mostly evict each other there, and about half
   a read takes 8.3 µs, against 2.3 µs for moka and 50 to 115 ns for quick_cache. In total that is about 1.9 million
   hits per second for `quoll-cache`, 7 million for moka and 140 to 320 million for quick_cache. With 1 thread,
   `quoll-cache` gives 8 million.
-- **A miss read from a thread** costs `quoll-cache` 5.6 to 6.7 µs at 1 and 2 threads. About 4.5 µs of that is the
-  park and the wake of `driver::spawn`. The miss also grows with the threads: 38 to 39 µs at 16.
+- **A miss read from a thread** costs `quoll-cache` 6.1 to 6.9 µs at 1 and 2 threads. About 4.5 µs of that is the
+  park and the wake of `driver::spawn`. The miss also grows with the threads: 36 to 38 µs at 16.
 - **A miss read from tasks** gives `quoll-cache` 530 to 710 thousand reads per second at 1 and 2 tasks, more than
   moka future. Past 2 tasks, its total goes down, to about 385 thousand at 16, while moka future's goes up to 730 to
   870 thousand.
-- **The hit ratio** of the LRU is 8.3 to 10.3 points below the others on the Zipf trace with a cache of 1 000, and
-  5.4 to 5.7 points below with 10 000. On the scan trace, it is 8.6 to 11.1 points below with 1 000, and 14.9 to
+- **The hit ratio** of the LRU is 8.3 to 10.4 points below the others on the Zipf trace with a cache of 1 000, and
+  5.5 to 5.7 points below with 10 000. On the scan trace, it is 8.6 to 11.1 points below with 1 000, and 15.1 to
   16.2 points below with 10 000, as each scan pushes the hot keys out.
 
 Step 2 of #165, the study of a faster table, starts from these numbers.
