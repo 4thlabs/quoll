@@ -3,8 +3,8 @@
 //! One table holds every key's state, under one lock (see [`crate::table`]), and one worker per busy key acts on it
 //! (see [`crate::worker`]). Every change from outside goes through [`Family::with_entry`]: the entry found or made,
 //! changed, then settled, which gives its key a worker when it has work and none. The worker is spawned once the lock
-//! is released, on the current runtime, else on the last one the cache spawned a worker on, else the work waits in
-//! the entry for the key's next call.
+//! is released, on the current runtime. With none, the work waits in the entry for the key's next call: the cache
+//! keeps no runtime of its own.
 //!
 //! The map grows as keys come, so that a cache of one value holds one key's room. The bound is kept by hand rather
 //! than by the map, so that a key whose load runs is never evicted.
@@ -15,9 +15,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use tokio::runtime::Handle;
 use tokio::time::Instant;
 
-use crate::table::{Done, Entry, Found, Settle, Table, Touch, outcome};
+use crate::table::{Done, Entry, Found, Table, Touch, outcome};
 use crate::worker;
 use crate::{Changes, Error, Policy};
 
@@ -69,32 +70,20 @@ where
 
     pub(crate) async fn get(&self, key: K) -> Result<V, Error> {
         let now = Instant::now();
-        let (found, waits) = self.with_entry(&key, Touch::Read, |entry| entry.read(now));
+        let runtime = Handle::try_current().is_ok();
+        let found = self.with_entry(&key, Touch::Read, |entry| entry.read(now, runtime));
 
         match found {
             // The user's `Clone` runs out of the lock.
             Found::Ready(kept) => Ok(kept.value.clone()),
-            Found::Wait { done, asked } => {
-                if waits {
-                    // No runtime would run the load this read asked for, and the table would hold it past its bound.
-                    drop(done);
-                    if asked {
-                        let unasked = self.inner.lock().unask(&key);
-
-                        drop(unasked);
-                    }
-
-                    // As `tokio::spawn` does, so that the cause shows at the first try.
-                    panic!("quoll-cache: get must be called within a Tokio runtime");
-                }
-
-                outcome(done).await
-            }
+            Found::Wait(done) => outcome(done).await,
+            // As `tokio::spawn` does, so that the cause shows at the first try.
+            Found::NoRuntime => panic!("quoll-cache: get must be called within a Tokio runtime"),
         }
     }
 
     pub(crate) fn refresh(&self, key: K) -> Done<V> {
-        self.with_entry(&key, Touch::Other, Entry::refresh).0
+        self.with_entry(&key, Touch::Other, Entry::refresh)
     }
 
     pub(crate) fn refresh_after(&self, key: K, window: Duration) {
@@ -110,7 +99,7 @@ where
     where
         V: PartialEq,
     {
-        Changes::new(self.with_entry(key, Touch::Other, Entry::changes).0)
+        Changes::new(self.with_entry(key, Touch::Other, Entry::changes))
     }
 
     pub(crate) fn invalidate(&self, key: &K) {
@@ -137,14 +126,8 @@ where
     }
 
     /// Runs `change` on the entry of `key`, made when it has none, then gives the key a worker if it needs one: the
-    /// one way the state of a key changes from outside its worker. Also gives whether the key's work waits for a
-    /// runtime: none runs here, and the cache knows no other that still runs.
-    fn with_entry<R>(
-        &self,
-        key: &K,
-        touch: Touch,
-        change: impl FnOnce(&mut Entry<V>) -> R,
-    ) -> (R, bool) {
+    /// one way the state of a key changes from outside its worker.
+    fn with_entry<R>(&self, key: &K, touch: Touch, change: impl FnOnce(&mut Entry<V>) -> R) -> R {
         let mut dropped = Vec::new();
         let (result, settled) = {
             let mut table = self.inner.lock();
@@ -157,12 +140,11 @@ where
         // The user's values, evicted, dropped out of the lock.
         worker::dropped(dropped);
 
-        match settled {
-            Settle::Idle => (result, false),
-            // A runtime that is gone drops the worker at once: the work waits, as with no runtime.
-            Settle::Spawn(spawn) => (result, !spawn.spawn()),
-            Settle::Waits => (result, true),
+        if let Some(spawn) = settled {
+            spawn.spawn();
         }
+
+        result
     }
 
     /// Removes the keys that `chosen` gives, under the lock, then drops what they held and spawns the workers of the
@@ -182,8 +164,7 @@ where
         // What follows the changes of each key removed ends with its entry.
         worker::dropped(dropped);
         for spawn in spawns {
-            // Not taken by its runtime, the load asked for waits for the key's next call.
-            let _ = spawn.spawn();
+            spawn.spawn();
         }
     }
 }

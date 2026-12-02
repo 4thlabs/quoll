@@ -178,12 +178,16 @@ fn main() {
 
 ### Runtimes
 
-- A load runs on the Tokio runtime of the call that starts it, else on the runtime the cache last ran a load on, while
-  that one runs.
-- A `get` that must load with neither panics, as `tokio::spawn` does: "quoll-cache: get must be called within a
-  Tokio runtime".
-- `refresh`, `refresh_after` and the invalidations never panic. With neither runtime, their load waits in the cache
-  for the key's next call. A key evicted meanwhile ends it, with an `Error` that is not a panic.
+- A key's work runs on the Tokio runtime of the call that gives it, or on the one its worker already runs on. In an
+  app with one runtime, every load runs on it. The cache keeps no runtime of its own.
+- From a thread with no runtime, enter one with `handle.enter()`, or the load waits in the cache for the key's next
+  call from a runtime.
+- There, a `get` that must start a load panics, as `tokio::spawn` does: "quoll-cache: get must be called within a
+  Tokio runtime". A `get` that joins a running load does not.
+- There, `refresh`, `refresh_after` and the invalidations never panic. Their load waits for the key's next call. A key
+  evicted meanwhile ends it, with an `Error` that is not a panic.
+- On a `current_thread` runtime, a load runs only while that runtime is driven, inside its `block_on`. A reader on
+  another runtime waits for it. The cache cannot detect it, as tokio cannot.
 - A runtime that stops ends the load running on it and the refresh queued after it. Their readers get an `Error`
   that is not a panic. The value kept stays, and the window and the warm reloads go on from the key's next call.
 
@@ -277,6 +281,8 @@ fn main() {
 - `invalidate()`, or `invalidate(&key)`, drops a value and its warm reloads. The next read waits for a new load.
 - A load running at an invalidation still answers its readers, and keeps nothing.
 - A refresh queued after that load still loads, as the first load of the key once invalidated, and its value is kept.
+  It starts once the running load ends, on the same runtime, even when the invalidation comes from a thread with no
+  runtime: a key has one load at a time, across an invalidation too.
 - `invalidate_entries_if(predicate)` invalidates each key for which `predicate` is true. `invalidate_all()`
   invalidates every key.
 
@@ -328,8 +334,9 @@ fn main() {
 - A warm value whose reload fails is tried again `fresh` after. There is no other backoff.
 - A load that panics gives each reader that waits for it an `Error` whose `is_panic()` is true. The kept value stays,
   and the next read loads again.
-- A panic in the `PartialEq` of a value, or in the `Drop` of a value the cache replaces, invalidates or evicts, is caught
-  and logged at `WARN`. The key goes on loading, and the call that invalidated or evicted it returns.
+- A panic in the `PartialEq` of a value, in the `Drop` of a value the cache replaces, invalidates or evicts, or in the
+  `Display` of an error the cache logs, is caught and logged at `WARN`. The key goes on loading, and the call that
+  invalidated or evicted it returns.
 - In a quoll handler, `?` turns an `Error` into a `quoll::Error`. The one the load gave, when it was one, keeps its
   status and its text.
 - Any other error, or a panic, is answered 502 with the status alone, as an internal error is. The server logs it,

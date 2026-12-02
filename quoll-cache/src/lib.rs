@@ -25,8 +25,8 @@
 //! # }
 //! ```
 //!
-//! The loads run in a Tokio runtime: the one of the call that starts a load, else the one the cache last ran a load
-//! on. Every duration runs on tokio's clock: a test with
+//! The loads run in a Tokio runtime: the one of the call that starts a load, or the one its key's worker already runs
+//! on. A thread with no runtime enters one with `Handle::enter`. Every duration runs on tokio's clock: a test with
 //! `#[tokio::test(start_paused = true)]` moves it with `advance` or `sleep`, and nothing else moves it. A failure that
 //! no reader waits for is logged at `WARN`, through `tracing`.
 //!

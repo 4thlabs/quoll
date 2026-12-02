@@ -1,6 +1,7 @@
 //! A cache across runtimes and threads: a runtime that stops, a call from a thread with no runtime, and loads under
 //! evictions on many threads. Each test makes its own runtimes.
 
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -21,6 +22,11 @@ fn paused() -> Runtime {
         .start_paused(true)
         .build()
         .unwrap()
+}
+
+/// A runtime of one thread, on real time, driven only inside its `block_on`.
+fn current() -> Runtime {
+    Builder::new_current_thread().enable_time().build().unwrap()
 }
 
 /// A runtime of `threads` threads, on real time.
@@ -85,7 +91,9 @@ fn a_window_dropped_with_its_runtime_loads_at_the_next_call() {
     paused().block_on(async {
         // Joins the window kept from the runtime that stopped, which loads at its end.
         value.refresh_after(SECOND);
-        sleep(20 * SECOND).await;
+        timeout(60 * SECOND, loads.have_ended(2))
+            .await
+            .expect("the window loads");
     });
     assert_eq!(loads.ended(), 2);
 }
@@ -101,7 +109,9 @@ fn a_warm_value_dropped_with_its_runtime_is_warm_again_from_its_next_call() {
         sleep(11 * SECOND).await;
         // Expired: the read loads, then the value reloads 10 s after each load.
         value.get().await.unwrap();
-        sleep(25 * SECOND).await;
+        timeout(60 * SECOND, loads.have_ended(4))
+            .await
+            .expect("warm again");
     });
     assert_eq!(loads.ended(), 4);
 }
@@ -131,6 +141,119 @@ fn a_refresh_from_a_runtime_that_stops_leaves_the_warm_reloads_running() {
 }
 
 #[test]
+fn a_refresh_queued_on_a_sleeping_worker_ends_when_its_runtime_stops() {
+    let (_, value) = counting(Policy::fresh(10 * SECOND).warm(), Duration::ZERO);
+    let warm = paused();
+
+    // The key's worker sleeps on `warm` until the warm reload.
+    warm.block_on(value.get()).unwrap();
+
+    let other = threads(1);
+    // Wakes the worker on `warm`, which nothing drives.
+    let queued = other.block_on(async { value.refresh() });
+
+    drop(warm);
+
+    let ended = other
+        .block_on(async { timeout(10 * SECOND, queued).await })
+        .expect("it does not hang");
+
+    assert!(
+        ended.is_err_and(|error| !error.is_panic()),
+        "dropped with its runtime"
+    );
+}
+
+#[test]
+fn a_refresh_from_a_thread_with_no_runtime_runs_at_the_next_call_not_on_the_runtime_before() {
+    let (loads, value) = counting(Policy::fresh(600 * SECOND), Duration::ZERO);
+    let before = current();
+
+    // The key's worker ends with the load, and nothing drives `before` after it.
+    before.block_on(value.get()).unwrap();
+
+    let off = value.clone();
+    let refreshed = std::thread::spawn(move || off.refresh()).join().unwrap();
+    let (read, refreshed) = threads(1).block_on(async {
+        // The key's next call, from a runtime that is driven, starts the refresh there.
+        let read = value.get().await;
+
+        (read, timeout(10 * SECOND, refreshed).await)
+    });
+
+    assert_eq!(read.ok(), Some(1), "fresh");
+    assert_eq!(refreshed.expect("it does not hang").ok(), Some(2));
+    assert_eq!(loads.ended(), 2);
+    drop(before);
+}
+
+#[test]
+fn a_read_on_a_driven_runtime_runs_the_load_a_thread_with_no_runtime_asked_for() {
+    // Nothing is kept: each read loads.
+    let (loads, value) = counting(Policy::fresh(Duration::ZERO), Duration::ZERO);
+    let before = current();
+
+    before.block_on(value.get()).unwrap();
+
+    let off = value.clone();
+    let refreshed = std::thread::spawn(move || off.refresh()).join().unwrap();
+    let read = threads(1)
+        .block_on(async { timeout(10 * SECOND, value.get()).await })
+        .expect("it does not hang");
+
+    assert_eq!(read.ok(), Some(2), "the read joins the refresh, run here");
+    assert_eq!(loads.ended(), 2);
+    drop((before, refreshed));
+}
+
+/// An error whose `Display` panics.
+#[derive(Debug)]
+struct Garbled;
+
+impl fmt::Display for Garbled {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        panic!("the error's Display panicked")
+    }
+}
+
+impl std::error::Error for Garbled {}
+
+#[test]
+fn a_display_that_panics_in_the_log_of_a_failure_leaves_the_worker_running() {
+    let loads = Arc::new(Loads::default());
+    // The second load fails with an error whose `Display` panics.
+    let value: Cache<u32> =
+        Cache::builder()
+            .source(&loads)
+            .build(|loads: Arc<Loads>, _| async move {
+                loads.started.send_modify(|count| *count += 1);
+                sleep(SECOND).await;
+                loads.ended.send_modify(|count| *count += 1);
+                match loads.ended() {
+                    2 => Err(Garbled),
+                    ended => Ok(ended),
+                }
+            });
+    // A subscriber formats the error of a failure that no reader waits for.
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::io::sink)
+        .finish();
+    let _logged = tracing::subscriber::set_default(subscriber);
+    let queued = paused().block_on(async {
+        value.get().await.unwrap();
+        drop(value.refresh());
+        loads.started(2).await;
+
+        // Queued behind the load that fails.
+        let queued = value.refresh();
+
+        timeout(10 * SECOND, queued).await
+    });
+
+    assert_eq!(queued.expect("it does not hang").ok(), Some(3));
+}
+
+#[test]
 fn an_invalidation_from_a_thread_with_no_runtime_keeps_the_queued_refresh() {
     let (loads, value) = counting(Policy::fresh(600 * SECOND), SECOND);
     let runtime = paused();
@@ -151,14 +274,21 @@ fn an_invalidation_from_a_thread_with_no_runtime_keeps_the_queued_refresh() {
 }
 
 #[test]
-fn a_refresh_from_a_thread_with_no_runtime_runs_on_the_runtime_seen_last() {
+fn a_refresh_from_a_thread_that_enters_a_runtime_runs_on_it() {
     let (loads, value) = counting(Policy::fresh(600 * SECOND), Duration::ZERO);
     let runtime = threads(1);
 
     runtime.block_on(value.get()).unwrap();
 
     let off = value.clone();
-    let refreshed = std::thread::spawn(move || off.refresh()).join().unwrap();
+    let handle = runtime.handle().clone();
+    let refreshed = std::thread::spawn(move || {
+        let _in = handle.enter();
+
+        off.refresh()
+    })
+    .join()
+    .unwrap();
 
     assert_eq!(runtime.block_on(async { refreshed.await }).ok(), Some(2));
     assert_eq!(loads.ended(), 2);
@@ -257,7 +387,7 @@ fn a_runtime_that_stops_ends_its_loads_and_leaves_the_value_kept() {
         timeout(120 * SECOND, value.get()).await.unwrap().unwrap();
         sleep(2 * SECOND).await;
         drop(value.refresh());
-        sleep(SECOND).await;
+        loads.started(2).await;
         value.refresh()
     });
 
