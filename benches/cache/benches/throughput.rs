@@ -2,8 +2,10 @@
 //!
 //! - `hit`: a read of a value the cache holds, one of 1 000 keys at random, in a cache of 10 000.
 //! - `miss`: a read of a key the cache does not hold, which loads it. The key is invalidated before the read, out of
-//!   the time, and the cache never fills.
-//! - `mixed`: one of 1 000 keys at random, read 9 times in 10 and invalidated once, so that some reads load.
+//!   the time, and the cache never fills. Each thread reads keys of its own, so that no other thread loads them
+//!   between their invalidation and their read.
+//! - `mixed`: one of 1 000 keys at random, read 9 times in 10 and invalidated once, so that some reads load. Its time
+//!   is that of an operation, a read or an invalidation.
 //! - `evict`: a read of one of 65 536 keys at random, in a full cache of 1 000: nearly every read loads, and evicts.
 //! - `driver::ready`: the cost of [`block_on`] alone, which every read of quoll-cache and of moka's `future` pays.
 //! - `driver::spawn`: a task spawned on the runtime and awaited through [`block_on`]. A load of quoll-cache runs in a
@@ -44,6 +46,36 @@ fn main() {
 thread_local! {
     /// The generator of each thread, from a seed of its own.
     static RNG: Cell<Option<Rng>> = const { Cell::new(None) };
+    /// The slot of each thread: its own range of the keys of `miss`.
+    static SLOT: u64 = {
+        let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+
+        // divan keeps its threads for the whole run: its main thread, and 15 more at most for 16 threads.
+        assert!(slot < SLOTS, "more threads than the slots of `miss`");
+        slot
+    };
+    /// The next key of this thread's range, as an offset in it.
+    static CURSOR: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The ranges of the keys of `miss`, one per thread.
+const SLOTS: u64 = 16;
+
+/// The slot of the next thread.
+static NEXT_SLOT: AtomicU64 = AtomicU64::new(0);
+
+/// The next key of this thread's own range, in turn. No other thread reads or invalidates it, and a sample's 1 000
+/// reads are all different keys.
+fn own() -> u64 {
+    let range = POOL / SLOTS;
+    let offset = CURSOR.with(|cursor| {
+        let offset = cursor.get();
+
+        cursor.set((offset + 1) % range);
+        offset
+    });
+
+    SLOT.with(|slot| slot * range + offset)
 }
 
 /// The seed of the next thread's generator.
@@ -91,7 +123,7 @@ fn miss<C: Bench>(bencher: Bencher) {
 
     bencher
         .with_inputs(|| {
-            let at = pick(POOL) as usize;
+            let at = own() as usize;
 
             cache.invalidate(&keys[at]);
             at

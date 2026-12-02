@@ -1,4 +1,5 @@
-//! The hit ratio of each cache's eviction, on the same traces, read on one thread.
+//! The hit ratio of each cache's eviction, on the same traces, read on one thread, then what the eviction of the bench
+//! `evict` keeps.
 //!
 //! The keys are 100 000 ranks of a Zipf distribution of exponent 0.99, rank 0 the hottest. A cache holds 1 % or 10 % of
 //! them.
@@ -8,13 +9,18 @@
 //!   once and never again. Only the Zipf reads after the warm-up are counted: the ratio says how much of the hot set
 //!   each scan pushed out.
 //!
-//! A read is a hit when the cache's load did not run for it.
+//! A read is a hit when the cache's load did not run for it. Beside each ratio are the keys the cache holds after the
+//! trace, once its eviction put off has run: its values still alive, counted by [`Live`].
+//!
+//! The second table runs the reads of `evict` on one thread: a key of 65 536 at random, in a full cache of 1 000. After
+//! 100 000 reads that fill it, it counts the loads of 100 000 more, and how many of the keys held before them are held
+//! after them. An eviction that takes each new key keeps almost none. One that refuses new keys keeps most.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use quoll_cache_benches::{
-    Bench, Loads, MiniMoka, MokaFuture, MokaSync, QuickCache, Quoll, Rng, Small, Zipf,
+    Bench, Live, Loads, MiniMoka, MokaFuture, MokaSync, QuickCache, Quoll, Rng, Tracked, Zipf,
 };
 
 /// The keys of the distribution.
@@ -28,6 +34,11 @@ const COUNTED: usize = 1_000_000;
 /// The Zipf reads of a round of `scan`, before its scan.
 const ROUND: usize = 20_000;
 
+/// The keys of `evict`, the capacity of its cache, and the reads of each of its two parts.
+const EVICT_KEYS: u64 = 1 << 16;
+const EVICT_FULL: u64 = 1_000;
+const EVICT_READS: usize = 100_000;
+
 /// One read of a trace: its key, and whether it counts.
 #[derive(Debug, Clone, Copy)]
 struct Read {
@@ -35,7 +46,28 @@ struct Read {
     counted: bool,
 }
 
+/// The hit ratio of a cache on a trace, and the keys it holds after it.
+#[derive(Debug, Clone, Copy)]
+struct Ratio {
+    hits: f64,
+    held: usize,
+}
+
+/// What the eviction of `evict` did in its second part.
+#[derive(Debug, Clone, Copy)]
+struct Turnover {
+    loads: u64,
+    held: usize,
+    kept: usize,
+}
+
 fn main() {
+    ratios();
+    println!();
+    turnovers();
+}
+
+fn ratios() {
     let zipf = Zipf::new(KEYS, EXPONENT);
 
     println!(
@@ -49,19 +81,43 @@ fn main() {
         for capacity in [1_000, 10_000] {
             let trace = trace(&zipf, scans.then_some(capacity));
             let ratios = [
-                ratio::<Quoll<Small>>(&trace, capacity),
-                ratio::<MokaSync<Small>>(&trace, capacity),
-                ratio::<MokaFuture<Small>>(&trace, capacity),
-                ratio::<QuickCache<Small>>(&trace, capacity),
-                ratio::<MiniMoka<Small>>(&trace, capacity),
+                ratio::<Quoll<Tracked>>(&trace, capacity),
+                ratio::<MokaSync<Tracked>>(&trace, capacity),
+                ratio::<MokaFuture<Tracked>>(&trace, capacity),
+                ratio::<QuickCache<Tracked>>(&trace, capacity),
+                ratio::<MiniMoka<Tracked>>(&trace, capacity),
             ];
             let cells: Vec<String> = ratios
                 .iter()
-                .map(|ratio| format!("{:.1} %", 100.0 * ratio))
+                .map(|ratio| format!("{:.1} % ({} keys)", 100.0 * ratio.hits, ratio.held))
                 .collect();
 
             println!("| {name} | {capacity} | {} |", cells.join(" | "));
         }
+    }
+}
+
+fn turnovers() {
+    println!(
+        "| `evict`, 100 000 reads | loads | keys held after | of the keys held before, still held |"
+    );
+    println!(
+        "| ---------------------- | ----- | --------------- | ----------------------------------- |"
+    );
+
+    let turnovers = [
+        ("quoll-cache", turnover::<Quoll<Tracked>>()),
+        ("moka sync", turnover::<MokaSync<Tracked>>()),
+        ("moka future", turnover::<MokaFuture<Tracked>>()),
+        ("quick_cache", turnover::<QuickCache<Tracked>>()),
+        ("mini-moka", turnover::<MiniMoka<Tracked>>()),
+    ];
+
+    for (name, turnover) in turnovers {
+        println!(
+            "| {name} | {} | {} | {} |",
+            turnover.loads, turnover.held, turnover.kept
+        );
     }
 }
 
@@ -94,8 +150,11 @@ fn trace(zipf: &Zipf, scan: Option<u64>) -> Vec<Read> {
     reads
 }
 
-/// The share of the counted reads of `trace` that a cache of `capacity` answered without a load.
-fn ratio<C: Bench<S = Small>>(trace: &[Read], capacity: u64) -> f64 {
+/// The share of the counted reads of `trace` that a cache of `capacity` answered without a load, and the keys it
+/// holds after them.
+fn ratio<C: Bench<S = Tracked>>(trace: &[Read], capacity: u64) -> Ratio {
+    Live::reset();
+
     let loads = Arc::new(AtomicU64::new(0));
     let cache = C::new(capacity, Loads::counted(&loads));
     let mut hits = 0_u64;
@@ -115,5 +174,43 @@ fn ratio<C: Bench<S = Small>>(trace: &[Read], capacity: u64) -> f64 {
         }
     }
 
-    hits as f64 / counted as f64
+    cache.settle();
+
+    Ratio {
+        hits: hits as f64 / counted as f64,
+        held: Live::held().len(),
+    }
+}
+
+/// The reads of `evict`, on one thread: a first part that fills the cache, then a second one, whose loads are
+/// counted, and the keys held before it that it kept.
+fn turnover<C: Bench<S = Tracked>>() -> Turnover {
+    Live::reset();
+
+    let loads = Arc::new(AtomicU64::new(0));
+    let cache = C::new(EVICT_FULL, Loads::counted(&loads));
+    let mut rng = Rng::new(0xE71C7);
+
+    for _ in 0..EVICT_READS {
+        cache.get(&rng.below(EVICT_KEYS));
+    }
+
+    cache.settle();
+
+    let before = Live::held();
+    let loaded = loads.load(Ordering::Relaxed);
+
+    for _ in 0..EVICT_READS {
+        cache.get(&rng.below(EVICT_KEYS));
+    }
+
+    cache.settle();
+
+    let after = Live::held();
+
+    Turnover {
+        loads: loads.load(Ordering::Relaxed) - loaded,
+        held: after.len(),
+        kept: before.intersection(&after).count(),
+    }
 }

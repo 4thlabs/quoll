@@ -22,6 +22,10 @@ pub trait Bench: Send + Sync + 'static {
 
     /// Drops the value of `key`.
     fn invalidate(&self, key: &<Self::S as Size>::Key);
+
+    /// Runs the eviction that the cache put off, so that it holds what its bound says. Only moka and mini-moka put it
+    /// off.
+    fn settle(&self) {}
 }
 
 /// What the loads of a cache count, for its hit ratio. The timed benches count nothing, so that their threads share
@@ -99,6 +103,10 @@ impl<S: Size> Bench for MokaSync<S> {
     fn invalidate(&self, key: &S::Key) {
         self.cache.invalidate(key);
     }
+
+    fn settle(&self) {
+        self.cache.run_pending_tasks();
+    }
 }
 
 /// moka's `future::Cache`, read with `get_with` through [`block_on`].
@@ -126,6 +134,10 @@ impl<S: Size> Bench for MokaFuture<S> {
 
     fn invalidate(&self, key: &S::Key) {
         block_on(self.cache.invalidate(key));
+    }
+
+    fn settle(&self) {
+        block_on(self.cache.run_pending_tasks());
     }
 }
 
@@ -193,5 +205,9 @@ impl<S: Size> Bench for MiniMoka<S> {
 
     fn invalidate(&self, key: &S::Key) {
         self.cache.invalidate(key);
+    }
+
+    fn settle(&self) {
+        mini_moka::sync::ConcurrentCacheExt::sync(&self.cache);
     }
 }

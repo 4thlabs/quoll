@@ -10,5 +10,5 @@ mod trace;
 
 pub use caches::{Bench, Loads, MiniMoka, MokaFuture, MokaSync, QuickCache, Quoll};
 pub use driver::{block_on, runtime};
-pub use sizes::{Large, Size, Small};
+pub use sizes::{Large, Live, Size, Small, Tracked};
 pub use trace::{Rng, Zipf};
