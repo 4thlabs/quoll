@@ -1,15 +1,22 @@
-//! The values that the loads of one key keep, for what follows them.
+//! The values that the loads of one key keep, and their failures, for what follows them.
 
 use std::fmt;
 
 use tokio::sync::watch;
 
+use crate::Error;
 use crate::table::Told;
 
-/// The values that the loads of one key keep, from [`Cache::changes`](crate::Cache::changes): each one that differs
-/// from the one before it, by `PartialEq`.
+/// The values that the loads of one key keep, from [`Cache::changes`](crate::Cache::changes), and their failures.
 ///
-/// It gives the latest value: one that came and went while nothing waited is not seen.
+/// The first [`next`](Changes::next) gives the state as it is: the value kept, or the error of the last load when it
+/// failed after it. Then come each value that differs from the one before it, by `PartialEq`, the first failure of a
+/// row of failures, and the first success after it, even with the same value.
+///
+/// While a `Changes` of a key lives, the key is reloaded as a [warm](crate::Policy::warm) one is, at 9/10 of its
+/// `fresh`. Once the last one is dropped, it goes back to its policy.
+///
+/// It gives the latest state: a value or a failure that came and went while nothing waited is not seen.
 ///
 /// ```
 /// use quoll_cache::Cache;
@@ -18,8 +25,11 @@ use crate::table::Told;
 ///     let mut changes = containers.changes();
 ///
 ///     tokio::spawn(async move {
-///         while let Some(names) = changes.next().await {
-///             println!("the containers changed: {names:?}");
+///         while let Some(change) = changes.next().await {
+///             match change {
+///                 Ok(names) => println!("the containers: {names:?}"),
+///                 Err(error) => println!("the containers failed to load: {error}"),
+///             }
 ///         }
 ///     });
 /// }
@@ -30,23 +40,39 @@ pub struct Changes<V> {
 }
 
 impl<V> Changes<V> {
-    pub(crate) fn new(told: watch::Receiver<Told<V>>) -> Self {
+    pub(crate) fn new(mut told: watch::Receiver<Told<V>>) -> Self {
+        let known = {
+            let now = told.borrow();
+
+            now.kept.is_some() || now.failure.is_some()
+        };
+
+        // The first `next` gives the state as it is.
+        if known {
+            told.mark_changed();
+        }
+
         Self { told }
     }
 }
 
 impl<V: Clone> Changes<V> {
-    /// The next value that differs from the one before it, or `None` once the value is gone: the cache dropped, or
+    /// The state as it is at the first call, then the next change: a value that differs from the one before it, the
+    /// first failure of a row, or the first success after it. `None` once the value is gone: the cache dropped, or
     /// the value invalidated or evicted.
-    pub async fn next(&mut self) -> Option<V> {
+    pub async fn next(&mut self) -> Option<Result<V, Error>> {
         loop {
             self.told.changed().await.ok()?;
 
             // The `Arc` taken out of the channel's lock, then the user's `Clone` run out of it.
             let told = self.told.borrow_and_update().clone();
 
-            if let Some(kept) = told {
-                return Some(kept.value.clone());
+            if let Some(failure) = told.failure {
+                return Some(Err(failure.error));
+            }
+
+            if let Some(kept) = told.kept {
+                return Some(Ok(kept.value.clone()));
             }
         }
     }

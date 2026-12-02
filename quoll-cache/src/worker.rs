@@ -2,7 +2,7 @@
 //!
 //! A key has at most one worker. It runs the loads one after the other, the load asked for first, then the end of a
 //! window, then a warm reload. Between them it sleeps until the next deadline, and it exits when the key has nothing
-//! left to do. There is no other task. An idle key costs none, and a warm key one that sleeps.
+//! left to do. There is no other task. An idle key costs none, and a warm or followed key one that sleeps.
 //!
 //! The table decides each step, under the lock. The user's code runs out of it, and a panic in it is caught: the
 //! key's `Clone`, the loader and the expiry in one `catch_unwind`, and what comes after a load in another, the
@@ -27,7 +27,7 @@ use tokio::time::Instant;
 
 use crate::Error;
 use crate::family::Inner;
-use crate::table::{Ends, Finished, Kept, Outcome, Step};
+use crate::table::{Ends, Failure, Finished, Kept, Outcome, Step, Tell};
 
 /// A worker to spawn once the lock is released. It owns its guard from the moment its record is written: dropped
 /// unspawned, by a panic before the lock is released, it clears the record. A runtime that is gone drops its future
@@ -160,17 +160,16 @@ where
     });
     let now = Instant::now();
     let outcome = loaded.map(|(value, policy)| Arc::new(Kept::new(id, value, now, policy)));
-    let kept = outcome.as_ref().ok().cloned();
     let finished = match guard.inner.upgrade() {
         Some(inner) => inner
             .lock()
-            .finish(guard.hash, guard.key(), id, kept.clone(), now),
+            .finish(guard.hash, guard.key(), id, outcome.clone(), now),
         None => Finished::orphan(),
     };
 
     // From here on, the code that runs is the user's: `Display`, `PartialEq`, `Drop`. A panic in it is caught, so that
     // the worker goes on to the key's next load.
-    let tail = AssertUnwindSafe(|| deliver(finished, outcome, kept, ends));
+    let tail = AssertUnwindSafe(|| deliver(finished, id, outcome, ends));
 
     if let Err(payload) = panic::catch_unwind(tail) {
         discard(payload);
@@ -178,14 +177,9 @@ where
     }
 }
 
-/// Gives a load's outcome to its readers and to what follows the changes.
-fn deliver<V>(
-    finished: Finished<V>,
-    outcome: Outcome<V>,
-    kept: Option<Arc<Kept<V>>>,
-    ends: Ends<V>,
-) {
-    dropped(finished.replaced);
+/// Gives the outcome of the load `id` to its readers and to what follows the changes.
+fn deliver<V>(finished: Finished<V>, id: u64, outcome: Outcome<V>, ends: Ends<V>) {
+    dropped((finished.replaced, finished.replaced_failure));
 
     if let Err(error) = &outcome
         && ends.receiver_count() == 0
@@ -203,22 +197,72 @@ fn deliver<V>(
     }
 
     // The readers have their answer before the user's `PartialEq` runs for what follows the changes.
-    ends.send_replace(Some(outcome));
+    ends.send_replace(Some(outcome.clone()));
 
-    let (Some(tell), Some(kept)) = (finished.tell, kept) else {
+    let Some(tell) = finished.tell else {
         return;
     };
 
-    let mut before = None;
+    match outcome {
+        Ok(kept) => tell_value(&tell, kept),
+        Err(error) => tell_failure(&tell, Failure { id, error }),
+    }
+}
 
-    tell.told.send_if_modified(|told| match told {
-        // A later load told its value first: this one is older.
-        Some(last) if last.id > kept.id => false,
-        Some(last) if !differ(tell.same, &last.value, &kept.value) => false,
-        _ => {
-            before = told.replace(kept);
-            true
+/// Tells the value a load kept, when it differs from the one told before it, or when it is the first success after a
+/// failure, even with the same value.
+fn tell_value<V>(tell: &Tell<V>, kept: Arc<Kept<V>>) {
+    // What the value replaces, the user's `Drop` of the value and of the error, is dropped out of the channel's lock.
+    let mut before = (None, None);
+
+    tell.told.send_if_modified(|told| {
+        // A later load was told first: this one is older.
+        let later = |id| id > kept.id;
+
+        if told.kept.as_ref().is_some_and(|last| later(last.id))
+            || told
+                .failure
+                .as_ref()
+                .is_some_and(|failure| later(failure.id))
+        {
+            return false;
         }
+
+        before.1 = told.failure.take();
+
+        let recovered = before.1.is_some();
+
+        if let Some(last) = &told.kept
+            && !recovered
+            && !differ(tell.same, &last.value, &kept.value)
+        {
+            return false;
+        }
+
+        before.0 = told.kept.replace(kept);
+        true
+    });
+    dropped(before);
+}
+
+/// Tells the first failure of a row. The failures after it are kept for what starts to follow the changes, and not
+/// told.
+fn tell_failure<V>(tell: &Tell<V>, failure: Failure) {
+    let id = failure.id;
+    // The error replaced, or this one when it is older, is dropped out of the channel's lock.
+    let mut before = Some(failure);
+
+    tell.told.send_if_modified(|told| {
+        if told.kept.as_ref().is_some_and(|last| last.id > id)
+            || told.failure.as_ref().is_some_and(|last| last.id > id)
+        {
+            return false;
+        }
+
+        let first = told.failure.is_none();
+
+        before = mem::replace(&mut told.failure, before.take());
+        first
     });
     dropped(before);
 }

@@ -59,8 +59,28 @@ pub(crate) type Ends<V> = watch::Sender<Option<Outcome<V>>>;
 /// The end of a load, which its readers wait for.
 pub(crate) type Done<V> = watch::Receiver<Option<Outcome<V>>>;
 
-/// The values told to what follows the changes.
-pub(crate) type Told<V> = Option<Arc<Kept<V>>>;
+/// What is told to what follows the changes: the value kept, and the last load when it failed after it.
+pub(crate) struct Told<V> {
+    pub(crate) kept: Option<Arc<Kept<V>>>,
+    pub(crate) failure: Option<Failure>,
+}
+
+/// A load that failed after the value kept: its id, in the order the loads of the cache start, and its error.
+#[derive(Clone)]
+pub(crate) struct Failure {
+    pub(crate) id: u64,
+    pub(crate) error: Error,
+}
+
+// By hand: a derive would ask for `V: Clone`, and the clone shares the value's `Arc`.
+impl<V> Clone for Told<V> {
+    fn clone(&self) -> Self {
+        Self {
+            kept: self.kept.clone(),
+            failure: self.failure.clone(),
+        }
+    }
+}
 
 /// Waits for the load of `done` to end, and gives what it gave.
 pub(crate) async fn outcome<V: Clone>(mut done: Done<V>) -> Result<V, Error> {
@@ -108,6 +128,8 @@ pub(crate) struct Entry<V> {
     /// evicted: a new entry of its key would start a second load beside it.
     orphan_runs: bool,
     tell: Option<Arc<Tell<V>>>,
+    /// The last load, when it failed after the value kept: told first to what starts to follow the changes.
+    failure: Option<Failure>,
 }
 
 /// The load that runs.
@@ -161,6 +183,8 @@ pub(crate) struct Finished<V> {
     pub(crate) tell: Option<Arc<Tell<V>>>,
     /// The value replaced, which the user's `Drop` drops out of the lock.
     pub(crate) replaced: Option<Arc<Kept<V>>>,
+    /// The failure a success or a later failure replaced, whose error the user's `Drop` drops out of the lock.
+    pub(crate) replaced_failure: Option<Failure>,
     /// After a failed load, the wait until the load the key's worker starts on its own: its warm reload, the end of a
     /// window, or a refresh asked while the load ran. `None` when only a read loads it again.
     pub(crate) retry_in: Option<Duration>,
@@ -172,6 +196,7 @@ impl<V> Finished<V> {
         Self {
             tell: None,
             replaced: None,
+            replaced_failure: None,
             retry_in: None,
         }
     }
@@ -200,6 +225,7 @@ impl<V> Entry<V> {
             worker: None,
             orphan_runs: false,
             tell: None,
+            failure: None,
         }
     }
 
@@ -238,14 +264,17 @@ impl<V> Entry<V> {
         self.window.get_or_insert(end);
     }
 
-    /// What follows the values the loads keep from now on, starting from the value kept.
+    /// What follows the values the loads keep from now on, starting from the value kept and the last load's failure.
     pub(crate) fn changes(&mut self, same: fn(&V, &V) -> bool) -> watch::Receiver<Told<V>> {
-        let kept = self.kept.clone();
-
         self.tell
             .get_or_insert_with(|| {
+                let told = Told {
+                    kept: self.kept.clone(),
+                    failure: self.failure.clone(),
+                };
+
                 Arc::new(Tell {
-                    told: watch::Sender::new(kept),
+                    told: watch::Sender::new(told),
                     same,
                 })
             })
@@ -276,13 +305,19 @@ impl<V> Entry<V> {
         after(self.tried?, self.failed.unwrap_or(kept.policy.fresh_for()))
     }
 
-    /// When a warm value is reloaded: at 9/10 of `fresh` after the last load ended, so that a load that ends within
-    /// the last tenth leaves no reader waiting, or at the end of its wait when it failed, and never sooner than
-    /// [`WARM_FLOOR`] after it. A wait of zero would loop on a source that fails: the reload then waits as after a
-    /// success.
+    /// When a warm value, or one that a `Changes` follows, is reloaded: at 9/10 of `fresh` after the last load ended,
+    /// so that a load that ends within the last tenth leaves no reader waiting, or at the end of its wait when it
+    /// failed, and never sooner than [`WARM_FLOOR`] after it. A wait of zero would loop on a source that fails: the
+    /// reload then waits as after a success.
     fn warm_due(&self) -> Option<Instant> {
-        let kept = self.kept.as_ref().filter(|kept| kept.policy.is_warm())?;
+        let kept = self.kept.as_ref()?;
         let fresh = kept.policy.fresh_for();
+
+        // A `fresh` of zero is never warm: such a value has no time to be reloaded ahead in.
+        if !kept.policy.is_warm() && (fresh.is_zero() || !self.is_followed()) {
+            return None;
+        }
+
         let wait = match self.failed {
             Some(wait) if !wait.is_zero() => wait,
             _ => fresh - fresh / 10,
@@ -291,6 +326,13 @@ impl<V> Entry<V> {
         // Never sooner than the floor after the last load: a tiny `fresh` would load back to back with no reader.
         // A century or more, or past the end of the clock: never due.
         after(self.tried?, wait.max(WARM_FLOOR))
+    }
+
+    /// Whether a `Changes` follows the key: then it is reloaded as a warm key is, until the last one is dropped.
+    fn is_followed(&self) -> bool {
+        self.tell
+            .as_ref()
+            .is_some_and(|tell| tell.told.receiver_count() > 0)
     }
 
     /// Whether the entry holds nothing: no value, no load, no worker, no window and nothing that follows its changes.
@@ -598,7 +640,7 @@ impl<K, V> Table<K, V> {
         hash: u64,
         key: &Arc<K>,
         load: u64,
-        kept: Option<Arc<Kept<V>>>,
+        outcome: Outcome<V>,
         now: Instant,
     ) -> Finished<V> {
         let found = self.entries.find_same(hash, key).filter(|&at| {
@@ -619,37 +661,56 @@ impl<K, V> Table<K, V> {
         entry.tried = Some(now);
 
         // Nothing is kept of a failed load: the value before it stays, and the next load with no reader waits. With no
-        // value kept, no load has a reader to lack: nothing retries.
-        let Some(kept) = kept else {
-            entry.failed = entry
-                .kept
-                .as_ref()
-                .map(|kept| kept.policy.retry_after(entry.failed));
-
-            // The deadline the key's worker sleeps until: a load the engine starts on its own. A load that only a read
-            // starts is not one.
-            let retry_in = entry.due(now).map(|due| due.saturating_duration_since(now));
-
-            return Finished {
-                retry_in,
-                ..Finished::orphan()
-            };
+        // value kept, no load has a reader to lack: nothing retries, and nothing is told.
+        let kept = match outcome {
+            Ok(kept) => kept,
+            Err(error) => return Self::failed(entry, load, error, now),
         };
 
         entry.failed = None;
+
+        let replaced_failure = entry.failure.take();
 
         // A value read for no time at all is not kept: only the readers of its load share it.
         if kept.policy.usable_for().is_zero() {
             return Finished {
                 replaced: entry.kept.take(),
+                replaced_failure,
                 ..Finished::orphan()
             };
         }
 
         Finished {
             replaced: entry.kept.replace(kept),
+            replaced_failure,
             tell: entry.tell.clone(),
             retry_in: None,
+        }
+    }
+
+    /// The end of the load `load` of `entry`, which failed with `error`.
+    fn failed(entry: &mut Entry<V>, load: u64, error: Error, now: Instant) -> Finished<V> {
+        let replaced_failure = entry
+            .kept
+            .is_some()
+            .then(|| entry.failure.replace(Failure { id: load, error }))
+            .flatten();
+
+        entry.failed = entry
+            .kept
+            .as_ref()
+            .map(|kept| kept.policy.retry_after(entry.failed));
+
+        // The deadline the key's worker sleeps until: a load the engine starts on its own. A load that only a read
+        // starts is not one.
+        let retry_in = entry.due(now).map(|due| due.saturating_duration_since(now));
+
+        Finished {
+            retry_in,
+            // A failure after a value is told.
+            tell: entry.kept.as_ref().and(entry.tell.clone()),
+            replaced: None,
+            replaced_failure,
         }
     }
 
