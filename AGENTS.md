@@ -42,6 +42,7 @@ cargo doc --workspace --no-deps --all-features                     # the docs, w
 cargo expand -p <crate> --test <test>                              # what the macro writes (cargo install cargo-expand)
 TRYBUILD=overwrite cargo test -p quoll --test compile_fail         # to accept a new or changed error message
 cargo test -p quoll-guides                                         # the Rust blocks of the guides and the README
+cargo test -p quoll-cache --features reqwest                       # the URLs of a load's reqwest errors, stripped
 cargo install --path quoll-cli                                     # `cargo quoll`
 ```
 
@@ -63,7 +64,11 @@ cargo quoll dev                                                    # the notes s
 - `quoll-macros/`: the proc macro behind `quoll::api!`. `quoll` re-exports it, and users never name it.
 - `quoll-cache/`: values kept in memory, `Cache` and its builder, with no dependency on `quoll`. Users depend on it
   from git, at the same tag as `quoll`. `quoll`'s feature `server` depends on it, for `From<quoll_cache::Error>`. Its
-  spec is `docs/cache.md`, whose Rust blocks the guides' crate runs.
+  spec is `docs/cache.md`, whose Rust blocks the guides' crate runs. Its feature `reqwest` strips the URLs of a
+  load's reqwest errors, and its tests of it are `tests/redacted.rs`, which run with `--features reqwest`.
+- `quoll-redact/`: the URLs of reqwest's errors without their credentials, query and fragment. It serves `quoll`'s
+  `client` and `quoll-cache`, which depend on it, and users never name it: its API follows theirs. With no feature
+  it strips nothing and has no dependency; `reqwest` and `reqwest-middleware` reach those crates' errors.
 - `quoll-cli/`: the binary `cargo-quoll`, which runs `cargo quoll gen`, `build` and `dev`. A workspace configures it in
   its `[workspace.metadata.quoll]`, like the notes example does. It does not depend on `quoll`: it runs the contract's
   binary. Its tests run it on a small workspace under `tests/fixture/`, copied for each test. The fixture's server and
@@ -116,9 +121,10 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
 
   - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` and
     `cargo doc --workspace --no-deps`. The last three run once per feature combination of `quoll`: none, `server`,
-    `client` and both, and build and test `quoll-cache` each time. They leave the guides out, with
-    `--exclude quoll-guides`. The guides turn on `quoll`'s features, and cargo would unify them into the whole build.
-    So a local `cargo test --workspace` builds `quoll` with both features.
+    `client` and both, and build and test `quoll-cache` and `quoll-redact` each time. Two more rows build
+    `quoll-redact` with `reqwest` alone and `quoll-cache` with `reqwest`, without `quoll`. They leave the guides
+    out, with `--exclude quoll-guides`. The guides turn on `quoll`'s features, and cargo would unify them into the
+    whole build. So a local `cargo test --workspace` builds `quoll` with both features.
   - The same three for the guides, with `--package quoll-guides`.
   - The same three for `quoll-cli`, with `--package quoll-cli`, which does not depend on `quoll`. Its clippy and
     tests also run on macOS and Windows, in the job `cli`, where `cargo quoll dev` stops its children in other ways.
@@ -147,8 +153,8 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
 - The pull request of a release:
   - moves the entries of `[Unreleased]` under the new version and its date, and updates the links at the bottom;
   - sets `version` in the root's `Cargo.toml`, then runs `cargo update --workspace` at the root and
-    `cargo update -p quoll -p quoll-macros` in each example, with `-p quoll-cache` in the notes example, whose
-    `Cargo.lock` holds it through the feature `server`;
+    `cargo update -p quoll -p quoll-macros -p quoll-redact` in each example, with `-p quoll-cache` in the notes
+    example, whose `Cargo.lock` holds it through the feature `server`;
   - raises every tag written in the docs, the README and the examples' comments, those of `quoll-cache` included.
     This command finds them all:
 
