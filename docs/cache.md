@@ -382,7 +382,8 @@ fn main() {
   waits 9/10 of `fresh`, so that it never loops on a source that fails.
 - A failure that no reader waits for is logged at `WARN`, through `tracing`, with its sources: a stale reload, a warm
   one, or a refresh nobody awaits. The field `retry_in` gives the wait before the next load with no reader. It is
-  there only for a value that has one: a warm value, or one read stale.
+  there only when such a load follows: the warm reload of a warm value, or the reload of a stale read, which comes no
+  sooner than the value is stale. A value past its stale window by then has none: its next read waits for its load.
 - With the feature `reqwest`, or quoll's `client`, each reqwest URL in a load's error has no credentials, no query
   and no fragment: in the error each reader gets, in the `WARN` and in a quoll server's log. The scheme, the host, the
   port and the path stay. A reqwest error that the load returns, alone or in a reqwest-middleware error, keeps its

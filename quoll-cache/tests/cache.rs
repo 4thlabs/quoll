@@ -453,8 +453,10 @@ async fn a_key_invalidated_during_its_window_is_not_loaded() {
     assert_eq!(cache.get(1).await.ok(), Some(1));
     cache.refresh_after(1, SECOND);
     cache.invalidate(&1);
-    sleep(10 * SECOND).await;
-    assert_eq!(source.loads(), 1);
+    assert!(
+        timeout(10 * SECOND, source.started(2)).await.is_err(),
+        "no load"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -997,6 +999,31 @@ async fn a_key_whose_invalidated_load_runs_is_not_evicted() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_keys_invalidated_during_their_loads_evict_no_value_once_their_loads_end() {
+    let source = Source::new(5 * SECOND);
+    let cache: Cache<u32, u32> = Cache::builder()
+        .source(&source)
+        .expire_after(Policy::fresh(60 * SECOND))
+        .max_capacity(4)
+        .build(|source: Arc<Source>, key| async move { source.load().await.map(|_| key) });
+
+    // 1 and 2 hold values, then 3 and 4 are invalidated while they load.
+    let _ = tokio::join!(cache.get(1), cache.get(2));
+    drop(cache.refresh(3));
+    drop(cache.refresh(4));
+    source.started(4).await;
+    cache.invalidate_entries_if(|key| *key > 2);
+    // Each worker leaves its key in the poll its orphan ends in, before this test runs again.
+    source.ended(4).await;
+
+    // With 1 and 2, the bound holds 5 and 6: no entry is left of 3 and 4 to count toward it.
+    let _ = tokio::join!(cache.get(5), cache.get(6));
+    let _ = tokio::join!(cache.get(1), cache.get(2));
+
+    assert_eq!(source.loads(), 6, "1 and 2 were not evicted");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_window_that_ends_during_an_invalidated_load_loads_nothing() {
     let source = Source::new(5 * SECOND);
     let cache = keyed(Policy::fresh(60 * SECOND), &source);
@@ -1006,8 +1033,10 @@ async fn a_window_that_ends_during_an_invalidated_load_loads_nothing() {
     source.started(1).await;
     cache.refresh_after(1, SECOND);
     cache.invalidate(&1);
-    sleep(10 * SECOND).await;
-    assert_eq!(source.loads(), 1);
+    assert!(
+        timeout(10 * SECOND, source.started(2)).await.is_err(),
+        "no load"
+    );
 }
 
 /// A policy from the value: warm while it is 1, fresh for a minute after.
@@ -1491,7 +1520,7 @@ async fn an_invalidation_that_panics_leaves_no_key_without_its_worker() {
         .join()
         .unwrap();
 
-    // The clone of 2 for the list of the keys, then the one for its new entry panics, once 1 has its worker.
+    // The clone of 2 for the list of the keys, then the one for its worker panics, once 1 has its worker.
     *BRITTLE.lock().unwrap() = Some(1);
 
     let invalidated =
@@ -1520,10 +1549,8 @@ async fn a_window_that_ends_during_a_load_joins_the_refresh_queued_after_it() {
     // Both during the first load: one burst, one load after it.
     value.refresh_after(SECOND / 4);
     assert!(value.refresh().await.is_ok());
-    sleep(10 * SECOND).await;
-    assert_eq!(
-        source.loads(),
-        2,
+    assert!(
+        timeout(10 * SECOND, source.started(3)).await.is_err(),
         "the ended window loaded with the refresh"
     );
 }
