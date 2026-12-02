@@ -7,7 +7,7 @@
 //!
 //! The entry's worker acts on it (see [`crate::worker`]). A key has a worker only while it has something to do. An
 //! entry dropped, by an invalidation, an eviction or its cache, wakes its worker, which then finds the entry gone and
-//! exits.
+//! exits. An invalidation with a load asked for moves the worker to the key's new entry instead, to run that load.
 
 use std::hash::Hash;
 use std::num::NonZeroUsize;
@@ -68,16 +68,6 @@ pub(crate) struct Table<K, V> {
     entries: LruCache<K, Entry<V>>,
     /// The ids of the loads and of the workers, unique in the cache: an orphan's ids never match a new entry's.
     ids: u64,
-    /// The runtime of the last worker spawned, for a call from a thread with no runtime, until a worker spawned on it
-    /// is dropped before its end: the runtime is then gone.
-    handle: Option<Seen>,
-}
-
-/// A runtime the cache spawned a worker on, and the id of that worker, which tells the workers spawned on it from
-/// the workers spawned on a runtime seen after it.
-struct Seen {
-    handle: Handle,
-    spawn: u64,
 }
 
 /// All the state of one key.
@@ -119,19 +109,10 @@ pub(crate) enum Touch {
 pub(crate) enum Found<V> {
     /// A value to give at once.
     Ready(Arc<Kept<V>>),
-    /// A load to wait for, and whether this read asked for it.
-    Wait { done: Done<V>, asked: bool },
-}
-
-/// What a change of an entry leaves its key with.
-#[must_use = "a worker runs once it is spawned"]
-pub(crate) enum Settle<K, V> {
-    /// Nothing to do, or a worker to do it.
-    Idle,
-    /// A worker to spawn, once the lock is released.
-    Spawn(Spawn<K, V>),
-    /// Something to do, and no runtime to do it on: it waits in the entry for the key's next call.
-    Waits,
+    /// A load to wait for.
+    Wait(Done<V>),
+    /// A load is needed, and no runtime runs here to start it: the read asked for nothing.
+    NoRuntime,
 }
 
 /// What a worker does next.
@@ -177,9 +158,9 @@ impl<V> Entry<V> {
     }
 
     /// The value at once while it is fresh or stale, a stale one asking for a reload, else the load to wait for.
-    pub(crate) fn read(&mut self, now: Instant) -> Found<V> {
+    pub(crate) fn read(&mut self, now: Instant, runtime: bool) -> Found<V> {
         let Some(kept) = self.kept.clone() else {
-            return self.join();
+            return self.join(runtime);
         };
         let age = now.saturating_duration_since(kept.at);
 
@@ -196,7 +177,7 @@ impl<V> Entry<V> {
             return Found::Ready(kept);
         }
 
-        self.join()
+        self.join(runtime)
     }
 
     /// Asks for a load, which starts once the running one ends, and gives its end.
@@ -230,20 +211,17 @@ impl<V> Entry<V> {
     }
 
     /// The end of the running load, else of the load asked for, which this read asks for when no other did.
-    fn join(&mut self) -> Found<V> {
+    fn join(&mut self, runtime: bool) -> Found<V> {
         if let Some(loading) = &self.loading {
-            return Found::Wait {
-                done: loading.done.clone(),
-                asked: false,
-            };
+            return Found::Wait(loading.done.clone());
         }
 
-        let asked = self.next.is_none();
-
-        Found::Wait {
-            done: self.refresh(),
-            asked,
+        // With no worker and no runtime, nothing would run the load.
+        if !runtime && self.worker.is_none() {
+            return Found::NoRuntime;
         }
+
+        Found::Wait(self.refresh())
     }
 
     /// When a warm value is reloaded: `fresh` after its last load ended, whatever that load gave.
@@ -282,7 +260,6 @@ where
         Self {
             entries: LruCache::unbounded(),
             ids: 0,
-            handle: None,
         }
     }
 
@@ -351,11 +328,12 @@ where
         if let Some(next) = removed.next.take() {
             let mut entry = Entry::new();
 
+            // The key's worker goes with the load asked for: it runs it once its orphan load ends, on its runtime,
+            // whether or not this call has one.
             entry.next = Some(next);
+            entry.worker = removed.worker.take();
             self.entries.put(key.clone(), entry);
-            if let Settle::Spawn(spawn) = self.settle(key, inner) {
-                spawns.push(spawn);
-            }
+            spawns.extend(self.settle(key, inner));
         }
 
         dropped.push(removed);
@@ -368,14 +346,10 @@ where
 
     /// Gives `key` a worker when it has something to do and none, or wakes its worker when it sleeps past what is now
     /// due. The one place a worker is made: it is spawned once the lock is released.
-    pub(crate) fn settle(&mut self, key: &K, inner: &Arc<Inner<K, V>>) -> Settle<K, V> {
+    pub(crate) fn settle(&mut self, key: &K, inner: &Arc<Inner<K, V>>) -> Option<Spawn<K, V>> {
         let now = Instant::now();
-        let Some(entry) = self.entries.peek_mut(key) else {
-            return Settle::Idle;
-        };
-        let Some(due) = entry.due(now) else {
-            return Settle::Idle;
-        };
+        let entry = self.entries.peek_mut(key)?;
+        let due = entry.due(now)?;
 
         if let Some(worker) = &mut entry.worker {
             if worker.until.is_some_and(|until| due < until) {
@@ -383,25 +357,14 @@ where
                 worker.wake.notify_one();
             }
 
-            return Settle::Idle;
+            return None;
         }
 
+        // With no runtime here, the work waits in the entry for the key's next call.
+        let handle = Handle::try_current().ok()?;
         // The key's `Clone` is the user's code: a panic in it leaves no worker record without its task.
         let key = key.clone();
         let id = self.ids;
-        let (handle, seen) = match Handle::try_current() {
-            Ok(handle) => {
-                self.handle = Some(Seen {
-                    handle: handle.clone(),
-                    spawn: id,
-                });
-                (handle, id)
-            }
-            Err(_) => match &self.handle {
-                Some(seen) => (seen.handle.clone(), seen.spawn),
-                None => return Settle::Waits,
-            },
-        };
         let wake = Arc::new(Notify::new());
 
         self.ids += 1;
@@ -411,7 +374,7 @@ where
             until: None,
         });
 
-        Settle::Spawn(Spawn::new(handle, inner, key, id, seen, wake))
+        Some(Spawn::new(handle, inner, key, id, wake))
     }
 
     /// What the worker `worker` of `key` does next.
@@ -510,36 +473,17 @@ where
         }
     }
 
-    /// Clears the worker `worker` of `key`, spawned on the runtime of the worker `seen`, and dropped before its end
-    /// with that runtime: the key keeps its value, its window and its warm policy, and its next call starts a worker.
-    /// The cache forgets that runtime, so that a call from a thread with no runtime no longer spawns on it.
-    ///
-    /// The load the worker ran ends with it, and so does the load asked for after it, given back to be dropped out
-    /// of the lock. A load asked for that it had not started waits for the key's next call.
-    pub(crate) fn forget(&mut self, key: &K, worker: u64, seen: u64) -> Option<Ends<V>> {
-        if self
-            .handle
-            .as_ref()
-            .is_some_and(|handle| handle.spawn == seen)
-        {
-            self.handle = None;
-        }
-
+    /// Clears the worker `worker` of `key`, dropped before its end: by its runtime, which stops, or by a panic. The key
+    /// keeps its value, its window and its warm policy, and its next call starts a worker. The load it ran and the
+    /// load asked for end with it: they are given back, to be dropped out of the lock.
+    pub(crate) fn forget(&mut self, key: &K, worker: u64) -> Option<Ends<V>> {
         let entry = self
             .entries
             .peek_mut(key)
             .filter(|entry| entry.worker.as_ref().is_some_and(|own| own.id == worker))?;
 
         entry.worker = None;
-        entry.loading.take()?;
+        entry.loading = None;
         entry.next.take()
-    }
-
-    /// Takes back the load that a read asked for and that no one awaits: no runtime runs it, and the read panics.
-    pub(crate) fn unask(&mut self, key: &K) -> Option<Ends<V>> {
-        self.entries
-            .peek_mut(key)?
-            .next
-            .take_if(|next| next.receiver_count() == 0)
     }
 }

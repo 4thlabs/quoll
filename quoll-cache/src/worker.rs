@@ -4,19 +4,18 @@
 //! window, then a warm reload. Between them it sleeps until the next deadline, and it exits when the key has nothing
 //! left to do. There is no other task. An idle key costs none, and a warm key one that sleeps.
 //!
-//! The table decides each step, under the lock. The loader and the expiry are the user's code, and run out of it,
-//! where a panic is caught. So do the tells to what follows the changes, whose comparison is the user's code too, and
-//! the `Drop` of a value replaced, where a panic is caught as well.
-//! As the loads of a key run in turn, a key's values are kept and told in the order its loads start.
+//! The table decides each step, under the lock. The user's code runs out of it, and a panic in it is caught: the
+//! loader and the expiry in one `catch_unwind`, and what comes after a load in another, the `Display` of its error,
+//! the `PartialEq` of what follows the changes and the `Drop` of the values. The worker then goes on to the key's next
+//! load. As the loads of a key run in turn, a key's values are kept and told in the order its loads start.
 //!
-//! A worker's future owns one [`Guard`]. Dropped before its end, with its runtime, the guard clears the worker's
-//! record and its load, and the cache forgets that runtime. The key's next call then starts a new worker. The guard
-//! never spawns. A runtime that is gone drops a worker before it starts: the load it was to run waits for the key's
-//! next call.
+//! A worker runs on the runtime it was spawned on until it exits. Its future owns one [`Guard`]. Dropped before its
+//! end, whatever the cause (its runtime stops, before or after it started, or a panic of the crate's own), the guard
+//! clears the worker's record, and ends the running load and the load asked for. The key keeps its value, and its
+//! next call starts a new worker. The guard never spawns.
 
 use std::hash::Hash;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use futures_util::FutureExt;
@@ -26,7 +25,7 @@ use tokio::time::Instant;
 
 use crate::Error;
 use crate::family::Inner;
-use crate::table::{Ends, Finished, Kept, Step};
+use crate::table::{Ends, Finished, Kept, Outcome, Step};
 
 /// A worker to spawn once the lock is released. A runtime that is gone drops its future at once, in the caller's
 /// thread, and its guard takes the lock.
@@ -36,8 +35,6 @@ pub(crate) struct Spawn<K, V> {
     inner: Weak<Inner<K, V>>,
     key: K,
     id: u64,
-    /// The id of the worker that the cache saw `handle`'s runtime with.
-    seen: u64,
     wake: Arc<Notify>,
 }
 
@@ -50,13 +47,8 @@ where
     inner: Weak<Inner<K, V>>,
     key: K,
     id: u64,
-    seen: u64,
-    /// Whether the worker was polled: a runtime that is gone drops it before.
-    started: bool,
     /// Whether the worker ran to its end: then there is nothing to clear.
     ended: bool,
-    /// Set when the worker is dropped before it started, for the caller that spawns it.
-    lost: Arc<AtomicBool>,
 }
 
 impl<K, V> Spawn<K, V>
@@ -69,7 +61,6 @@ where
         inner: &Arc<Inner<K, V>>,
         key: K,
         id: u64,
-        seen: u64,
         wake: Arc<Notify>,
     ) -> Self {
         Self {
@@ -77,29 +68,21 @@ where
             inner: Arc::downgrade(inner),
             key,
             id,
-            seen,
             wake,
         }
     }
 
-    /// Spawns the worker, and gives whether its runtime took it. A runtime that is gone drops it at once, here: the
-    /// key's work then waits for its next call. Its task holds no `Arc` of the cache while it sleeps or loads: the
-    /// cache dropped ends it.
-    pub(crate) fn spawn(self) -> bool {
-        let lost = Arc::new(AtomicBool::new(false));
+    /// Spawns the worker. Its task holds no `Arc` of the cache while it sleeps or loads: the cache dropped ends it.
+    pub(crate) fn spawn(self) {
         let guard = Guard {
             inner: self.inner,
             key: self.key,
             id: self.id,
-            seen: self.seen,
-            started: false,
             ended: false,
-            lost: Arc::clone(&lost),
         };
 
+        // A runtime that stops drops the worker at once, here: its guard ends the key's loads.
         drop(self.handle.spawn(work(guard, self.wake)));
-
-        !lost.load(Ordering::Acquire)
     }
 }
 
@@ -108,7 +91,6 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    guard.started = true;
     steps(&guard, &wake).await;
     guard.ended = true;
 }
@@ -176,6 +158,22 @@ where
         },
     };
 
+    // From here on, the code that runs is the user's: `Display`, `PartialEq`, `Drop`. A panic in it is caught, so that
+    // the worker goes on to the key's next load.
+    let tail = AssertUnwindSafe(|| deliver(finished, outcome, kept, ends));
+
+    if panic::catch_unwind(tail).is_err() {
+        tracing::warn!("the end of a cached value's load panicked");
+    }
+}
+
+/// Gives a load's outcome to its readers and to what follows the changes.
+fn deliver<V>(
+    finished: Finished<V>,
+    outcome: Outcome<V>,
+    kept: Option<Arc<Kept<V>>>,
+    ends: Ends<V>,
+) {
     dropped(finished.replaced);
 
     if let Err(error) = &outcome
@@ -232,15 +230,11 @@ where
             return;
         }
 
-        if !self.started {
-            self.lost.store(true, Ordering::Release);
-        }
-
         let Some(inner) = self.inner.upgrade() else {
             return;
         };
         // Taken out of the lock first, so that its awaiters are told out of it.
-        let next = inner.lock().forget(&self.key, self.id, self.seen);
+        let next = inner.lock().forget(&self.key, self.id);
 
         drop(next);
     }

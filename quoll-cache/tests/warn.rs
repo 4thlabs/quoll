@@ -3,11 +3,11 @@
 //! off.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use quoll_cache::{Cache, Policy};
+use tokio::sync::watch;
 use tokio::time::sleep;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -43,15 +43,18 @@ async fn a_failure_no_reader_waits_for_is_logged_at_warn() {
         .with_ansi(false)
         .finish()
         .set_default();
-    let loads = Arc::new(AtomicU32::new(0));
+    // The loads ended. The cache logs a failure before this test's task runs again: the test runs on one thread, and
+    // the load's task logs it in the poll its loader returns in.
+    let ended = Arc::new(watch::Sender::new(0));
     // The first load fails, the second gives a value, and each one after fails.
     let value: Cache<u32> = Cache::builder()
-        .source(&loads)
+        .source(&ended)
         .expire_after(Policy::fresh(10 * SECOND).stale(60 * SECOND).warm())
-        .build(|loads: Arc<AtomicU32>, _| async move {
+        .build(|ended: Arc<watch::Sender<u32>>, _| async move {
             sleep(SECOND).await;
-            match loads.fetch_add(1, Ordering::SeqCst) {
-                1 => Ok(1),
+            ended.send_modify(|count| *count += 1);
+            match *ended.borrow() {
+                2 => Ok(1),
                 _ => Err("the source is down".to_owned()),
             }
         });
@@ -65,8 +68,11 @@ async fn a_failure_no_reader_waits_for_is_logged_at_warn() {
 
     value.get().await.unwrap();
     // The warm reload starts 10 s after the second load ends, and fails a second later.
-    sleep(12 * SECOND).await;
-    assert_eq!(loads.load(Ordering::SeqCst), 3);
+    ended
+        .subscribe()
+        .wait_for(|count| *count >= 3)
+        .await
+        .unwrap();
     assert!(
         logs.text().contains("WARN") && logs.text().contains("the source is down"),
         "{}",

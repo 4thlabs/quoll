@@ -287,12 +287,14 @@ async fn a_warm_value_that_fails_is_tried_again_fresh_after() {
     assert_eq!(value.get().await.ok(), Some(1));
     source.fail.store(true, Ordering::SeqCst);
     source.change();
-    sleep(100 * SECOND).await;
+
+    let failing = Instant::now();
 
     // Loads start at 0 s, then 11 s, 22 s... 99 s: one try 10 s after each ends.
+    source.started(10).await;
     assert_eq!(
-        source.loads(),
-        10,
+        failing.elapsed(),
+        98 * SECOND,
         "one try per 11 s, no loop and no backoff"
     );
     assert_eq!(
@@ -779,8 +781,15 @@ async fn an_evicted_key_stops_its_warm_reloads() {
 
     cache.get(1).await.unwrap();
     cache.get(2).await.unwrap();
-    sleep(35 * SECOND).await;
-    assert_eq!(source.loads(), 2 + 3, "2 alone reloads, every 10 s");
+
+    let evicted = Instant::now();
+
+    source.started(2 + 3).await;
+    assert_eq!(
+        evicted.elapsed(),
+        30 * SECOND,
+        "2 alone reloads, every 10 s"
+    );
 }
 
 /// An informer: loaded at the start, refreshed at each event, warm as the net for an event lost.
@@ -815,7 +824,11 @@ async fn an_informer() {
 
     // An event lost: the warm reload sees the change within `fresh`.
     source.change();
-    sleep(602 * SECOND).await;
+
+    let lost = Instant::now();
+
+    source.ended(3).await;
+    assert!(lost.elapsed() <= 601 * SECOND, "{:?}", lost.elapsed());
     assert_eq!(containers.get().await.ok(), Some(3));
     assert_eq!(source.loads(), 3);
 }
@@ -866,7 +879,7 @@ async fn changes_end_at_once_when_the_value_is_invalidated_during_a_load() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refresh_queued_at_an_invalidation_still_loads_and_is_kept() {
+async fn a_refresh_queued_at_an_invalidation_loads_after_the_running_one_and_is_kept() {
     let source = Source::new(5 * SECOND);
     let value = cached(Policy::fresh(60 * SECOND), &source);
 
@@ -875,12 +888,18 @@ async fn a_refresh_queued_at_an_invalidation_still_loads_and_is_kept() {
     source.change();
 
     let queued = value.refresh();
+    let invalidated = Instant::now();
 
     value.invalidate();
     assert_eq!(
         queued.await.ok(),
         Some(2),
         "a load that started after the call"
+    );
+    assert_eq!(
+        invalidated.elapsed(),
+        10 * SECOND,
+        "once the running load ended: one load of the key at a time"
     );
     assert_eq!(
         value.get().await.ok(),
@@ -895,7 +914,7 @@ async fn a_window_that_ends_during_an_invalidated_load_loads_nothing() {
     let source = Source::new(5 * SECOND);
     let cache = keyed(Policy::fresh(60 * SECOND), &source);
 
-    // The load holds its key's slot past the window, which then finds the key invalidated.
+    // The load runs past the window, which then finds the key invalidated.
     drop(cache.refresh(1));
     source.started(1).await;
     cache.refresh_after(1, SECOND);
