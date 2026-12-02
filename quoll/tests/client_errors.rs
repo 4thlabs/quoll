@@ -162,8 +162,7 @@ async fn a_failure_tried_again_shows_no_key() {
     assert_shows_no_key(&error, "/api/keyed");
 }
 
-/// The closure is given the error as reqwest gives it, its URL whole: the app's own code reads it. What quoll shows of
-/// it, the attempt's debug form and the call's error, shows no key.
+/// The closure is given the error as reqwest gives it, without the key: `key`, after `retry`, takes it back out.
 #[tokio::test]
 async fn an_attempt_retry_decides_on_shows_no_key() {
     let url = dead_url().await;
@@ -192,7 +191,8 @@ async fn an_attempt_retry_decides_on_shows_no_key() {
     for shown in shown.iter() {
         let (raw, attempt) = shown.split_once('\n').expect("the error, then the attempt");
 
-        assert!(raw.contains(KEY), "the error as reqwest gives it: {raw}");
+        assert!(!raw.contains(KEY), "the error as reqwest gives it: {raw}");
+        assert!(raw.contains("/api/keyed"), "{raw}");
         assert!(!attempt.contains(KEY), "{attempt}");
         assert!(attempt.contains("/api/keyed"), "{attempt}");
     }
@@ -248,23 +248,6 @@ async fn a_body_cut_short_shows_no_key() {
     let error = call(ClientBuilder::new(reqwest::Client::new()), &url).await;
 
     assert_shows_no_key(&error, "/api/keyed");
-}
-
-#[tokio::test]
-async fn an_internal_error_logs_no_key_of_a_reqwest_error() {
-    let url = format!("{}/api/keyed?token={KEY}", dead_url().await);
-    let direct = reqwest::get(&url).await.expect_err("no response");
-    let http = ClientBuilder::new(reqwest::Client::new())
-        .with(quoll::client::retry(0))
-        .build();
-    let chained = http.get(&url).send().await.expect_err("no response");
-
-    for error in [Error::internal(direct), Error::internal(chained)] {
-        let shown = shown(&error);
-
-        assert!(!shown.contains(KEY), "{shown}");
-        assert!(shown.contains("/api/keyed"), "{shown}");
-    }
 }
 
 #[tokio::test]

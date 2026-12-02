@@ -21,11 +21,11 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.12.0" }
 
 - **`quoll-cache`**: values loaded once for every reader, fresh then stale, warm, refreshed by event, with `Tags`;
   `Cache::builder()`, and `?` into a `quoll::Error`, now `Clone` ([#156](https://github.com/4thlabs/quoll/issues/156)).
-- **Secrets out of kept errors**: every URL in an error that quoll or quoll-cache keeps loses its credentials, query and
-  fragment, and a `Bearer` token is redacted, whatever the error's type ([#156](https://github.com/4thlabs/quoll/issues/156)).
 
 ### Changed
 
+- **Breaking: errors are kept as given**: v0.12.0 stripped the URLs of reqwest's errors; now `client::key` takes its
+  query key back out on the way up, and the logs are scrubbed by the app's writer ([#156](https://github.com/4thlabs/quoll/issues/156)).
 - **The `Display` of an internal error shows its status**: `internal error (500)`, or `internal error (502)` for a
   cached value's load ([#156](https://github.com/4thlabs/quoll/issues/156)).
 

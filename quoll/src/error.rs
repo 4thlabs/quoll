@@ -68,18 +68,13 @@ pub type Result<T, E = Problem> = std::result::Result<T, Error<E>>;
 /// answer that is not the route's result [`ErrorKind::Decode`]. Such an error of a middleware is of the kind
 /// [`ErrorKind::Middleware`], its cause among its sources.
 ///
-/// Every error from outside that an error keeps, the cause of a call, of [`Error::internal`] or of a cached value,
-/// shows each URL written in its text without its credentials, its query, where a query scheme sends its key, and its
-/// fragment, and each `Bearer` token as `Bearer [redacted]`: in its sources, their `Debug`, the server's log of it and
-/// the span of [`client::trace`]. Its sources are then a copy of the messages, which keeps their text but not their
-/// types. That holds whatever the type that wraps the error: a middleware's, as reqwest-retry's `RetryError`, anyhow or
-/// eyre. An app that wants the query in its logs logs it itself, before it returns the error. A secret written in the
-/// text outside a URL, other than a `Bearer` token, stays as it is: the app keeps it out of its errors.
+/// An error keeps the error it comes from as it was given, the cause of a call, of [`Error::internal`] or of a cached
+/// value: its [`source`](StdError::source) is that error, which a caller downcasts. A key that [`client::key`] adds to
+/// the query of a call is never in it: `key` takes it back out of the reqwest error on the way up. Any other secret
+/// written in its text is kept out of the logs by the writer the app gives its subscriber, `quoll::log::Scrubbed`.
 ///
-#[cfg_attr(feature = "client", doc = "[`client::trace`]: crate::client::trace")]
-#[cfg_attr(feature = "client", doc = "[`client::retry`]: crate::client::retry")]
-#[cfg_attr(not(feature = "client"), doc = "[`client::trace`]: crate#features")]
-#[cfg_attr(not(feature = "client"), doc = "[`client::retry`]: crate#features")]
+#[cfg_attr(feature = "client", doc = "[`client::key`]: crate::client::key")]
+#[cfg_attr(not(feature = "client"), doc = "[`client::key`]: crate#features")]
 ///
 /// A handler that returns an error its own client received answers 502, or 500 when it is the handler's own mistake,
 /// a URL that is not one: the status of another API is not passed on as this one's. An error of another shape goes up
@@ -115,7 +110,7 @@ pub(crate) enum Repr<E> {
     /// could not be loaded.
     Internal {
         status: StatusCode,
-        source: Arc<quoll_redact::Redacted>,
+        source: Arc<dyn StdError + Send + Sync>,
     },
     /// What another API answered: its status, the answer with its detail when the body is an `E`, its body as it
     /// came, none for an error a fake builds, and its message, which the detail gives. A handler returning it answers
@@ -132,7 +127,7 @@ pub(crate) enum Repr<E> {
     Failed {
         kind: ErrorKind,
         message: String,
-        source: Option<Arc<quoll_redact::Redacted>>,
+        source: Option<Arc<dyn StdError + Send + Sync>>,
     },
 }
 
@@ -167,11 +162,9 @@ impl Error {
     /// A 500 for a failure of the server's own. The server logs `error` through `tracing` and never sends it: the
     /// caller sees the status alone.
     ///
-    /// Each URL written in `error` or in its sources keeps its scheme, its host, its port and its path alone, as the
-    /// client's own errors do, whatever their types: the log shows no credentials, no query, where a query scheme
-    /// sends its key, and no fragment, and no `Bearer` token. The logged error is then a copy of the messages of
-    /// `error` and of its sources, which keeps their text, not their types. quoll-cache keeps the errors of its loads
-    /// by the same rule.
+    /// `error` is kept as it is given, and is the error's [`source`](StdError::source). The server logs it with its
+    /// sources, as a field: the app's writer, `quoll::log::Scrubbed`, keeps the credentials, the
+    /// queries and the tokens written in it out of the logs.
     ///
     /// ```
     /// use quoll::Error;
@@ -188,7 +181,7 @@ impl Error {
     pub(crate) fn internal_of(status: StatusCode, error: Box<dyn StdError + Send + Sync>) -> Self {
         Self::of(Repr::Internal {
             status,
-            source: Arc::new(quoll_redact::Redacted::new(error)),
+            source: Arc::from(error),
         })
     }
 
@@ -296,7 +289,7 @@ impl<E> Error<E> {
         Self::of(Repr::Failed {
             kind,
             message: message.into(),
-            source: source.map(|source| Arc::new(quoll_redact::Redacted::new(source))),
+            source: source.map(Arc::from),
         })
     }
 
@@ -736,7 +729,7 @@ impl<E: fmt::Debug> StdError for Error<E> {
             | Repr::Failed {
                 source: Some(source),
                 ..
-            } => Some(source.as_error()),
+            } => Some(&**source),
             Repr::Problem { .. } | Repr::Upstream { .. } | Repr::Failed { source: None, .. } => {
                 None
             }

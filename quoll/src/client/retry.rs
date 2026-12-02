@@ -225,8 +225,7 @@ pub enum Retry {
 
 /// An attempt of a call that [`Retrying::when`] decides on: the request, and what came back.
 ///
-/// Its debug form shows each URL, the request's and the error's, without its credentials, its query and its fragment,
-/// as the client's errors do.
+/// Its debug form shows the request's URL by its origin and its path, and the error as reqwest gives it.
 #[derive(Clone, Copy)]
 pub struct Attempt<'a> {
     route: Option<&'a Route>,
@@ -244,17 +243,8 @@ impl fmt::Debug for Attempt<'_> {
             .field("url", &redacted(self.request.url()))
             .field("number", &self.number)
             .field("status", &self.status())
-            .field("error", &self.error().map(Scanned))
+            .field("error", &self.error())
             .finish_non_exhaustive()
-    }
-}
-
-/// The debug form of an error, each URL in it stripped.
-struct Scanned<'a>(&'a reqwest_middleware::Error);
-
-impl fmt::Debug for Scanned<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&quoll_redact::stripped_text(&format!("{:?}", self.0)))
     }
 }
 
@@ -289,8 +279,8 @@ impl Attempt<'_> {
 
     /// The error of an attempt that got no answer: no connection, a connection cut, a deadline passed, a middleware
     /// after `retry` that failed it, one that turned an answer into an error among them, whose status is not an
-    /// answer's here. It is as reqwest gives it: its URL keeps its query, where a query scheme sends its key. The
-    /// call's [`quoll::Error`](crate::Error) shows it stripped.
+    /// answer's here. It is as reqwest gives it, without the key of a query scheme: [`key`](super::key) takes it
+    /// back out on the way up, as `retry` comes before it.
     pub fn error(&self) -> Option<&reqwest_middleware::Error> {
         self.result.as_ref().err()
     }

@@ -1022,7 +1022,6 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "quoll-macros",
- "quoll-redact",
  "reqwest",
  "reqwest-middleware",
  "reqwest-tracing",
@@ -1045,10 +1044,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[package]]
-name = "quoll-redact"
-version = "0.12.0"
 
 [[package]]
 name = "quote"
