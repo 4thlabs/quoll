@@ -164,10 +164,12 @@ impl Error {
     /// A 500 for a failure of the server's own. The server logs `error` through `tracing` and never sends it: the
     /// caller sees the status alone.
     ///
-    /// With the `client` feature, the URL of a reqwest error given as `error`, alone or as the error of a
-    /// reqwest-middleware chain, keeps its origin and its path alone, as the client's own errors do: the log shows no
-    /// credentials and no query, where a query scheme sends its key. A reqwest error inside an error type of the
-    /// application's own is the application's to strip, with `reqwest::Error::without_url`.
+    /// With the `client` feature, the URL of each reqwest error in `error` keeps its origin and its path alone, as
+    /// the client's own errors do: the log shows no credentials and no query, where a query scheme sends its key, and
+    /// no fragment. A reqwest error given as `error`, alone or as the error of a reqwest-middleware chain, is stripped
+    /// in place and keeps its type. One among the sources of an error type of the application's own is behind `&`:
+    /// the logged error is then a copy of the messages of `error` and of its sources, which keeps their text, not
+    /// their types. quoll-cache strips the errors of its loads by the same rule.
     ///
     /// ```
     /// use quoll::Error;

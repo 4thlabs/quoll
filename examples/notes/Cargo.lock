@@ -1489,6 +1489,7 @@ dependencies = [
  "pin-project-lite",
  "quoll-cache",
  "quoll-macros",
+ "quoll-redact",
  "reqwest",
  "reqwest-middleware",
  "reqwest-tracing",
@@ -1512,6 +1513,7 @@ version = "0.12.0"
 dependencies = [
  "futures-util",
  "lru",
+ "quoll-redact",
  "tokio",
  "tracing",
 ]
@@ -1523,6 +1525,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "quoll-redact"
+version = "0.12.0"
+dependencies = [
+ "reqwest",
+ "reqwest-middleware",
 ]
 
 [[package]]

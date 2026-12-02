@@ -29,7 +29,9 @@ jobs:
       - run: cargo fmt --all --check
 
   # Every job below runs once per combination of the quoll features, none, each alone and both, with the guides left
-  # out: they turn quoll's features on, which cargo would unify into the whole build. The guides run on their own,
+  # out: they turn quoll's features on, which cargo would unify into the whole build. Those rows give quoll-redact no
+  # feature, then `reqwest-middleware` through quoll's `client`. The rows redact and cache build its `reqwest` alone,
+  # and quoll-cache's `reqwest` without quoll. The guides run on their own,
   # their blocks doctests, and so does quoll-cli, which does not depend on quoll; the job web runs it on the notes
   # example. The examples are workspaces of their own, in the job examples.
   clippy:
@@ -43,6 +45,8 @@ jobs:
           - { name: server, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: server }
           - { name: client, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: client }
           - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client" }
+          - { name: redact, packages: "--package quoll-redact", features: reqwest }
+          - { name: cache, packages: "--package quoll-cache", features: reqwest }
           - { name: guides, packages: "--package quoll-guides", features: "" }
           - { name: cli, packages: "--package quoll-cli", features: "" }
     steps:
@@ -64,6 +68,8 @@ jobs:
           - { name: server, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: server }
           - { name: client, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: client }
           - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client" }
+          - { name: redact, packages: "--package quoll-redact", features: reqwest }
+          - { name: cache, packages: "--package quoll-cache", features: reqwest }
           - { name: guides, packages: "--package quoll-guides", features: "" }
           - { name: cli, packages: "--package quoll-cli", features: "" }
     steps:
@@ -83,6 +89,8 @@ jobs:
           - { name: server, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: server }
           - { name: client, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: client }
           - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client" }
+          - { name: redact, packages: "--package quoll-redact", features: reqwest }
+          - { name: cache, packages: "--package quoll-cache", features: reqwest }
           - { name: guides, packages: "--package quoll-guides", features: "" }
           - { name: cli, packages: "--package quoll-cli", features: "" }
     steps:
@@ -111,6 +119,8 @@ jobs:
           - { name: server, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: server }
           - { name: client, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: client }
           - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client" }
+          - { name: redact, packages: "--package quoll-redact", features: reqwest }
+          - { name: cache, packages: "--package quoll-cache", features: reqwest }
           - { name: guides, packages: "--package quoll-guides", features: "" }
           - { name: cli, packages: "--package quoll-cli", features: "" }
     steps:

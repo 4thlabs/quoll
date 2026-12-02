@@ -1,7 +1,7 @@
 [workspace]
 # The library's crates. The examples are workspaces of their own, as an application's is, and the fixture of
 # quoll-cli's tests is the workspace they copy and run `cargo quoll` on.
-members = ["quoll", "quoll-macros", "quoll-cache", "quoll-cli", "docs/guides"]
+members = ["quoll", "quoll-macros", "quoll-cache", "quoll-redact", "quoll-cli", "docs/guides"]
 exclude = ["examples/notes", "examples/docker", "quoll-cli/tests/fixture"]
 resolver = "3"
 

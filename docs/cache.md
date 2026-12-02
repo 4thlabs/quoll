@@ -12,6 +12,14 @@ with no dependency on `quoll`:
 quoll-cache = { git = "https://github.com/4thlabs/quoll", tag = "v0.12.0" }
 ```
 
+A cache whose loads call reqwest turns on its feature `reqwest`, so that their errors show no URL's key, as
+[Errors and panics](#errors-and-panics) says. quoll's feature `client` turns it on too:
+
+```toml
+[dependencies]
+quoll-cache = { git = "https://github.com/4thlabs/quoll", tag = "v0.12.0", features = ["reqwest"] }
+```
+
 ## The API
 
 ```rust,ignore
@@ -372,8 +380,14 @@ fn main() {
   a failure.
 - `Policy::retry(first)` sets the first wait. `Duration::ZERO` tries again at the next read, and a warm reload still
   waits 9/10 of `fresh`, so that it never loops on a source that fails.
-- A failure that no reader waits for is logged at `WARN`, through `tracing`: a stale reload, a warm one, or a refresh
-  nobody awaits. The field `retry_in` gives the wait before the next load with no reader.
+- A failure that no reader waits for is logged at `WARN`, through `tracing`, with its sources: a stale reload, a warm
+  one, or a refresh nobody awaits. The field `retry_in` gives the wait before the next load with no reader.
+- With the feature `reqwest`, or quoll's `client`, each reqwest URL in a load's error has no credentials, no query
+  and no fragment: in the error each reader gets, in the `WARN` and in a quoll server's log. The scheme, the host, the
+  port and the path stay. A reqwest error that the load returns, alone or in a reqwest-middleware error, keeps its
+  type, and `downcast_ref` gives it back. A reqwest error among the sources of the app's own error type cannot be
+  changed: the error then shows a copy of the messages, which keeps their text but not their types. Without the
+  feature, an error shows as it is.
 - A load, or an `Expiry`, that panics gives each reader that waits for it an `Error` whose `is_panic()` is true. The
   kept value stays, and the next read loads again.
 - A panic in the `PartialEq` of a value, in the `Drop` of a value the cache replaces, invalidates or evicts, or in the
@@ -383,8 +397,8 @@ fn main() {
   status, its headers and its text.
 - Any other error, or a panic, is answered 502 with the status alone, as an internal error is:
   `{"type":"about:blank","title":"Bad Gateway","status":502}`. The server logs it with its sources, through
-  `tracing`, each reqwest URL there without its credentials, its query and its fragment. Its text never reaches the
-  response, as it may hold a URL with its key.
+  `tracing`, each reqwest URL there stripped as above. Its text never reaches the response, as it may hold a URL with
+  its key.
 - The error of an api with `#[error(F)]`, a `quoll::Error<F>`, is converted in the load with
   `.map_err(<quoll::Error>::from)`, so that it keeps its status, its headers and its text. Unconverted, it is a 502 that
   is logged, and whose text is never sent.
@@ -512,6 +526,9 @@ fn main() {
 ## What quoll changes
 
 - The feature `server` depends on `quoll-cache`.
+- The feature `client` strips the URLs of reqwest's errors by the same code as quoll-cache, the crate `quoll-redact`,
+  which users never name. It does not depend on `quoll-cache`. `Error::internal` strips a reqwest error among the
+  sources of an error type of the app's own too: the server then logs a copy of the messages.
 - `quoll::Error` is `Clone`, its sources in an `Arc`, as the readers of one load share its error.
 - `From<quoll_cache::Error> for quoll::Error`: the error the load gave, when it was a `quoll::Error`. Any other is a
   502 of the server's own, logged with its sources, the URLs stripped, and answered with its status alone.

@@ -187,7 +187,12 @@ fn deliver<V>(
         // waits for nothing: the field is left out.
         let retry_in = finished.retry_in.map(tracing::field::debug);
 
-        tracing::warn!(%error, retry_in, "a cached value failed to load, and no reader waited for it");
+        // With its sources, each URL in them stripped when the error was made.
+        tracing::warn!(
+            error = error as &dyn std::error::Error,
+            retry_in,
+            "a cached value failed to load, and no reader waited for it"
+        );
     }
 
     // The readers have their answer before the user's `PartialEq` runs for what follows the changes.

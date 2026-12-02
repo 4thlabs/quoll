@@ -1,7 +1,5 @@
 //! The error of a value that `quoll-cache` could not load, as a handler returns it with `?`.
 
-use std::error::Error as StdError;
-
 use http::StatusCode;
 
 use super::Error;
@@ -11,8 +9,9 @@ use super::Error;
 ///
 /// Any other error, or a panic, is a failure of the server's own, as [`Error::internal`] is, answered 502: the server
 /// logs it, with its sources, and never sends it. The caller sees the status alone, as the load's error may hold a
-/// URL, a key or a query that is not the caller's to read. With the `client` feature, the log shows the URL of each
-/// reqwest error in it without its credentials, its query and its fragment, as for [`Error::internal`].
+/// URL, a key or a query that is not the caller's to read. quoll-cache made that error without the credentials, the
+/// query and the fragment of each reqwest URL in it, by the rule of [`Error::internal`]. quoll's `client` feature
+/// turns that on, as quoll-cache's own `reqwest` feature does.
 ///
 /// The error of an api with `#[error(F)]`, a `quoll::Error<F>`, is not a `quoll::Error`: a load that returns one
 /// converts it with `.map_err(<quoll::Error>::from)`, so that it keeps its status, its headers and its text, as `?`
@@ -66,7 +65,8 @@ impl From<quoll_cache::Error> for Error {
     fn from(error: quoll_cache::Error) -> Self {
         match innermost(&error).downcast_ref::<Error>() {
             Some(error) => error.clone(),
-            None => Error::internal_of(StatusCode::BAD_GATEWAY, logged(error)),
+            // quoll-cache stripped its URLs when it made it.
+            None => Error::internal_of(StatusCode::BAD_GATEWAY, Box::new(error)),
         }
     }
 }
@@ -80,17 +80,6 @@ fn innermost(error: &quoll_cache::Error) -> &quoll_cache::Error {
     }
 
     error
-}
-
-/// What the server logs of `error`. Its readers share it, so that the URLs of its reqwest errors are taken out of a
-/// copy of its messages, rather than out of the error itself as [`Error::internal`] does.
-fn logged(error: quoll_cache::Error) -> Box<dyn StdError + Send + Sync> {
-    #[cfg(feature = "client")]
-    if let Some(copy) = crate::__private::client::stripped_load_error(&error, innermost(&error)) {
-        return copy;
-    }
-
-    Box::new(error)
 }
 
 #[cfg(test)]
@@ -165,34 +154,137 @@ mod tests {
         );
     }
 
+    /// The URLs of reqwest's errors, which the client's feature strips.
     #[cfg(feature = "client")]
-    #[tokio::test]
-    async fn a_reqwest_error_is_logged_without_its_query() {
-        let url = "http://127.0.0.1:1/today?city=paris&key=s3cret";
-        let direct: Cache<String> = Cache::builder()
-            .build(move |(), _| async move { reqwest::get(url).await?.text().await });
-        let chained: Cache<String> = Cache::builder().build(move |(), _| async move {
-            let client = reqwest_middleware::ClientBuilder::new(reqwest::Client::new()).build();
+    mod urls {
+        use super::*;
 
-            client
-                .get(url)
-                .send()
-                .await?
-                .text()
-                .await
-                .map_err(reqwest_middleware::Error::from)
-        });
+        #[tokio::test]
+        async fn a_reqwest_error_is_logged_without_its_query() {
+            let url = "http://127.0.0.1:1/today?city=paris&key=s3cret";
+            let direct: Cache<String> = Cache::builder()
+                .build(move |(), _| async move { reqwest::get(url).await?.text().await });
+            let chained: Cache<String> = Cache::builder().build(move |(), _| async move {
+                let client = reqwest_middleware::ClientBuilder::new(reqwest::Client::new()).build();
 
-        for error in [direct.get().await, chained.get().await] {
-            let error = Error::from(error.unwrap_err());
-            let (log, response) = logged_by(|| error.into_response());
+                client
+                    .get(url)
+                    .send()
+                    .await?
+                    .text()
+                    .await
+                    .map_err(reqwest_middleware::Error::from)
+            });
 
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-            assert!(log.contains("http://127.0.0.1:1/today"), "{log}");
+            for error in [direct.get().await, chained.get().await] {
+                let error = Error::from(error.unwrap_err());
+                let (log, response) = logged_by(|| error.into_response());
+
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+                assert!(log.contains("http://127.0.0.1:1/today"), "{log}");
+                assert!(
+                    !log.contains("s3cret") && !log.contains("city=paris"),
+                    "{log}"
+                );
+            }
+        }
+
+        /// A page's error that wraps the error of the cache it read, and shows it in its message or not.
+        #[derive(Debug)]
+        struct Page {
+            cause: quoll_cache::Error,
+            shows_it: bool,
+        }
+
+        impl std::fmt::Display for Page {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self.shows_it {
+                    true => write!(f, "the page failed: {}", self.cause),
+                    false => f.write_str("the page failed"),
+                }
+            }
+        }
+
+        impl std::error::Error for Page {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.cause)
+            }
+        }
+
+        #[tokio::test]
+        async fn a_reqwest_error_read_through_another_cache_is_logged_without_its_query() {
+            let url = "http://127.0.0.1:1/today?city=paris&key=s3cret";
+            let forecast: Cache<String> = Cache::builder()
+                .build(move |(), _| async move { reqwest::get(url).await?.text().await });
+            let pages = Cache::builder().source(&forecast);
+            let passed_on: Cache<String> =
+                pages.build(|forecast: Cache<String>, _| async move { forecast.get().await });
+            let shown: Cache<String> = pages.build(|forecast: Cache<String>, _| async move {
+                forecast.get().await.map_err(|cause| Page {
+                    cause,
+                    shows_it: true,
+                })
+            });
+            let quiet: Cache<String> = pages.build(|forecast: Cache<String>, _| async move {
+                forecast.get().await.map_err(|cause| Page {
+                    cause,
+                    shows_it: false,
+                })
+            });
+            let internal: Cache<String> = pages.build(|forecast: Cache<String>, _| async move {
+                forecast.get().await.map_err(Error::internal)
+            });
+
+            for (case, cache, status) in [
+                ("passed on", passed_on, StatusCode::BAD_GATEWAY),
+                ("shown", shown, StatusCode::BAD_GATEWAY),
+                ("quiet", quiet, StatusCode::BAD_GATEWAY),
+                ("internal", internal, StatusCode::INTERNAL_SERVER_ERROR),
+            ] {
+                let error = Error::from(cache.get().await.unwrap_err());
+                let (log, response) = logged_by(|| error.into_response());
+
+                assert_eq!(response.status(), status, "{case}");
+                assert!(
+                    log.contains("http://127.0.0.1:1/today"),
+                    "{case}, with the cause: {log}"
+                );
+                assert!(
+                    !log.contains("s3cret") && !log.contains("city=paris"),
+                    "{case}: {log}"
+                );
+            }
+        }
+
+        /// An app's error that holds a reqwest error as its source.
+        #[derive(Debug)]
+        struct Fetch(reqwest::Error);
+
+        impl std::fmt::Display for Fetch {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the forecast failed")
+            }
+        }
+
+        impl std::error::Error for Fetch {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        #[tokio::test]
+        async fn an_internal_error_logs_a_reqwest_source_without_its_query() {
+            let url = "http://127.0.0.1:1/today?city=paris&key=s3cret";
+            let fetched = reqwest::get(url).await.unwrap_err();
+            let error = Error::internal(Fetch(fetched));
+            let (log, _) = logged_by(|| error.into_response());
+
+            assert!(log.contains("the forecast failed"), "{log}");
             assert!(
-                !log.contains("s3cret") && !log.contains("city=paris"),
-                "{log}"
+                log.contains("http://127.0.0.1:1/today"),
+                "its source: {log}"
             );
+            assert!(!log.contains("s3cret"), "{log}");
         }
     }
 
