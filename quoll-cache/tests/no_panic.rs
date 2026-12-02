@@ -296,7 +296,7 @@ fn ready(policy: Policy, fails: bool) -> (Arc<AtomicU32>, Cache<u32>) {
 }
 
 #[test]
-fn a_warm_reload_waits_a_second_at_least_after_a_success_and_after_a_failure() {
+fn a_warm_reload_of_a_tiny_fresh_comes_ten_times_a_second_after_a_success_and_after_a_failure() {
     let tiny = Policy::fresh(Duration::from_nanos(1)).warm();
 
     for (policy, fails) in [(tiny, false), (tiny.retry(Duration::ZERO), true)] {
@@ -305,8 +305,8 @@ fn a_warm_reload_waits_a_second_at_least_after_a_success_and_after_a_failure() {
 
             paused().block_on(async {
                 value.get().await.unwrap();
-                // Warm reloads at 1, 2... 9 s.
-                sleep(9 * SECOND + SECOND / 2).await;
+                // Warm reloads at 0.1, 0.2... 0.9 s.
+                sleep(Duration::from_millis(950)).await;
             });
             loads.load(SeqCst)
         });
@@ -319,9 +319,9 @@ fn a_warm_reload_waits_a_second_at_least_after_a_success_and_after_a_failure() {
 fn a_warm_reload_of_a_tiny_fresh_leaves_a_runtime_of_one_thread_running() {
     let fired = alone(|| {
         let (loads, value) = ready(Policy::fresh(Duration::from_nanos(1)).warm(), false);
-        let runtime = Builder::new_current_thread().enable_time().build().unwrap();
 
-        runtime.block_on(async {
+        // On paused time, the sleep fires only once every other task waits: the warm worker, for its floor.
+        paused().block_on(async {
             value.get().await.unwrap();
             sleep(Duration::from_millis(50)).await;
         });
@@ -333,4 +333,44 @@ fn a_warm_reload_of_a_tiny_fresh_leaves_a_runtime_of_one_thread_running() {
         Some(1),
         "the sleep fired before the first warm reload"
     );
+}
+
+#[test]
+fn a_warm_reload_of_a_fresh_of_a_second_still_comes_at_nine_tenths() {
+    let (loads, value) = ready(Policy::fresh(SECOND).warm(), false);
+
+    paused().block_on(async {
+        value.get().await.unwrap();
+        sleep(Duration::from_millis(899)).await;
+        assert_eq!(loads.load(SeqCst), 1);
+
+        sleep(Duration::from_millis(2)).await;
+        assert_eq!(loads.load(SeqCst), 2, "at 900 ms");
+    });
+}
+
+#[test]
+fn a_cache_of_no_key_answers_a_burst_of_new_keys_that_all_load() {
+    let loads = Arc::new(AtomicU32::new(0));
+    let keys: Cache<u32, u32> = Cache::builder().source(&loads).max_capacity(0).build(
+        |loads: Arc<AtomicU32>, key: u32| async move {
+            sleep(SECOND).await;
+            loads.fetch_add(1, SeqCst);
+            Ok::<_, String>(key)
+        },
+    );
+
+    paused().block_on(async {
+        let reads = (0..2000).map(|key| keys.get(key));
+        let read = futures_util::future::join_all(reads).await;
+
+        assert!(
+            read.into_iter()
+                .zip(0..)
+                .all(|(read, key)| read.ok() == Some(key))
+        );
+        assert_eq!(loads.load(SeqCst), 2000);
+        assert_eq!(keys.get(0).await.ok(), Some(0));
+        assert_eq!(loads.load(SeqCst), 2001, "none kept");
+    });
 }

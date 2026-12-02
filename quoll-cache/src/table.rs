@@ -37,8 +37,9 @@ pub(crate) struct Kept<V> {
 /// cannot hold. A century, as Caffeine bounds its expiry at 146 years.
 const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
-/// The shortest wait of a warm reload after a load ends, as Kubernetes' minimum resync period.
-const WARM_FLOOR: Duration = Duration::from_secs(1);
+/// The shortest wait of a warm reload after a load ends: a tiny `fresh` reloads 10 times a second at most, and a
+/// `fresh` of 112 ms or more is not changed.
+const WARM_FLOOR: Duration = Duration::from_millis(100);
 
 /// `wait` after `at`, or `None` when it never comes.
 pub(crate) fn after(at: Instant, wait: Duration) -> Option<Instant> {
@@ -84,6 +85,9 @@ pub(crate) struct Table<K, V> {
     entries: Keys<K, Entry<V>>,
     /// The ids of the loads and of the workers, unique in the cache: an orphan's ids never match a new entry's.
     ids: u64,
+    /// The entries whose load runs. When every entry but a new one loads, an eviction has nothing to look for, and a
+    /// burst of new keys past the bound does not scan the table for each one.
+    loads: usize,
 }
 
 /// All the state of one key.
@@ -284,7 +288,7 @@ impl<V> Entry<V> {
             _ => fresh - fresh / 10,
         };
 
-        // Never sooner than a second after the last load: a tiny `fresh` would load back to back with no reader.
+        // Never sooner than the floor after the last load: a tiny `fresh` would load back to back with no reader.
         // A century or more, or past the end of the clock: never due.
         after(self.tried?, wait.max(WARM_FLOOR))
     }
@@ -329,6 +333,7 @@ impl<K, V> Table<K, V> {
         Self {
             entries: Keys::new(),
             ids: 0,
+            loads: 0,
         }
     }
 
@@ -383,6 +388,19 @@ impl<K, V> Table<K, V> {
     /// their readers and a new read would get two loads. Past the bound while every older key loads, the table holds
     /// more keys until the next one comes.
     fn evict(&mut self, new: At, capacity: usize, dropped: &mut Vec<Removed<K, V>>) {
+        // Every entry but `new` loads: none can be evicted.
+        if self.entries.len() <= self.loads + 1 {
+            debug_assert_eq!(
+                self.loads,
+                self.entries
+                    .oldest_first()
+                    .filter(|&at| self.entries.get(at).loading.is_some())
+                    .count(),
+                "the count of the loads that run"
+            );
+            return;
+        }
+
         while self.entries.len() > capacity {
             // A load asked for with no worker waits for a runtime: evicted, it ends for whoever awaits it.
             let oldest = self.entries.oldest_first().find(|&at| {
@@ -414,7 +432,13 @@ impl<K, V> Table<K, V> {
         // In place: the key keeps its place among the keys read, as an invalidation is not a read.
         let entry = self.entries.get_mut(at);
         let mut removed = std::mem::replace(entry, Entry::new());
-        let runs = removed.loading.take().is_some() || removed.orphan_runs;
+        let loaded = removed.loading.take().is_some();
+
+        if loaded {
+            self.loads -= 1;
+        }
+
+        let runs = loaded || removed.orphan_runs;
         let orphan_runs = runs && removed.worker.is_some();
         let (_, key) = self.entries.key(at);
         let key = Arc::clone(key);
@@ -525,6 +549,7 @@ impl<K, V> Table<K, V> {
 
         if let Some(ends) = ends {
             self.ids += 1;
+            self.loads += 1;
             entry.loading = Some(Loading {
                 id,
                 done: ends.subscribe(),
@@ -588,7 +613,9 @@ impl<K, V> Table<K, V> {
         };
         let entry = self.entries.get_mut(at);
 
+        // Found by its load: it ends here.
         entry.loading = None;
+        self.loads -= 1;
         entry.tried = Some(now);
 
         // Nothing is kept of a failed load: the value before it stays, and the next load with no reader waits. With no
@@ -640,8 +667,11 @@ impl<K, V> Table<K, V> {
         let entry = self.entries.get_mut(at);
 
         entry.worker = None;
-        entry.loading = None;
         entry.orphan_runs = false;
+
+        if entry.loading.take().is_some() {
+            self.loads -= 1;
+        }
 
         let next = entry.next.take();
 
