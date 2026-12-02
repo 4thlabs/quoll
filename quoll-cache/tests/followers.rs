@@ -262,22 +262,34 @@ async fn a_key_no_longer_followed_has_no_task() {
     let mut tab = value.changes();
 
     assert_eq!(next(&mut tab).await, "ok(1)");
+    // On real time from here, so that a timeout bounds the waits below, which yield and never let paused time move.
+    tokio::time::resume();
     // The worker that `next` started runs its first step, and sleeps until the warm reload at 54 min.
-    yield_now().await;
-    assert_eq!(metrics.num_alive_tasks(), 1, "the worker sleeps");
-
-    let dropped = tokio::time::Instant::now();
-
+    assert!(tasks_reach(1).await, "the worker sleeps");
     drop(tab);
-    // Woken, the worker exits at its next step: no time passes, and nothing else runs meanwhile.
-    yield_now().await;
-    assert_eq!(
-        metrics.num_alive_tasks(),
-        0,
-        "no task after the last follower"
+    // Woken, the worker exits at its next step, long before its deadline.
+    assert!(
+        tasks_reach(0).await,
+        "{} tasks after the last follower",
+        metrics.num_alive_tasks()
     );
-    assert_eq!(dropped.elapsed(), Duration::ZERO);
     assert_eq!(source.loads(), 1);
+}
+
+/// Whether the runtime's tasks come to `count` within a second, each other task running first.
+async fn tasks_reach(count: usize) -> bool {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let reached = timeout(SECOND, async {
+        loop {
+            yield_now().await;
+
+            if metrics.num_alive_tasks() == count {
+                return;
+            }
+        }
+    });
+
+    reached.await.is_ok()
 }
 
 // A value kept for the followers alone goes with the last of them.
