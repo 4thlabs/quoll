@@ -60,7 +60,7 @@ pub trait Expiry<V, K = One> { fn policy(&self, key: &K, value: &V) -> Policy; }
 pub struct Tags<T>;                                    // invalidate(&tag), invalidate_where(predicate)
 pub trait Tagged<T> { fn tag(&self) -> &T; }           // for T, and for (T, A)
 pub struct Refresh<V>;                                 // IntoFuture<Output = Result<V, Error>>
-pub struct Changes<V>;                                 // async fn next(&mut self) -> Option<V>
+pub struct Changes<V>;                                 // async fn next(&mut self) -> Option<Result<V, Error>>
 pub struct Error;                                      // Clone; downcast_ref::<E>(), is_panic()
 ```
 
@@ -113,6 +113,7 @@ A `Policy` says how long a value is used once it is loaded.
   ends, and no read waits. A reload never starts sooner than 100 ms after the load before it ends, after a success
   as after a failure, so that a tiny `fresh` does not reload in a loop: 10 times a second at most. A value fresh for
   less than about 112 ms is then expired for a while before its reload, and a read in that time waits for a load.
+  A value that is not warm is reloaded so too while a `Changes` follows it (see [Changes](#changes)).
 - **`.retry(first)`**: after a failed load, the next load with no reader waits `first`, doubled at each failure in a
   row, up to `fresh`, or `first` when `fresh` is shorter. A warm reload also waits 100 ms at least. 2 s by default (see
   [Errors and panics](#errors-and-panics)).
@@ -300,11 +301,21 @@ async fn main() -> Result<(), quoll_cache::Error> {
 
 ## Changes
 
-- `changes()` follows a value. Its `next()` gives each value a load keeps from then on, when it differs from the one
-  before it, by `PartialEq`.
-- It gives the latest value. One that came and went while nothing waited is not seen.
+- `changes()` follows a value. Its `next()` gives `Ok` with a value, or `Err` with the error of a load.
+- The first `next()` gives the state as it is: the value kept, or the error of the last load when it failed after it.
+  A key with no value kept tells nothing until a load keeps one.
+- Then `next()` gives each value a load keeps that differs from the one before it, by `PartialEq`, the first failure
+  of a row of failures, and the first success after it, even when its value is equal. The source down for 2 h gives
+  one `Err`, whatever the number of failed loads, and one `Ok` when it is back.
+- A failed load with no value kept tells nothing: its readers get its error.
+- It gives the latest state. A value or a failure that came and went while nothing waited is not seen.
 - `next()` gives `None` once the value is gone: the cache dropped, or the value invalidated or evicted.
 - The values are compared only where `changes()` is called: `PartialEq` is needed there alone.
+- A followed value is warm. While a `Changes` of a key lives, the key is reloaded as a warm value is, at 9/10 of
+  `fresh` after each load ends, and after a failure as `retry` says. Its followers share each load. Once the last one
+  is dropped, the key goes back to its policy, and a value that is not warm is no longer reloaded with no reader. A
+  warm value loads as it does with no follower. A `fresh` of zero is never reloaded so. Changed on 2026-12-02: a
+  follower reloaded nothing, and `next()` gave `Option<V>`, with no state first and no failure.
 
 ```rust
 use quoll_cache::Cache;
@@ -313,8 +324,11 @@ fn follow(containers: &Cache<Vec<String>>) {
     let mut changes = containers.changes();
 
     tokio::spawn(async move {
-        while let Some(names) = changes.next().await {
-            println!("the containers changed: {names:?}");
+        while let Some(change) = changes.next().await {
+            match change {
+                Ok(names) => println!("the containers: {names:?}"),
+                Err(error) => println!("the containers failed to load: {error}"),
+            }
         }
     });
 }
@@ -383,15 +397,15 @@ fn main() {
   once, a value read a thousand times a second is loaded 5 times in the first minute, then once per `fresh`. Fresh for
   no time and stale for an hour, it is loaded 30 times a minute.
 - A read with no usable value, a `refresh`, awaited or not, and the end of a `refresh_after` window load at once,
-  whatever the wait. A success ends the wait, and so does an invalidation or an eviction. `changes()` sees nothing of
-  a failure.
+  whatever the wait. A success ends the wait, and so does an invalidation or an eviction. `changes()` tells the
+  first failure of a row, and the first success after it (see [Changes](#changes)).
 - `Policy::retry(first)` sets the first wait. A `first` above `fresh` is kept. `Duration::ZERO` tries again at the
   next read, and a warm reload still waits 9/10 of `fresh`, and 100 ms at least, so that it never loops on a source
   that fails.
 - A failure that no reader waits for is logged at `WARN`, through `tracing`, with its sources: a stale reload, a warm
   one, or a refresh nobody awaits. The field `retry_in` gives when the cache loads the value again on its own: its
   warm reload, the end of a `refresh_after` window, or a refresh asked while the load ran, which loads at once
-  (`retry_in=0ns`). A read with no usable value or a `refresh` may load it sooner. A value that is not warm is loaded
+  (`retry_in=0ns`). A read with no usable value or a `refresh` may load it sooner. A value that is neither warm nor followed is loaded
   again only by a read, and the field is left out: a stale read once the wait is over, any read once the value is
   expired. Changed on 2026-12-02: the field gave the earliest stale read that could reload, which no load followed
   when nothing read the value.
@@ -452,8 +466,8 @@ async fn main() {
 - `changes(key)` and `refresh_after(key, window)` on a key with no entry yet make one, which counts toward the bound
   as a read key does. Many such keys that are never read evict the values that are.
 - The bound counts keys, not bytes.
-- A key costs no task while it has nothing to do. A warm key, or one that waits for its window, costs one task, which
-  sleeps.
+- A key costs no task while it has nothing to do. A warm key, a followed one, or one that waits for its window, costs
+  one task, which sleeps.
 
 ## Tests
 

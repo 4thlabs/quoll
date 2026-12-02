@@ -641,7 +641,7 @@ fn a_comparison_that_panics_with_a_payload_that_panics_on_drop_counts_as_a_chang
     });
 
     assert!(matches!(seen.0, Some(Ok(Touchy(1, _)))), "{seen:?}");
-    assert!(matches!(seen.1, Ok(Some(Touchy(1, _)))), "{seen:?}");
+    assert!(matches!(seen.1, Ok(Some(Ok(Touchy(1, _))))), "{seen:?}");
 }
 
 /// A panic's payload that counts its drops.

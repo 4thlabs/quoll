@@ -77,6 +77,8 @@ impl Policy {
     ///
     /// A `fresh` of zero has no time to reload ahead in: `warm` then changes nothing. A reload that would wait 100
     /// years or more never starts.
+    ///
+    /// A value that is not warm is reloaded so too while a [`Changes`](crate::Changes) follows it.
     #[must_use]
     pub const fn warm(self) -> Self {
         Self {

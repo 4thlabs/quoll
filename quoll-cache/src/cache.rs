@@ -148,7 +148,10 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
         self.family.refresh_after((), window);
     }
 
-    /// Follows the value: each value a load keeps from now on, when it differs from the one before it.
+    /// Follows the value: its state first, the value kept or the failure of the last load after it, then each value
+    /// a load keeps that differs from the one before it, each first failure of a row, and the first success after it.
+    ///
+    /// While the [`Changes`] lives, the value is reloaded as a [warm](crate::Policy::warm) one is.
     #[must_use]
     pub fn changes(&self) -> Changes<V>
     where
@@ -196,7 +199,11 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
         self.family.refresh_after(key, window);
     }
 
-    /// Follows the value of `key`: each value a load keeps from now on, when it differs from the one before it.
+    /// Follows the value of `key`: its state first, the value kept or the failure of the last load after it, then each
+    /// value a load keeps that differs from the one before it, each first failure of a row, and the first success
+    /// after it.
+    ///
+    /// While one of its [`Changes`] lives, the key is reloaded as a [warm](crate::Policy::warm) one is.
     ///
     /// A key with no entry yet gets one, which counts toward [`max_capacity`](crate::CacheBuilder::max_capacity) as a read
     /// key does: many keys that are never read evict the values that are.

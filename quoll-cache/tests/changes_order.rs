@@ -26,7 +26,7 @@ async fn the_values_told_follow_the_loads_and_end_on_the_value_kept() {
         let mut told = Vec::new();
 
         while let Some(version) = changes.next().await {
-            told.push(version);
+            told.push(version.expect("no load fails"));
         }
 
         told

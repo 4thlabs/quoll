@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use quoll_cache::{Cache, Expiry, One, Policy, Tags};
+use quoll_cache::{Cache, Changes, Expiry, One, Policy, Tags};
 use tokio::sync::watch;
 use tokio::time::{Instant, advance, sleep, sleep_until, timeout};
 
@@ -79,6 +79,15 @@ impl Source {
 
         Ok(version)
     }
+}
+
+/// The next state that `changes` tells within a minute, an error by its text.
+async fn next<V: Clone>(changes: &mut Changes<V>) -> Option<Result<V, String>> {
+    let told = timeout(60 * SECOND, changes.next())
+        .await
+        .expect("told within a minute")?;
+
+    Some(told.map_err(|error| error.to_string()))
 }
 
 /// One value, loaded from `source`, kept by `policy`.
@@ -467,12 +476,13 @@ async fn changes_give_each_value_that_differs_from_the_one_before() {
     assert_eq!(value.get().await.ok(), Some(1));
     let mut changes = value.changes();
 
+    assert_eq!(next(&mut changes).await, Some(Ok(1)), "the state first");
     source.ended(2).await;
     source.change();
     source.ended(3).await;
     assert_eq!(
-        changes.next().await,
-        Some(2),
+        next(&mut changes).await,
+        Some(Ok(2)),
         "the warm reload that kept 1 again told nothing"
     );
 
@@ -492,7 +502,11 @@ async fn changes_give_the_latest_value_only() {
         value.refresh().await.unwrap();
     }
 
-    assert_eq!(changes.next().await, Some(4), "2 and 3 came and went");
+    assert_eq!(
+        next(&mut changes).await,
+        Some(Ok(4)),
+        "2 and 3 came and went"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -506,11 +520,165 @@ async fn changes_end_once_the_value_is_invalidated_or_the_cache_dropped() {
     let mut invalidated = cache.changes(1);
     let mut dropped = cache.changes(2);
 
+    assert_eq!(next(&mut invalidated).await, Some(Ok(1)), "the state first");
+    assert_eq!(next(&mut dropped).await, Some(Ok(2)), "the state first");
     cache.invalidate(&1);
-    assert_eq!(invalidated.next().await, None);
+    assert_eq!(next(&mut invalidated).await, None);
 
     drop(cache);
-    assert_eq!(dropped.next().await, None);
+    assert_eq!(next(&mut dropped).await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_followed_value_is_reloaded_as_a_warm_one_until_its_last_follower_is_dropped() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND).stale(Duration::MAX), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+
+    let loaded = Instant::now();
+    let changes = value.changes();
+
+    source.change();
+    timeout(60 * SECOND, source.started(2))
+        .await
+        .expect("followed: reloaded with no reader");
+    assert_eq!(loaded.elapsed(), 9 * SECOND, "at 9/10 of fresh");
+    timeout(60 * SECOND, source.started(3))
+        .await
+        .expect("still followed");
+    assert_eq!(loaded.elapsed(), 19 * SECOND, "9 s after each load ends");
+
+    drop(changes);
+    sleep(60 * SECOND).await;
+    assert_eq!(source.loads(), 3, "no follower: no reload with no reader");
+    assert_eq!(value.get().await.ok(), Some(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_followers_of_a_value_make_one_load() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+
+    let followers = [value.changes(), value.changes(), value.changes()];
+
+    sleep(30 * SECOND).await;
+    assert_eq!(source.loads(), 1 + 3, "one reload per 10 s, not three");
+
+    drop(followers);
+    sleep(60 * SECOND).await;
+    assert_eq!(source.loads(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warm_value_loads_as_often_followed_or_not() {
+    let (alone, followed) = (Source::new(SECOND), Source::new(SECOND));
+    let policy = Policy::fresh(10 * SECOND).warm();
+    let (left, watched) = (cached(policy, &alone), cached(policy, &followed));
+
+    left.get().await.unwrap();
+    watched.get().await.unwrap();
+
+    let changes = watched.changes();
+
+    sleep(95 * SECOND).await;
+    assert_eq!(alone.loads(), 1 + 9, "at 10 s, 20 s... 90 s");
+    assert_eq!(followed.loads(), alone.loads());
+
+    drop(changes);
+    sleep(95 * SECOND).await;
+    assert_eq!(alone.loads(), 1 + 19);
+    assert_eq!(followed.loads(), alone.loads(), "warm without its follower");
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_tell_the_state_first_the_value_or_the_failure_after_it() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(60 * SECOND).stale(Duration::MAX), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+
+    let asked = Instant::now();
+
+    assert_eq!(next(&mut value.changes()).await, Some(Ok(1)));
+    assert_eq!(asked.elapsed(), Duration::ZERO, "at once");
+
+    // A failure before anything follows the value: the entry keeps it.
+    let down = Source::new(SECOND);
+    let failing = cached(Policy::fresh(60 * SECOND).stale(Duration::MAX), &down);
+
+    assert_eq!(failing.get().await.ok(), Some(1));
+    down.fail.store(true, Ordering::SeqCst);
+    assert!(failing.refresh().await.is_err());
+    assert_eq!(failing.get().await.ok(), Some(1), "the value stays");
+
+    let asked = Instant::now();
+
+    assert_eq!(
+        next(&mut failing.changes()).await,
+        Some(Err("the source is down".to_owned())),
+        "the last load failed after the value"
+    );
+    assert_eq!(asked.elapsed(), Duration::ZERO, "at once");
+
+    let unknown = cached(Policy::fresh(60 * SECOND), &source);
+    let told = timeout(60 * SECOND, unknown.changes().next()).await;
+
+    assert!(told.is_err(), "no value and no load: nothing to tell");
+}
+
+/// What `changes` tells for `span`, a failure as `failed`.
+async fn told(changes: &mut Changes<u64>, span: Duration) -> Vec<String> {
+    let end = Instant::now() + span;
+    let mut seen = Vec::new();
+
+    while let Ok(Some(told)) = tokio::time::timeout_at(end, changes.next()).await {
+        seen.push(match told {
+            Ok(value) => format!("ok({value})"),
+            Err(_) => "failed".to_owned(),
+        });
+    }
+
+    seen
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_source_is_told_once_and_its_recovery_once_even_with_the_same_value() {
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(HOUR / 2).stale(Duration::MAX), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+
+    let mut tab = value.changes();
+
+    assert_eq!(told(&mut tab, 10 * SECOND).await, ["ok(1)"], "the state");
+
+    source.fail.store(true, Ordering::SeqCst);
+
+    let before = source.loads();
+
+    assert_eq!(told(&mut tab, 2 * HOUR).await, ["failed"], "once");
+    assert_eq!(source.loads() - before, 12, "over the failed loads of 2 h");
+
+    let mut late = value.changes();
+
+    assert_eq!(
+        told(&mut late, 10 * SECOND).await,
+        ["failed"],
+        "a follower that starts during the failure"
+    );
+
+    source.fail.store(false, Ordering::SeqCst);
+    assert_eq!(
+        told(&mut tab, HOUR).await,
+        ["ok(1)"],
+        "back with the same value: told once"
+    );
+    assert_eq!(told(&mut late, Duration::ZERO).await, ["ok(1)"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -869,6 +1037,7 @@ async fn changes_start_from_the_value_kept() {
 
     let mut changes = value.changes();
 
+    assert_eq!(next(&mut changes).await, Some(Ok(1)), "the state first");
     value.refresh().await.unwrap();
 
     let told = timeout(60 * SECOND, changes.next()).await;
@@ -879,7 +1048,7 @@ async fn changes_start_from_the_value_kept() {
     );
     source.change();
     value.refresh().await.unwrap();
-    assert_eq!(changes.next().await, Some(2));
+    assert_eq!(next(&mut changes).await, Some(Ok(2)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -892,6 +1061,8 @@ async fn changes_end_at_once_when_the_value_is_invalidated_during_a_load() {
 
     let (mut one, mut two) = (cache.changes(1), cache.changes(2));
 
+    assert_eq!(next(&mut one).await, Some(Ok(1)), "the state first");
+    assert_eq!(next(&mut two).await, Some(Ok(2)), "the state first");
     drop(cache.refresh(1));
     drop(cache.refresh(2));
     source.started(4).await;
@@ -899,9 +1070,9 @@ async fn changes_end_at_once_when_the_value_is_invalidated_during_a_load() {
     let asked = Instant::now();
 
     cache.invalidate(&1);
-    assert_eq!(one.next().await, None);
+    assert_eq!(next(&mut one).await, None);
     cache.invalidate_all();
-    assert_eq!(two.next().await, None);
+    assert_eq!(next(&mut two).await, None);
     assert_eq!(asked.elapsed(), Duration::ZERO, "not once the loads end");
 }
 
@@ -1307,13 +1478,21 @@ async fn a_comparison_that_panics_still_tells_the_change() {
 
     let mut changes = value.changes();
 
+    assert_eq!(
+        next(&mut changes).await.map(|told| told.unwrap().version),
+        Some(1),
+        "the state first"
+    );
     breaks.store(true, Ordering::SeqCst);
     source.0.store(2, Ordering::SeqCst);
     value.refresh().await.unwrap();
 
     let told = timeout(SECOND, changes.next()).await;
 
-    assert_eq!(told.ok().flatten().map(|value| value.version), Some(2));
+    assert_eq!(
+        told.ok().flatten().map(|value| value.unwrap().version),
+        Some(2)
+    );
 }
 
 #[tokio::test(start_paused = true)]
