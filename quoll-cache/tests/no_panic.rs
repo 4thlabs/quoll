@@ -1,6 +1,6 @@
-//! Values a caller gives that once panicked: each has a meaning. A worker's panic is caught by tokio and would pass
-//! unseen, so a panic hook keeps each one with the name of its thread. Each test drives a runtime of one thread, on its
-//! own thread, and reads the panics of that thread alone.
+//! Values a caller gives that once panicked, or reloaded in a loop: each has a meaning. A worker's panic is caught by
+//! tokio and would pass unseen, so a panic hook keeps each one with the name of its thread. Each test drives a runtime
+//! of one thread, on its own thread, and reads the panics of that thread alone.
 
 use std::panic;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -222,4 +222,115 @@ fn a_window_of_a_hundred_years_never_ends_and_one_of_ninety_nine_does() {
         assert_eq!(loads.load(SeqCst), 1, "at its end");
     });
     assert_eq!(panics_here(), [] as [String; 0]);
+}
+
+/// The `fresh` whose warm wait, `fresh - fresh / 10`, is the longest under a century, and the next one, whose wait is a
+/// century.
+fn around_a_century() -> (Duration, Duration) {
+    let century = 100 * YEAR;
+    let nanos = |duration: Duration| u64::try_from(duration.as_nanos()).unwrap();
+    let wait = |nanos: u64| {
+        let fresh = Duration::from_nanos(nanos);
+
+        fresh - fresh / 10
+    };
+    // The wait of `low` is under a century, and the wait of `high` is not.
+    let (mut low, mut high) = (nanos(century), nanos(2 * century));
+
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+
+        if wait(middle) < century {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+
+    (Duration::from_nanos(low), Duration::from_nanos(high))
+}
+
+#[test]
+fn a_warm_reload_that_waits_just_under_a_century_starts_and_one_that_waits_a_century_never_does() {
+    let (under, at) = around_a_century();
+
+    for (fresh, loaded) in [(under, 2), (at, 1)] {
+        let (loads, value) = counting(Warm(fresh));
+
+        paused().block_on(async {
+            assert_eq!(value.get().await.ok(), Some(1));
+            pass(101).await;
+        });
+        assert_eq!(loads.load(SeqCst), loaded, "fresh {fresh:?}");
+    }
+    assert_eq!(panics_here(), [] as [String; 0]);
+}
+
+/// What `run` gives, from a thread of its own, or `None` when it has not come back in 10 s: a worker that loads in a
+/// loop never lets a runtime of one thread run anything else.
+fn alone<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (sent, got) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        let _ = sent.send(run());
+    });
+
+    got.recv_timeout(10 * SECOND).ok()
+}
+
+/// A cache of one value whose loads count themselves and are ready at once: the first gives a value, and each one
+/// after it gives one too, or fails when `fails` is set.
+fn ready(policy: Policy, fails: bool) -> (Arc<AtomicU32>, Cache<u32>) {
+    let loads = Arc::new(AtomicU32::new(0));
+    let cache = Cache::builder().source(&loads).expire_after(policy).build(
+        move |loads: Arc<AtomicU32>, _| async move {
+            match loads.fetch_add(1, SeqCst) {
+                0 => Ok(1),
+                _ if fails => Err("the source is down".to_owned()),
+                loaded => Ok(loaded + 1),
+            }
+        },
+    );
+
+    (loads, cache)
+}
+
+#[test]
+fn a_warm_reload_waits_a_second_at_least_after_a_success_and_after_a_failure() {
+    let tiny = Policy::fresh(Duration::from_nanos(1)).warm();
+
+    for (policy, fails) in [(tiny, false), (tiny.retry(Duration::ZERO), true)] {
+        let loaded = alone(move || {
+            let (loads, value) = ready(policy, fails);
+
+            paused().block_on(async {
+                value.get().await.unwrap();
+                // Warm reloads at 1, 2... 9 s.
+                sleep(9 * SECOND + SECOND / 2).await;
+            });
+            loads.load(SeqCst)
+        });
+
+        assert_eq!(loaded, Some(10), "fails: {fails}");
+    }
+}
+
+#[test]
+fn a_warm_reload_of_a_tiny_fresh_leaves_a_runtime_of_one_thread_running() {
+    let fired = alone(|| {
+        let (loads, value) = ready(Policy::fresh(Duration::from_nanos(1)).warm(), false);
+        let runtime = Builder::new_current_thread().enable_time().build().unwrap();
+
+        runtime.block_on(async {
+            value.get().await.unwrap();
+            sleep(Duration::from_millis(50)).await;
+        });
+        loads.load(SeqCst)
+    });
+
+    assert_eq!(
+        fired,
+        Some(1),
+        "the sleep fired before the first warm reload"
+    );
 }

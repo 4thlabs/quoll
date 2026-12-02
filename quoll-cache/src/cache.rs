@@ -60,8 +60,8 @@ pub struct One;
 
 /// A key of a cache of a value per key, `Cache<V, K>`: any type that is `Clone`, `Eq` and `Hash`.
 ///
-/// A key's `Hash` and `Eq` must not call the cache that holds it. Its `Eq` runs under the cache's lock, which such a
-/// call waits for without end.
+/// A key's `Eq` must not call the cache that holds it. It runs under the cache's lock, which such a call takes again:
+/// std's `Mutex` may then deadlock or panic.
 pub trait Key: Clone + Eq + Hash + Send + Sync + 'static {}
 
 impl<T: Clone + Eq + Hash + Send + Sync + 'static> Key for T {}
@@ -142,7 +142,8 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
     }
 
     /// Starts a load once `window` has passed. The `refresh_after` calls that come meanwhile join it, so that the
-    /// events of a burst give one load. The value invalidated during the window is not loaded.
+    /// events of a burst give one load. The value invalidated during the window is not loaded. A window of 100 years or
+    /// more never ends.
     pub fn refresh_after(&self, window: Duration) {
         self.family.refresh_after((), window);
     }
@@ -187,7 +188,7 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     }
 
     /// Starts a load of `key` once `window` has passed. The `refresh_after` calls of the key that come meanwhile join
-    /// it. The key invalidated during the window is not loaded.
+    /// it. The key invalidated during the window is not loaded. A window of 100 years or more never ends.
     ///
     /// A key with no entry yet gets one, which counts toward [`max_capacity`](crate::CacheBuilder::max_capacity) as a read
     /// key does: many keys that are never read evict the values that are.

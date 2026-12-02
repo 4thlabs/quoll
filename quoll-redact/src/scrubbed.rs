@@ -80,6 +80,11 @@ use crate::text::scrubbed_bytes;
 /// - Among the credentials of a header, only a `Bearer` token is masked: `authorization: Basic dXNlcjpwYXNzd29yZA==`,
 ///   `x-api-key: abc123` and cookies stay, unless the app marks the header sensitive, so that its `Debug` shows
 ///   `Sensitive`.
+///
+/// # Panics
+///
+/// A write panics in std's `write_all` when the inner writer reports more bytes written than it was given, which
+/// breaks the contract of [`Write::write`].
 #[derive(Debug, Clone)]
 pub struct Scrubbed<W> {
     inner: W,

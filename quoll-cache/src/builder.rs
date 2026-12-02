@@ -69,8 +69,10 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
     /// Each cache holds `keys` keys at most. A new key past the bound evicts the key least recently read, with its
     /// value and its warm reloads. The bound counts keys, not bytes.
     ///
-    /// Zero keeps no value: only the readers that come during a load share it, as with a `fresh` of zero. Each
-    /// [`build`](CacheBuilder::build) of such a cache logs it at `WARN`.
+    /// Zero keeps no value: only the readers that come during a load share it, as with a `fresh` of zero. So
+    /// [`changes`](Cache::changes) never gives a value, and the [`refresh_after`](Cache::refresh_after) window of a
+    /// key ends when another key comes, as that key evicts it. Each [`build`](CacheBuilder::build) of such a cache logs
+    /// it at `WARN`.
     #[must_use]
     pub fn max_capacity(&self, keys: usize) -> Self {
         let capacity = keys;

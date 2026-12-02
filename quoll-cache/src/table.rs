@@ -37,6 +37,9 @@ pub(crate) struct Kept<V> {
 /// cannot hold. A century, as Caffeine bounds its expiry at 146 years.
 const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
+/// The shortest wait of a warm reload after a load ends, as Kubernetes' minimum resync period.
+const WARM_FLOOR: Duration = Duration::from_secs(1);
+
 /// `wait` after `at`, or `None` when it never comes.
 pub(crate) fn after(at: Instant, wait: Duration) -> Option<Instant> {
     if wait >= NEVER {
@@ -270,8 +273,9 @@ impl<V> Entry<V> {
     }
 
     /// When a warm value is reloaded: at 9/10 of `fresh` after the last load ended, so that a load that ends within
-    /// the last tenth leaves no reader waiting, or at the end of its wait when it failed. A wait of zero would loop on
-    /// a source that fails: the reload then waits as after a success.
+    /// the last tenth leaves no reader waiting, or at the end of its wait when it failed, and never sooner than
+    /// [`WARM_FLOOR`] after it. A wait of zero would loop on a source that fails: the reload then waits as after a
+    /// success.
     fn warm_due(&self) -> Option<Instant> {
         let kept = self.kept.as_ref().filter(|kept| kept.policy.is_warm())?;
         let fresh = kept.policy.fresh_for();
@@ -280,8 +284,9 @@ impl<V> Entry<V> {
             _ => fresh - fresh / 10,
         };
 
+        // Never sooner than a second after the last load: a tiny `fresh` would load back to back with no reader.
         // A century or more, or past the end of the clock: never due.
-        after(self.tried?, wait)
+        after(self.tried?, wait.max(WARM_FLOOR))
     }
 
     /// Whether the entry holds nothing: no value, no load, no worker, no window and nothing that follows its changes.

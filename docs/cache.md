@@ -110,7 +110,9 @@ A `Policy` says how long a value is used once it is loaded.
 - **`.warm()`**: the value is reloaded with no reader at 9/10 of `fresh` after each load ends, from its first load on.
   The last tenth of `fresh` is the reload's budget: a reload that ends within it leaves no reader waiting, with or
   without a `stale`. A value fresh for a minute, whose load takes a second, starts its reload 54 s after each load
-  ends, and no read waits.
+  ends, and no read waits. A reload never starts sooner than 1 s after the load before it ends, after a success as
+  after a failure, so that a tiny `fresh` does not reload in a loop. A value fresh for less than about 1.1 s is then
+  expired for a while before its reload, and a read in that time waits for a load.
 - **`.retry(first)`**: after a failed load, the next load with no reader waits `first`, doubled at each failure in a
   row, up to `fresh`, or `first` when `fresh` is shorter. 2 s by default (see [Errors and panics](#errors-and-panics)).
   Changed on 2026-12-02: the wait stopped at `fresh` even below `first`, which made a `fresh` of zero load at every
@@ -402,13 +404,13 @@ fn main() {
 - A key's `Clone` runs only for its load: a panic in it is the load's, an `Error` whose `is_panic()` is true.
 - A key's `Hash` or `Eq` that panics reaches the call that runs it, and leaves the cache as it was. The cache hashes
   a key once per call, and keeps its hash: its worker, an eviction and a table that grows never run them.
-- A key's `Hash` and `Eq` must not call the cache that holds it. Its `Eq` runs under the cache's lock, which such a
-  call waits for without end.
+- A key's `Eq` must not call the cache that holds it. It runs under the cache's lock, which such a call takes again:
+  std's `Mutex` may then deadlock or panic.
 - A panic in the `PartialEq` of a value, in the `Drop` of a key or of a value the cache replaces, invalidates or
   evicts, including when its last handle is dropped, or in the `Display` of an error the cache logs, is caught and
   logged at `WARN`. The key goes on loading, and the call that invalidated or evicted it returns.
-- The payload of each panic the cache catches is leaked, never dropped: its own `Drop` could panic again, out of the
-  catch. It costs a few bytes per panic.
+- The payload of each panic the cache catches is dropped, its `Drop` caught too. When that `Drop` panics, the second
+  payload is leaked, never dropped, so that nothing panics out of the catch. Only such a payload leaks.
 - Two panics at once abort the process, as everywhere in Rust: a value's `Clone` that panics in a read, then its
   `Drop` as the read unwinds.
 - In a quoll handler, `?` turns an `Error` into a `quoll::Error`. The one the load gave, when it was one, keeps its
@@ -440,8 +442,9 @@ async fn main() {
 
 - A cache holds 10 000 keys at most. `max_capacity(n)` sets another bound.
 - `max_capacity(0)` keeps no value: only the readers that come during a load share it, as with a `fresh` of zero.
-  Each `build` of such a cache logs it at `WARN`: "max_capacity(0): this cache keeps nothing". Changed on 2026-12-02:
-  it panicked.
+  So `changes()` never gives a value, and the `refresh_after` window of a key ends when another key comes, as that
+  key evicts it. Each `build` of such a cache logs it at `WARN`: "max_capacity(0): this cache keeps nothing". Changed
+  on 2026-12-02: it panicked.
 - A new key past the bound evicts the key least recently read, with its value and its warm reloads.
 - `changes(key)` and `refresh_after(key, window)` on a key with no entry yet make one, which counts toward the bound
   as a read key does. Many such keys that are never read evict the values that are.
