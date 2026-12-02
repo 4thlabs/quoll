@@ -11,6 +11,7 @@
 
 use std::hash::Hash;
 use std::num::NonZeroUsize;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -170,13 +171,21 @@ where
     fn remove(&self, chosen: impl FnOnce(&Table<K, V>) -> Vec<K>) {
         let mut dropped = Vec::new();
         let mut spawns = Vec::new();
-
-        {
+        // A key's `Clone` that panics stops the invalidation: what it removed is still dropped out of the lock, where
+        // a `Drop` that panics too is caught rather than abort the unwinding.
+        let removed = panic::catch_unwind(AssertUnwindSafe(|| {
             let mut table = self.inner.lock();
 
             for key in chosen(&table) {
                 table.remove(&key, &self.inner, &mut dropped, &mut spawns);
             }
+        }));
+
+        if let Err(panic) = removed {
+            // Unspawned, each worker ends the loads of its key, which then gets a worker at its next call.
+            drop(spawns);
+            worker::dropped(dropped);
+            panic::resume_unwind(panic);
         }
 
         // What follows the changes of each key removed ends with its entry.
@@ -204,7 +213,8 @@ impl<K, V> WeakFamily<K, V> {
 impl<K, V> Inner<K, V> {
     pub(crate) fn lock(&self) -> MutexGuard<'_, Table<K, V>> {
         // The user's code that runs under the lock is the `Hash`, `Eq` and `Clone` of a key, before any change of the
-        // table: a panic in it leaves the table as it was.
+        // table: a panic in it leaves the table as it was. An invalidation, whose `Clone` runs after, catches it and
+        // leaves the key with no entry.
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

@@ -12,6 +12,7 @@
 
 use std::hash::Hash;
 use std::num::NonZeroUsize;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -276,6 +277,36 @@ impl<V> Entry<V> {
         self.tried?.checked_add(wait)
     }
 
+    /// Whether the entry holds nothing: no value, no load, no worker, no window and nothing that follows its changes.
+    fn is_empty(&self) -> bool {
+        self.kept.is_none()
+            && self.loading.is_none()
+            && self.next.is_none()
+            && self.window.is_none()
+            && self.worker.is_none()
+            && self.tell.is_none()
+    }
+
+    /// When the next load with no reader may start: the warm reload of a warm value, else the reload of a stale read,
+    /// which comes no sooner than the value is stale. `None` when no such load follows: the value is not read stale,
+    /// or it is past its stale window by then, and its next read waits for its load.
+    fn alone_due(&self) -> Option<Instant> {
+        let kept = self.kept.as_ref()?;
+
+        if kept.policy.is_warm() {
+            return self.warm_due();
+        }
+
+        let stale = kept.at.checked_add(kept.policy.fresh_for())?;
+        let due = self.reload_due()?.max(stale);
+
+        // Past the end of the clock, the stale window never ends.
+        match kept.at.checked_add(kept.policy.usable_for()) {
+            Some(end) if due >= end => None,
+            _ => Some(due),
+        }
+    }
+
     /// When the key has something to do: now for a load asked for, else the window's end or the warm reload.
     fn due(&self, now: Instant) -> Option<Instant> {
         if self.next.is_some() {
@@ -368,9 +399,11 @@ where
         dropped: &mut Vec<Entry<V>>,
         spawns: &mut Vec<Spawn<K, V>>,
     ) {
-        let Some(mut removed) = self.entries.pop(key) else {
+        // In place: the key keeps its place among the keys read, as an invalidation is not a read.
+        let Some(entry) = self.entries.peek_mut(key) else {
             return;
         };
+        let mut removed = std::mem::replace(entry, Entry::new());
 
         // The orphan's readers hold their own receivers: the entry's is not one, so that a failure no reader waits
         // for is still logged. An entry invalidated again before its worker's orphan ended still has it running.
@@ -378,15 +411,25 @@ where
         let orphan_runs = runs && removed.worker.is_some();
 
         if removed.next.is_some() || orphan_runs {
-            let mut entry = Entry::new();
-
             // The key's worker goes with its running load and with the load asked for: it runs the next load once
-            // its orphan ends, on its runtime, whether or not this call has one.
+            // its orphan ends, on its runtime, whether or not this call has one. It removes the entry when it leaves
+            // it with nothing.
             entry.next = removed.next.take();
             entry.worker = removed.worker.take();
             entry.orphan_runs = orphan_runs;
-            self.entries.put(key.clone(), entry);
-            spawns.extend(self.settle(key, inner));
+
+            // The key's `Clone` is the user's code: when it panics, the entry goes, and the readers of its load get
+            // an error rather than wait for the key's next call.
+            match panic::catch_unwind(AssertUnwindSafe(|| self.settle(key, inner))) {
+                Ok(spawn) => spawns.extend(spawn),
+                Err(panic) => {
+                    dropped.push(removed);
+                    dropped.extend(self.entries.pop(key));
+                    panic::resume_unwind(panic);
+                }
+            }
+        } else {
+            self.entries.pop(key);
         }
 
         dropped.push(removed);
@@ -483,8 +526,18 @@ where
             }
             None => {
                 entry.worker = None;
+                self.leave(key);
                 Step::Exit
             }
+        }
+    }
+
+    /// Removes the entry of `key` when its worker leaves it with nothing: no value, no load asked for, no window and
+    /// nothing that follows its changes. Kept, it would count toward the bound, and evict keys that hold values.
+    fn leave(&mut self, key: &K) {
+        if self.entries.peek(key).is_some_and(Entry::is_empty) {
+            // Nothing of the user's: it is dropped under the lock.
+            self.entries.pop(key);
         }
     }
 
@@ -511,17 +564,20 @@ where
         entry.tried = Some(now);
 
         // Nothing is kept of a failed load: the value before it stays, and the next load with no reader waits. With no
-        // value kept, no load has a reader to lack: nothing retries. Nor does a value that is neither warm nor read
-        // stale, which no load with no reader reloads: the log gives no wait.
+        // value kept, no load has a reader to lack: nothing retries.
         let Some(kept) = kept else {
-            let policy = entry.kept.as_ref().map(|kept| kept.policy);
+            entry.failed = entry
+                .kept
+                .as_ref()
+                .map(|kept| kept.policy.retry_after(entry.failed));
 
-            entry.failed = policy.map(|policy| policy.retry_after(entry.failed));
+            // From the deadline the engine waits for, so that the log says what it does.
+            let retry_in = entry
+                .alone_due()
+                .map(|due| due.saturating_duration_since(now));
 
             return Finished {
-                retry_in: entry
-                    .failed
-                    .filter(|_| policy.is_some_and(|policy| policy.reloads_alone())),
+                retry_in,
                 ..Finished::orphan()
             };
         };
@@ -555,6 +611,10 @@ where
         entry.worker = None;
         entry.loading = None;
         entry.orphan_runs = false;
-        entry.next.take()
+
+        let next = entry.next.take();
+
+        self.leave(key);
+        next
     }
 }

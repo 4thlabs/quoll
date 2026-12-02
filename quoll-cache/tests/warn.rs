@@ -202,3 +202,60 @@ async fn the_failure_of_a_value_that_nothing_reloads_alone_has_no_retry_in() {
     );
     assert!(!logs.text().contains("retry_in"), "{}", logs.text());
 }
+
+/// A value whose first load gives 1, and each load after fails, counted once it ended.
+fn first_then_down(ended: &Arc<watch::Sender<u32>>, policy: Policy) -> Cache<u32> {
+    Cache::builder().source(ended).expire_after(policy).build(
+        |ended: Arc<watch::Sender<u32>>, _| async move {
+            ended.send_modify(|count| *count += 1);
+            match *ended.borrow() {
+                1 => Ok(1),
+                _ => Err("the source is down".to_owned()),
+            }
+        },
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warm_value_with_a_retry_of_zero_logs_the_wait_of_its_warm_reload() {
+    let logs = Logs::default();
+    let _logging = logging(&logs);
+    let ended = Arc::new(watch::Sender::new(0));
+    let value = first_then_down(
+        &ended,
+        Policy::fresh(10 * SECOND).warm().retry(Duration::ZERO),
+    );
+
+    value.get().await.unwrap();
+    // The warm reload at 9 s fails: the next one waits 9/10 of `fresh` again.
+    ended
+        .subscribe()
+        .wait_for(|count| *count >= 2)
+        .await
+        .unwrap();
+    assert!(logs.text().contains("retry_in=9s"), "{}", logs.text());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_failure_of_a_value_past_its_stale_window_has_no_retry_in() {
+    let logs = Logs::default();
+    let _logging = logging(&logs);
+    let ended = Arc::new(watch::Sender::new(0));
+    let value = first_then_down(&ended, Policy::fresh(10 * SECOND).stale(10 * SECOND));
+
+    value.get().await.unwrap();
+    // At 30 s, a refresh nobody awaits: the next read waits for its load, as the value is no longer stale.
+    sleep(30 * SECOND).await;
+    drop(value.refresh());
+    ended
+        .subscribe()
+        .wait_for(|count| *count >= 2)
+        .await
+        .unwrap();
+    assert!(
+        logs.text().contains("the source is down"),
+        "{}",
+        logs.text()
+    );
+    assert!(!logs.text().contains("retry_in"), "{}", logs.text());
+}

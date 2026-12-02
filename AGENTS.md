@@ -122,10 +122,11 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
 
   - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` and
     `cargo doc --workspace --no-deps`. The last three run once per feature combination of `quoll`: none, `server`,
-    `client` and both, and build and test `quoll-cache` and `quoll-redact` each time. Two more rows build
-    `quoll-redact` with `reqwest` alone and `quoll-cache` with `reqwest`, without `quoll`. They leave the guides
-    out, with `--exclude quoll-guides`. The guides turn on `quoll`'s features, and cargo would unify them into the
-    whole build. So a local `cargo test --workspace` builds `quoll` with both features.
+    `client` and both, and build and test `quoll-cache` and `quoll-redact` each time. quoll's dev-dependency on
+    `quoll-cache` with `reqwest` turns on `quoll-redact`'s features in those rows, so four more rows run
+    `quoll-redact` and `quoll-cache` alone, with no feature and with `reqwest`. They leave the guides out, with
+    `--exclude quoll-guides`. The guides turn on `quoll`'s features, and cargo would unify them into the whole
+    build. So a local `cargo test --workspace` builds `quoll` with both features.
   - The same three for the guides, with `--package quoll-guides`.
   - The same three for `quoll-cli`, with `--package quoll-cli`, which does not depend on `quoll`. Its clippy and
     tests also run on macOS and Windows, in the job `cli`, where `cargo quoll dev` stops its children in other ways.
