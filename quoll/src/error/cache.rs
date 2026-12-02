@@ -147,15 +147,19 @@ mod tests {
             problem,
             serde_json::json!({ "type": "about:blank", "title": "Bad Gateway", "status": 502 })
         );
-        assert!(log.contains("key=s3cret"), "the cause is logged: {log}");
+        assert!(
+            log.contains("GET https://sky.example/today failed"),
+            "the cause is logged, its URL without its query: {log}"
+        );
+        assert!(!log.contains("s3cret"), "{log}");
         assert!(
             log.contains("connection refused"),
             "with its sources: {log}"
         );
     }
 
-    /// The URLs of reqwest's errors. quoll's `client` strips them, and so does quoll-cache's `reqwest`, which the
-    /// dev-dependency turns on: these tests run in a server without `client` too.
+    /// The URLs of reqwest's errors, stripped from the text of the errors that quoll and quoll-cache keep: in a server
+    /// without `client` too.
     mod urls {
         use super::*;
 
@@ -269,6 +273,25 @@ mod tests {
         impl std::error::Error for Fetch {
             fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
                 Some(&self.0)
+            }
+        }
+
+        async fn fetched_anyhow(url: &str) -> anyhow::Result<String> {
+            Ok(reqwest::get(url).await?.text().await?)
+        }
+
+        #[tokio::test]
+        async fn a_reqwest_error_in_anyhow_is_logged_without_its_query() {
+            let url = "http://127.0.0.1:1/today?city=paris&key=s3cret";
+            let forecast: Cache<String> = Cache::builder().build(move |(), _| fetched_anyhow(url));
+            let cached = Error::from(forecast.get().await.unwrap_err());
+            let internal = Error::internal(fetched_anyhow(url).await.unwrap_err());
+
+            for (case, error) in [("internal", internal), ("cached", cached)] {
+                let (log, _) = logged_by(|| error.into_response());
+
+                assert!(log.contains("http://127.0.0.1:1/today"), "{case}: {log}");
+                assert!(!log.contains("s3cret"), "{case}: {log}");
             }
         }
 

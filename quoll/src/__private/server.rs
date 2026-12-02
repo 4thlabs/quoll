@@ -3,7 +3,6 @@
 //! problem.
 
 use std::borrow::Cow;
-use std::error::Error as StdError;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -1131,7 +1130,7 @@ fn answer(error: &Error) -> (StatusCode, Option<&str>) {
         }
         Repr::Internal { status, source } => {
             tracing::error!(
-                error = &**source as &dyn StdError,
+                error = source.as_error(),
                 "internal error, answered {}",
                 status.as_u16()
             );
@@ -1153,7 +1152,7 @@ fn answer(error: &Error) -> (StatusCode, Option<&str>) {
 
             match source {
                 Some(source) => tracing::error!(
-                    error = &**source as &dyn StdError,
+                    error = source.as_error(),
                     kind,
                     %answered,
                     "{message}"

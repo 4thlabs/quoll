@@ -1,21 +1,17 @@
-//! What quoll and quoll-cache show of the URL of a reqwest error: its scheme, its host, its port and its path, never
-//! its credentials, its query, where a query scheme sends its key, nor its fragment. One rule, in one crate, for every
-//! log of both.
+//! What quoll and quoll-cache show of an error that comes from outside them: its text, each URL written in it with its
+//! scheme, its host, its port and its path, never its credentials, its query, where a query scheme sends its key, nor
+//! its fragment, and each `Bearer` token as `Bearer [redacted]`. One rule, in one crate, for every log of both.
+//!
+//! The rule reads the text of the error and of each of its sources, whatever their types: an error boxed by anyhow or
+//! eyre, a `#[error(transparent)]` wrapper, an `io::Error::other` or a `String` are read as a reqwest error is. It has
+//! no dependency. A secret written outside a URL, other than a `Bearer` token, stays as it is.
 //!
 //! The crate serves quoll and quoll-cache, which depend on it: its API follows theirs, with no promise of its own.
 //! Users depend on quoll or quoll-cache, never on this crate.
-//!
-//! Without a feature, it strips nothing and has no dependency: an error shows as it is. `reqwest` reaches the errors
-//! of reqwest, and `reqwest-middleware` those of a middleware chain too.
 
+mod redacted;
 mod shown;
-#[cfg(not(feature = "reqwest"))]
-mod untouched;
-#[cfg(feature = "reqwest")]
-mod urls;
+mod text;
 
-pub use shown::Shown;
-#[cfg(not(feature = "reqwest"))]
-pub use untouched::{shown, strip_urls};
-#[cfg(feature = "reqwest")]
-pub use urls::{redacted, shown, strip_url, strip_urls};
+pub use redacted::Redacted;
+pub use text::stripped_text;

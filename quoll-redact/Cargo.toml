@@ -1,27 +1,11 @@
 [package]
 name = "quoll-redact"
-description = "The URLs of reqwest's errors without their credentials, query and fragment, for quoll and quoll-cache"
+description = "The URLs written in an error without their credentials, query and fragment, and its Bearer tokens, for quoll and quoll-cache"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-
-[dependencies]
-# The errors whose URL is stripped, and that URL's type.
-reqwest = { version = "0.13", default-features = false, optional = true }
-# The errors of a middleware chain, which hold reqwest's.
-reqwest-middleware = { version = "0.5", optional = true }
-
-[features]
-# Without a feature, the crate strips nothing: an error shows as it is.
-reqwest = ["dep:reqwest"]
-reqwest-middleware = ["reqwest", "dep:reqwest-middleware"]
-
-[dev-dependencies]
-# The errors of real requests, to a port where nothing listens.
-reqwest = { version = "0.13", default-features = false }
-tokio = { version = "1.50", features = ["macros", "rt"] }
 
 [lints]
 workspace = true

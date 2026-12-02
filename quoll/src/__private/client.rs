@@ -39,7 +39,7 @@ mod stream;
 
 pub(crate) use kind::{kind_of, passed_on_status};
 
-pub(crate) use redact::{redacted, strip_urls};
+pub(crate) use redact::redacted;
 
 pub use crate::__private::content_type::{EVENT_STREAM, JSON, TEXT};
 pub use http::HeaderName;
@@ -877,13 +877,10 @@ fn no_answer(
     kind: ErrorKind,
     error: impl Into<Box<dyn StdError + Send + Sync>>,
 ) -> Error {
-    let mut error = error.into();
-
-    redact::strip_urls(&mut *error);
     Error::failed_from(
         kind,
         format!("the call `{}` {what}", route.operation_id),
-        Some(error),
+        Some(error.into()),
     )
 }
 
