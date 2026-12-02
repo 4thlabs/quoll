@@ -189,7 +189,12 @@ where
 /// What comes after a load, its state told and its readers answered: the `Drop` of what it replaced, then the
 /// `WARN` of a failure no reader waited for.
 fn deliver<V>(finished: Finished<V>, outcome: &Outcome<V>, unread: bool) {
-    dropped(finished.replaced);
+    // Each part on its own, as two panics at once would abort.
+    let (value, error, told) = finished.replaced;
+
+    dropped(value);
+    dropped(error);
+    dropped(told);
 
     if let Err(error) = outcome
         && unread
@@ -238,9 +243,13 @@ impl<K, V> Drop for Guard<K, V> {
         if !self.ended
             && let Some(inner) = self.inner.upgrade()
         {
-            // Taken out of the lock first, so that its awaiters are told out of it, and what it held dropped there.
+            // Taken out of the lock first, so that its awaiters are told out of it, and what it held dropped there. A
+            // worker that panics would panic again in the worker a follower starts: its followers are not woken.
+            let stopped = !std::thread::panicking();
             let mut removed = Vec::new();
-            let next = inner.lock().forget(self.hash, &key, self.id, &mut removed);
+            let next = inner
+                .lock()
+                .forget(self.hash, &key, self.id, stopped, &mut removed);
 
             dropped((next, removed));
         }

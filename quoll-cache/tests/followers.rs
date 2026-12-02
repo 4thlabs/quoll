@@ -354,6 +354,73 @@ async fn a_follower_dropped_after_its_key_drops_the_last_value_with_its_panic_ca
     assert!(!breaks.load(SeqCst), "dropped there, its panic caught");
 }
 
+// A cache of capacity zero keeps nothing for its reads, and tells its followers each value.
+#[tokio::test(start_paused = true)]
+async fn a_cache_of_capacity_zero_tells_its_followers_and_keeps_nothing_for_its_reads() {
+    let source = Source::new();
+    let value: Cache<Value> = Cache::builder()
+        .source(&source)
+        .max_capacity(0)
+        .expire_after(LONG)
+        .build(|source: Arc<Source>, _| source.load());
+    let mut tab = value.changes();
+
+    assert_eq!(value.get().await.map(|value| value.version).ok(), Some(1));
+    assert_eq!(next(&mut tab).await, "ok(1)", "told to its follower");
+    source.version.store(2, SeqCst);
+    assert_eq!(
+        value.get().await.map(|value| value.version).ok(),
+        Some(2),
+        "not kept for the read: it loads again"
+    );
+    assert_eq!(source.loads(), 2);
+    assert_eq!(next(&mut tab).await, "ok(2)");
+}
+
+// A follower that waits while its key's worker panics at each step: on a runtime without timers, the worker panics as
+// it goes to sleep until its warm reload.
+#[test]
+fn a_waiting_follower_starts_no_worker_again_after_one_that_panicked() {
+    let value: Cache<u64> = Cache::builder()
+        .expire_after(Policy::fresh(60 * SECOND).stale(Duration::MAX))
+        .build(|(), _| async { Ok::<_, String>(1) });
+    let no_timers = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let polls = no_timers.block_on(async {
+        value.get().await.unwrap();
+
+        let mut tab = value.changes();
+
+        assert_eq!(tab.next().await.map(Result::ok), Some(Some(1)));
+
+        // The follower in a task of its own, polled only when it is woken.
+        let polls = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&polls);
+        let follower = tokio::spawn(async move {
+            let mut next = pin!(tab.next());
+
+            poll_fn(|cx| {
+                counted.fetch_add(1, SeqCst);
+                next.as_mut().poll(cx)
+            })
+            .await
+        });
+
+        for _ in 0..50 {
+            yield_now().await;
+        }
+
+        follower.abort();
+        polls.load(SeqCst)
+    });
+
+    assert!(
+        polls <= 2,
+        "the follower polled {polls} times: a worker started again at each"
+    );
+}
+
 // A follower that waits while its key's worker runs on a runtime that stops.
 #[test]
 fn a_waiting_follower_restarts_the_reloads_once_its_keys_runtime_stops() {

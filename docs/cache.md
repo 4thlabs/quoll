@@ -469,9 +469,10 @@ async fn main() {
 ## Capacity
 
 - A cache holds 10 000 keys at most. `max_capacity(n)` sets another bound.
-- `max_capacity(0)` keeps no value: only the readers that come during a load share it, as with a `fresh` of zero.
-  So `changes()` never gives a value, and the `refresh_after` window of a key ends when another key comes, as that
-  key evicts it. Each `build` of such a cache logs it at `WARN`: "max_capacity(0): this cache keeps nothing". Changed
+- `max_capacity(0)` keeps no value for its reads: only the readers that come during a load share it, as with a
+  `fresh` of zero. Its followers are told each value all the same, as a value usable for no time is kept for them
+  (see [Changes](#changes)). The `refresh_after` window of a key ends when another key comes, as that key evicts
+  it. Each `build` of such a cache logs it at `WARN`: "max_capacity(0): this cache keeps nothing". Changed
   on 2026-12-02: it panicked.
 - A new key past the bound evicts the key least recently read, with its value and its warm reloads.
 - `changes(key)` and `refresh_after(key, window)` on a key with no entry yet make one, which counts toward the bound
