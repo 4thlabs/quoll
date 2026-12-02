@@ -70,7 +70,9 @@ pub type Result<T, E = Problem> = std::result::Result<T, Error<E>>;
 ///
 /// An error keeps the error it comes from as it was given, the cause of a call, of [`Error::internal`] or of a cached
 /// value: its [`source`](StdError::source) is that error, which a caller downcasts. A key that [`client::key`] adds to
-/// the query of a call is never in it: `key` takes it back out of the reqwest error on the way up. Any other secret
+/// the query of a call is not in it: `key` takes it back out of the reqwest error on the way up. A middleware placed
+/// after `key` that wraps that error in a type of its own, as reqwest-retry's `RetryError`, is out of its reach, and
+/// keeps the key: such a middleware goes before `key`. Any other secret
 /// written in its text is kept out of the logs by the writer the app gives its subscriber, [`log::Scrubbed`](crate::log::Scrubbed).
 ///
 #[cfg_attr(feature = "client", doc = "[`client::key`]: crate::client::key")]

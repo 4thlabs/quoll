@@ -187,7 +187,10 @@ pub fn basic(user: impl Into<String>, password: impl Into<String>) -> impl Middl
 ///   them is sent to a route that takes the scheme;
 /// - `scheme Token = query "token";`: as the key `token` of the query, after the route's own. On the way back, `key`
 ///   takes that pair back out of the URL of the answer and of a reqwest error, so that no middleware before it, the
-///   closure of [`retry`], the call's error nor a log of any of them sees it; the route's own pairs stay;
+///   closure of [`retry`], the call's error nor a log of any of them sees it; the route's own pairs stay. A middleware
+///   placed after `key` that wraps the reqwest error in a type of its own, as reqwest-retry's
+///   `RetryTransientMiddleware` wraps it in a `RetryError`, is out of its reach: that error keeps the key. Give such a
+///   middleware before `key`;
 /// - `scheme Login = openid "...";`: in `Authorization: Bearer`.
 ///
 /// A route is told by the scheme's type, not its name: two contracts that each declare a `Key`, called through one
