@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::fmt;
 use std::future::{Future, poll_fn};
+use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -424,6 +425,35 @@ fn a_waiting_follower_starts_no_worker_again_after_one_that_panicked() {
 // A follower that waits while its key's worker runs on a runtime that stops.
 #[test]
 fn a_waiting_follower_restarts_the_reloads_once_its_keys_runtime_stops() {
+    restarts_once_stopped(drop);
+}
+
+// The same, the runtime dropped while its thread unwinds from a panic of its own: no worker panicked.
+#[test]
+fn a_waiting_follower_restarts_the_reloads_once_its_keys_runtime_stops_in_a_panic() {
+    restarts_once_stopped(|runtime| {
+        /// Drops the runtime as the panic unwinds.
+        struct Unwinding(Option<Runtime>);
+
+        impl Drop for Unwinding {
+            fn drop(&mut self) {
+                drop(self.0.take());
+            }
+        }
+
+        let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _held = Unwinding(Some(runtime));
+
+            panic!("a panic of the thread's own");
+        }));
+
+        assert!(unwound.is_err());
+    });
+}
+
+/// A follower waits on its own runtime while its key's worker sleeps on another, which `stop` drops: the follower
+/// gives the key a worker on its runtime, and is told the reload.
+fn restarts_once_stopped(stop: impl FnOnce(Runtime)) {
     let loads = Arc::new(AtomicU64::new(0));
     let value: Cache<u64> = Cache::builder()
         .source(&loads)
@@ -455,7 +485,7 @@ fn a_waiting_follower_restarts_the_reloads_once_its_keys_runtime_stops() {
 
     waits.recv().unwrap();
     // The worker is dropped with its runtime, while the follower waits on its own.
-    drop(first);
+    stop(first);
 
     let told = follower.join().unwrap();
 

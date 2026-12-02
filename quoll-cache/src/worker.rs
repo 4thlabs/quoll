@@ -51,6 +51,9 @@ struct Guard<K, V> {
     id: u64,
     /// Whether the worker ran to its end: then there is nothing to clear.
     ended: bool,
+    /// Whether the worker's own steps panicked, a runtime without timers among the causes, rather than its runtime
+    /// dropping it: a worker that a follower starts would panic again.
+    panicked: bool,
 }
 
 impl<K, V> Spawn<K, V> {
@@ -68,6 +71,7 @@ impl<K, V> Spawn<K, V> {
             hash,
             id,
             ended: false,
+            panicked: false,
         };
 
         Self {
@@ -99,7 +103,15 @@ where
     K: Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    steps(&guard, &wake).await;
+    let stepped = AssertUnwindSafe(steps(&guard, &wake)).catch_unwind().await;
+
+    if let Err(payload) = stepped {
+        // Marked by the worker itself, not by the thread's state: a runtime dropped while its thread unwinds from
+        // another panic still stops its workers. The panic goes on to tokio, as it came.
+        guard.panicked = true;
+        panic::resume_unwind(payload);
+    }
+
     guard.ended = true;
 }
 
@@ -176,8 +188,8 @@ where
     // The readers have their answer at once: no user code runs in it.
     ends.send_replace(Some(outcome.clone()));
 
-    // From here on, the code that runs is the user's: `Drop`, `Display`. A panic in it is caught, so that the worker goes
-    // on to the key's next load. Nothing after it is left to do.
+    // From here on, the code that runs is the user's: `Drop`, `Display`. A panic in it is caught, so that the worker
+    // goes on to the key's next load. Nothing after it is left to do.
     let tail = AssertUnwindSafe(|| deliver(finished, &outcome, unread));
 
     if let Err(payload) = panic::catch_unwind(tail) {
@@ -245,7 +257,7 @@ impl<K, V> Drop for Guard<K, V> {
         {
             // Taken out of the lock first, so that its awaiters are told out of it, and what it held dropped there. A
             // worker that panics would panic again in the worker a follower starts: its followers are not woken.
-            let stopped = !std::thread::panicking();
+            let stopped = !self.panicked;
             let mut removed = Vec::new();
             let next = inner
                 .lock()

@@ -3,8 +3,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use quoll_cache::Cache;
+use tokio::sync::watch;
+use tokio::time::timeout;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_values_told_follow_the_loads_and_end_on_the_value_kept() {
@@ -22,11 +25,16 @@ async fn the_values_told_follow_the_loads_and_end_on_the_value_kept() {
     value.get().await.unwrap();
 
     let mut changes = value.changes();
+    // The last value the follower told, which the test awaits before it drops the cache.
+    let (last, mut lasts) = watch::channel(0);
     let followed = tokio::spawn(async move {
         let mut told = Vec::new();
 
         while let Some(version) = changes.next().await {
-            told.push(version.expect("no load fails"));
+            let version = version.expect("no load fails");
+
+            told.push(version);
+            last.send_replace(version);
         }
 
         told
@@ -55,6 +63,14 @@ async fn the_values_told_follow_the_loads_and_end_on_the_value_kept() {
         8 * 200,
         "the last refresh loaded after the last change"
     );
+    // Told once the follower catches up: a cache dropped before then ends it with `None`, the latest state untold.
+    timeout(
+        Duration::from_secs(10),
+        lasts.wait_for(|last| *last == kept),
+    )
+    .await
+    .expect("the follower tells the value kept")
+    .expect("the follower runs");
     drop(value);
 
     let told = followed.await.unwrap();

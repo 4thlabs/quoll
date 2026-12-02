@@ -71,9 +71,9 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
     ///
     /// Zero keeps no value for the reads: only the readers that come during a load share it, as with a `fresh` of
     /// zero. The followers of [`changes`](Cache::changes) are told each value all the same, as a value usable for no
-    /// time is kept for them. The [`refresh_after`](Cache::refresh_after) window of a key ends when another key comes,
-    /// as that key evicts it. Each [`build`](CacheBuilder::build) of such a cache logs
-    /// it at `WARN`.
+    /// time is kept for them, until another key comes: that key evicts the followed one, and its followers end. The
+    /// [`refresh_after`](Cache::refresh_after) window of a key ends when another key comes too, as that key evicts it.
+    /// Each [`build`](CacheBuilder::build) of such a cache logs it at `WARN`.
     #[must_use]
     pub fn max_capacity(&self, keys: usize) -> Self {
         let capacity = keys;
