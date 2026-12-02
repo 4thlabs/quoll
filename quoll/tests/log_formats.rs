@@ -77,7 +77,7 @@ fn check(format: &str, writes: &[String]) {
         writes[0]
     );
     assert!(
-        writes[1].contains("Bearer [redacted]"),
+        writes[1].contains("Bearer REDACTED"),
         "{format}: {}",
         writes[1]
     );

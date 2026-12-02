@@ -4,10 +4,16 @@ use std::borrow::Cow;
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use crate::text::scrubbed;
+use crate::text::scrubbed_bytes;
 
-/// A writer that scrubs each write before it passes it on to `W`: each URL written in it loses its credentials, the
-/// values of its sensitive query and fragment keys show as `REDACTED`, and each `Bearer` token as `Bearer [redacted]`.
+/// A writer that scrubs each write before it passes it on to `W`. The bytes of each secret are replaced with
+/// `REDACTED` where they are, and every other byte is written as it is, so that a JSON line still parses and an ANSI
+/// line keeps its codes:
+///
+/// - the userinfo of each URL, of any scheme: `https://REDACTED:REDACTED@h.example/p`;
+/// - the value of each sensitive name, in a query, a fragment, a hash route, logfmt, a JSON member or a `Debug`:
+///   `?token=REDACTED&page=2`, `"password":"REDACTED"`, `password: Some("REDACTED")`;
+/// - each `Bearer` token: `Bearer REDACTED`.
 ///
 /// `tracing_subscriber`'s fmt layer writes each event in one write, which the writer scrubs whole, and makes a writer
 /// for each event: `.with_writer(|| Scrubbed::new(std::io::stdout()))`.
@@ -23,7 +29,7 @@ use crate::text::scrubbed;
 ///
 /// assert_eq!(
 ///     String::from_utf8_lossy(&log.into_inner()),
-///     "GET https://sky.example/today?city=paris&key=REDACTED failed"
+///     "GET https://REDACTED:REDACTED@sky.example/today?city=paris&key=REDACTED failed"
 /// );
 /// # Ok::<(), std::io::Error>(())
 /// ```
@@ -31,7 +37,9 @@ use crate::text::scrubbed;
 /// The sensitive keys are compared in any case: `access_token`, `api_key`, `api-key`, `apikey`, `auth`,
 /// `awsaccesskeyid`, `client_secret`, `id_token`, `key`, `passwd`, `password`, `pwd`, `refresh_token`, `secret`, `sig`,
 /// `signature`, `token`, `x-amz-credential`, `x-amz-security-token`, `x-amz-signature`, `x-goog-credential` and
-/// `x-goog-signature`. [`with_keys`](Scrubbed::with_keys) adds the app's own, from its config as well, kept once and
+/// `x-goog-signature`. `key`, `auth` and `sig`, which also name fields that are no secret, `key=user:42`, are masked
+/// only in a query or a fragment. A JSON value that is not a string, `"token":12345`, is kept.
+/// [`with_keys`](Scrubbed::with_keys) adds the app's own, from its config as well, kept once and
 /// shared by each writer [`to`](Scrubbed::to) makes:
 ///
 /// ```
@@ -48,8 +56,13 @@ use crate::text::scrubbed;
 ///
 /// Every other pair of a query stays, so that a log still says what was asked.
 ///
-/// The `Debug` of a `url::Url` writes its parts as fields, with no `://`, and the scan does not read it as a URL: log
-/// a URL with its `Display`.
+/// A `bearer` written in another case is a token after an `authorization` name, `"authorization":"bearer …"`, or when
+/// it looks like one: a digit, a sign of RFC 6750's `b64token`, or 16 characters or more. So `bearer token expired`
+/// and `realm="api"` stay.
+///
+/// A value ends at a quote, a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the
+/// scan never eats what follows it. A JSON member is the exception: its value goes up to its closing quote. So
+/// elsewhere, a secret that holds one of those bytes shows the part after it: `password=ab,cd` as `REDACTED,cd`.
 #[derive(Debug, Clone)]
 pub struct Scrubbed<W> {
     inner: W,
@@ -91,10 +104,8 @@ impl<W: Write> Scrubbed<W> {
 
 impl<W: Write> Write for Scrubbed<W> {
     /// Scrubs `bytes` and writes them all to the inner writer. It takes every byte, so that `write_all` gives it the
-    /// whole of what it writes in one write. A text that is not UTF-8 is read as it is, each byte that is not of a
-    /// character replaced.
+    /// whole of what it writes in one write. Bytes that are not UTF-8 are written as they are.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let text = String::from_utf8_lossy(bytes);
         let keys: Vec<&str> = self
             .keys
             .iter()
@@ -102,9 +113,9 @@ impl<W: Write> Write for Scrubbed<W> {
             .map(String::as_str)
             .collect();
 
-        match scrubbed(&text, &keys) {
+        match scrubbed_bytes(bytes, &keys) {
             Cow::Borrowed(_) => self.inner.write_all(bytes)?,
-            Cow::Owned(scrubbed) => self.inner.write_all(scrubbed.as_bytes())?,
+            Cow::Owned(scrubbed) => self.inner.write_all(&scrubbed)?,
         }
 
         Ok(bytes.len())
@@ -132,42 +143,48 @@ mod tests {
     const SECRET: [(&str, &str); 11] = [
         (
             "postgres://app:Zx9/k+Q@db:5432/notes",
-            "postgres://db:5432/notes",
+            "postgres://REDACTED:REDACTED@db:5432/notes",
         ),
         (
             "postgres://app:123/abc@db:5432/notes",
-            "postgres://db:5432/notes",
+            "postgres://REDACTED:REDACTED@db:5432/notes",
         ),
-        ("https://ana:p@ss/w@h.example/p", "https://h.example/p"),
-        ("redis://:pa#ss@cache:6379", "redis://cache:6379"),
-        ("https://u:12?34@h.example/p", "https://h.example/p"),
+        (
+            "https://ana:p@ss/w@h.example/p",
+            "https://REDACTED:REDACTED@h.example/p",
+        ),
+        (
+            "redis://:pa#ss@cache:6379",
+            "redis://REDACTED:REDACTED@cache:6379",
+        ),
+        (
+            "https://u:12?34@h.example/p",
+            "https://REDACTED:REDACTED@h.example/p",
+        ),
         (
             "amqp://guest:gu/est@rabbit:5672/vhost",
-            "amqp://rabbit:5672/vhost",
+            "amqp://REDACTED:REDACTED@rabbit:5672/vhost",
         ),
         (
             "https://x-access-token:ghs_abc/def@github.com/org/repo.git",
-            "https://github.com/org/repo.git",
+            "https://REDACTED:REDACTED@github.com/org/repo.git",
         ),
         (
             "authorization: bearer opaquetoken",
-            "authorization: bearer [redacted]",
+            "authorization: bearer REDACTED",
         ),
-        (
-            "invalid bearer abcdefghijklmnop",
-            "invalid bearer [redacted]",
-        ),
+        ("invalid bearer abcdefghijklmnop", "invalid bearer REDACTED"),
         (
             "the server refused bearer QwErTyUiOpAsDfGh",
-            "the server refused bearer [redacted]",
+            "the server refused bearer REDACTED",
         ),
         // A password with a `/` and no port: its end reads as a host and a path, as WHATWG's parser reads it.
         ("https://tok/en@h.example/p", "https://tok/en@h.example/p"),
     ];
 
-    /// Texts that hold no secret, and what the writer makes of them: the same, but for the four whose `@` after a port
-    /// reads as a password's end, or whose `Bearer` is followed by a parameter.
-    const CLEAN: [(&str, &str); 17] = [
+    /// Texts that hold no secret, and what the writer makes of them: the same, but for the three whose `@` after a
+    /// port reads as a password's end, or which is a user.
+    const CLEAN: [(&str, &str); 19] = [
         (
             "https://mastodon.social/@ana/110312",
             "https://mastodon.social/@ana/110312",
@@ -193,22 +210,32 @@ mod tests {
             "https://api.example/users?email=ana@x.example",
         ),
         (
+            "http://localhost:8080/users?email=ana@x.example",
+            "http://localhost:8080/users?email=ana@x.example",
+        ),
+        (
             "https://www.google.com/maps/@48.85,2.35,15z",
             "https://www.google.com/maps/@48.85,2.35,15z",
         ),
-        ("http://localhost:3000/@ana", "http://ana"),
+        // The cost of the decided fallback: after a port, an `@` in the path reads as a password's end.
+        ("http://localhost:3000/@ana", "http://REDACTED:REDACTED@ana"),
         (
             "https://gitlab.example:8443/@ana/project",
-            "https://ana/project",
+            "https://REDACTED:REDACTED@ana/project",
         ),
+        // A user, masked as one.
         (
             "ssh://git@github.com:22/org/repo.git",
-            "ssh://github.com:22/org/repo.git",
+            "ssh://REDACTED@github.com:22/org/repo.git",
         ),
         ("the bearer of the token", "the bearer of the token"),
         (
             "bearer authentication failed",
             "bearer authentication failed",
+        ),
+        (
+            "call failed: bearer authentication failed",
+            "call failed: bearer authentication failed",
         ),
         ("missing bearer token", "missing bearer token"),
         (
@@ -222,7 +249,7 @@ mod tests {
         ("bearer token expired", "bearer token expired"),
         (
             "WWW-Authenticate: Bearer realm=\"api\", error=\"invalid_token\"",
-            "WWW-Authenticate: Bearer [redacted]\"api\", error=\"invalid_token\"",
+            "WWW-Authenticate: Bearer realm=\"api\", error=\"invalid_token\"",
         ),
     ];
 
@@ -251,7 +278,7 @@ mod tests {
         );
         assert_eq!(
             writer.into_inner(),
-            b"GET https://x.example/p?token=REDACTED&page=2\n"
+            b"GET https://REDACTED:REDACTED@x.example/p?token=REDACTED&page=2\n"
         );
     }
 
@@ -276,8 +303,11 @@ mod tests {
         let mut writer = Scrubbed::new(Vec::new());
 
         writer
-            .write_all(b"\xff\xfe plain")
+            .write_all(b"\xff\xfe plain https://ana:pw@h.example/p \xfe")
             .expect("a Vec takes every write");
-        assert_eq!(writer.into_inner(), b"\xff\xfe plain");
+        assert_eq!(
+            writer.into_inner(),
+            b"\xff\xfe plain https://REDACTED:REDACTED@h.example/p \xfe"
+        );
     }
 }

@@ -384,8 +384,8 @@ fn main() {
 - The error each reader gets is the load's error, as the load returned it: its text, its sources and its `Debug`.
   `downcast_ref` gives it back by its type.
 - A secret written in it, a password in a DSN, a token in a URL's query, is kept out of the logs by the writer of the
-  app's subscriber. With quoll, that writer is `quoll::log::Scrubbed`, which the server guide sets up: each URL loses
-  its credentials, and the values of its sensitive query keys show as `REDACTED`
+  app's subscriber. With quoll, that writer is `quoll::log::Scrubbed`, which the server guide sets up: the userinfo
+  of each URL and the value of each sensitive name show as `REDACTED`
   ([Logs](guides/server.md#logs)). A key that quoll's `client::key` adds to a call's query is not in the error,
   unless a middleware after `key` wraps the error in a type of its own.
 - A load, or an `Expiry`, that panics gives each reader that waits for it an `Error` whose `is_panic()` is true. The
