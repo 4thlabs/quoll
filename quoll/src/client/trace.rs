@@ -3,7 +3,7 @@
 use std::error::Error as StdError;
 
 use http::Extensions;
-use reqwest::{Request, Response, Url};
+use reqwest::{Request, Response};
 use reqwest_middleware::Middleware;
 use reqwest_tracing::{
     ERROR_CAUSE_CHAIN, ERROR_MESSAGE, OTEL_STATUS_CODE, ReqwestOtelSpanBackend, TracingMiddleware,
@@ -12,7 +12,6 @@ use reqwest_tracing::{
 use tracing::Span;
 
 use super::{Helper, Rank};
-use crate::__private::client::redacted;
 use crate::{ErrorKind, Route};
 
 /// Opens a tracing span around each call, named by its operation.
@@ -94,46 +93,19 @@ impl ReqwestOtelSpanBackend for Operation {
     }
 }
 
-/// The message of `error`, and the messages of it and of each error it comes from joined with `: `, where each URL a
-/// reqwest error names stands as its origin and its path, without its query, which may hold a credential.
+/// The message of `error`, and the messages of it and of each error it comes from joined with `: `, each URL in them
+/// without its credentials, its query, which may hold a credential, and its fragment. The one log of quoll that sees an
+/// error from outside before it is kept as a `Redacted`: it goes through the same scan.
 fn without_urls(error: &reqwest_middleware::Error) -> (String, String) {
-    let mut urls = Vec::new();
-
-    urls_in(error, &mut urls);
-
-    let redact = |message: String| {
-        urls.iter().fold(message, |message, url| {
-            message.replace(url.as_str(), &redacted(url))
-        })
-    };
     let mut chain = Vec::new();
     let mut current: Option<&(dyn StdError + 'static)> = Some(error);
 
     while let Some(error) = current {
-        chain.push(redact(error.to_string()));
+        chain.push(quoll_redact::stripped_text(&error.to_string()).into_owned());
         current = error.source();
     }
 
     let message = chain.first().cloned().unwrap_or_default();
 
     (message, chain.join(": "))
-}
-
-/// Gathers in `urls` the URLs of the reqwest errors `error` holds, itself, through the errors it comes from, and
-/// through those that show a reqwest error's message as their own, reqwest-middleware's, which leave it out of the
-/// errors they come from.
-fn urls_in(error: &(dyn StdError + 'static), urls: &mut Vec<Url>) {
-    if let Some(error) = error.downcast_ref::<reqwest::Error>() {
-        urls.extend(error.url().cloned());
-    }
-
-    match error.downcast_ref::<reqwest_middleware::Error>() {
-        Some(reqwest_middleware::Error::Reqwest(error)) => urls.extend(error.url().cloned()),
-        Some(reqwest_middleware::Error::Middleware(error)) => urls_in(&**error, urls),
-        None => {}
-    }
-
-    if let Some(source) = error.source() {
-        urls_in(source, urls);
-    }
 }

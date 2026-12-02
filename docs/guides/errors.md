@@ -266,9 +266,10 @@ async fn main() -> Result<()> {
 - `response()` is the answer, with that detail, its status and its headers.
 - `headers()` is the answer's headers, such as a `Retry-After` or a rate limit, whatever its body.
 - `body()` is the body as it came: its first 64 KiB.
-- The error's sources show the URL of the call by its origin and its path alone. They never show its credentials, or
-  its query, where a query scheme sends its key. A middleware of another crate may wrap reqwest's error in a type of
-  its own, like reqwest-retry does. That type keeps the whole URL: `client::retry` takes the place of reqwest-retry.
+- The error's sources show each URL by its origin and its path alone, whatever error type wraps it: a middleware's,
+  like reqwest-retry's, included. They never show its credentials, its query, where a query scheme sends its key, or
+  its fragment, and a `Bearer` token shows as `Bearer [redacted]`. The sources are then a copy of the messages, which
+  keeps their text but not their types. An app that wants the query in its logs logs it before it returns the error.
 
 A caller tells a status it expects apart from the others:
 

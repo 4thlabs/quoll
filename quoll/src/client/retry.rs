@@ -12,7 +12,7 @@ use reqwest::{Request, Response};
 use reqwest_middleware::{Middleware, Next};
 
 use super::{Handled, own_route};
-use crate::__private::client::{redacted, strip_urls};
+use crate::__private::client::redacted;
 use crate::{ErrorKind, Route};
 
 /// The wait before the first attempt again is drawn between it and twice it; it doubles after each, up to
@@ -154,17 +154,9 @@ impl Retrying {
             .with_max_times(usize::try_from(self.times).unwrap_or(usize::MAX))
             .build();
         let mut number = 1;
-        let contract = extensions.get::<Route>().is_some();
 
         loop {
-            let mut result = next.clone().run(sent, extensions).await;
-
-            // The error the closure is given shows no key of a query scheme added after `retry`, as the call's own; a
-            // request that did not come from a contract keeps its URL whole, as reqwest gives it.
-            if contract && let Err(error) = &mut result {
-                strip_urls(error);
-            }
-
+            let result = next.clone().run(sent, extensions).await;
             let decision = (self.decide)(&Attempt {
                 route: own_route(&request, extensions),
                 request: &request,
@@ -233,7 +225,8 @@ pub enum Retry {
 
 /// An attempt of a call that [`Retrying::when`] decides on: the request, and what came back.
 ///
-/// Its debug form shows the URL by its origin and its path, as the client's errors do.
+/// Its debug form shows each URL, the request's and the error's, without its credentials, its query and its fragment,
+/// as the client's errors do.
 #[derive(Clone, Copy)]
 pub struct Attempt<'a> {
     route: Option<&'a Route>,
@@ -251,8 +244,17 @@ impl fmt::Debug for Attempt<'_> {
             .field("url", &redacted(self.request.url()))
             .field("number", &self.number)
             .field("status", &self.status())
-            .field("error", &self.error())
+            .field("error", &self.error().map(Scanned))
             .finish_non_exhaustive()
+    }
+}
+
+/// The debug form of an error, each URL in it stripped.
+struct Scanned<'a>(&'a reqwest_middleware::Error);
+
+impl fmt::Debug for Scanned<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&quoll_redact::stripped_text(&format!("{:?}", self.0)))
     }
 }
 
@@ -287,7 +289,8 @@ impl Attempt<'_> {
 
     /// The error of an attempt that got no answer: no connection, a connection cut, a deadline passed, a middleware
     /// after `retry` that failed it, one that turned an answer into an error among them, whose status is not an
-    /// answer's here.
+    /// answer's here. It is as reqwest gives it: its URL keeps its query, where a query scheme sends its key. The
+    /// call's [`quoll::Error`](crate::Error) shows it stripped.
     pub fn error(&self) -> Option<&reqwest_middleware::Error> {
         self.result.as_ref().err()
     }

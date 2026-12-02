@@ -1,22 +1,18 @@
-//! A copy of the messages of an error and of its sources, which shows them with no URL to strip.
+//! A copy of the messages of an error and of its sources, each one stripped.
 
 use std::error::Error as StdError;
 use std::fmt;
 
-/// The messages of an error and of its sources, copied, each URL of a reqwest error stripped: the source of each is
-/// the next. It keeps the text of each message, not its type.
+/// The messages of an error and of its sources, copied: the source of each is the next. It keeps the text of each
+/// message, not its type.
 #[derive(Debug)]
-pub struct Shown {
+pub(crate) struct Shown {
     message: String,
     source: Option<Box<Shown>>,
 }
 
 impl Shown {
     /// The chain of `messages`, the first one shown, each one's source the next.
-    #[cfg_attr(
-        not(feature = "reqwest"),
-        expect(dead_code, reason = "nothing is copied with no URL to strip")
-    )]
     pub(crate) fn chain(messages: Vec<String>) -> Option<Self> {
         messages.into_iter().rev().fold(None, |source, message| {
             Some(Self {

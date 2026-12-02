@@ -42,7 +42,6 @@ cargo doc --workspace --no-deps --all-features                     # the docs, w
 cargo expand -p <crate> --test <test>                              # what the macro writes (cargo install cargo-expand)
 TRYBUILD=overwrite cargo test -p quoll --test compile_fail         # to accept a new or changed error message
 cargo test -p quoll-guides                                         # the Rust blocks of the guides and the README
-cargo test -p quoll-cache --features reqwest                       # the URLs of a load's reqwest errors, stripped
 cargo install --path quoll-cli                                     # `cargo quoll`
 ```
 
@@ -64,12 +63,18 @@ cargo quoll dev                                                    # the notes s
 - `quoll-macros/`: the proc macro behind `quoll::api!`. `quoll` re-exports it, and users never name it.
 - `quoll-cache/`: values kept in memory, `Cache` and its builder, with no dependency on `quoll`. Users depend on it
   from git, at the same tag as `quoll`. `quoll`'s feature `server` depends on it, for `From<quoll_cache::Error>`. Its
-  spec is `docs/cache.md`, whose Rust blocks the guides' crate runs. Its feature `reqwest` strips the URLs of a
-  load's reqwest errors, and its tests of it are `tests/redacted.rs`, which run with `--features reqwest`.
-- `quoll-redact/`: the URLs of reqwest's errors without their credentials, query and fragment. It serves `quoll`
-  and `quoll-cache`, which always depend on it, and users never name it: its API follows theirs. `quoll`'s `client`
-  and `quoll-cache`'s `reqwest` turn its stripping on. With no feature
-  it strips nothing and has no dependency; `reqwest` and `reqwest-middleware` reach those crates' errors.
+  spec is `docs/cache.md`, whose Rust blocks the guides' crate runs. Its tests of a load's error, stripped, are
+  `tests/redacted.rs`.
+- `quoll-redact/`: `Redacted`, the one type of every error from outside that `quoll` and `quoll-cache` keep, and
+  `stripped_text`, the scan it shows its text through. Each URL written in an error's messages loses its credentials,
+  its query and its fragment, and each `Bearer` token is replaced, whatever the error's type. It has no feature and
+  no dependency. It serves `quoll` and `quoll-cache`, which always depend on it, and users never name it: its API
+  follows theirs. Its tests hold the corpus of texts that must not change.
+
+  A new log point that sees an error from outside before it is kept as a `Redacted`, as `client::trace` does, writes
+  its text through `quoll_redact::stripped_text`. A new constructor that keeps one stores a `Redacted`. Review checks
+  it at each new `tracing` call that records an error. quoll's `tests/redaction.rs` runs the family of such errors
+  through every log and every reader: a new row or a new column goes there.
 - `quoll-cli/`: the binary `cargo-quoll`, which runs `cargo quoll gen`, `build` and `dev`. A workspace configures it in
   its `[workspace.metadata.quoll]`, like the notes example does. It does not depend on `quoll`: it runs the contract's
   binary. Its tests run it on a small workspace under `tests/fixture/`, copied for each test. The fixture's server and
@@ -122,9 +127,8 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
 
   - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` and
     `cargo doc --workspace --no-deps`. The last three run once per feature combination of `quoll`: none, `server`,
-    `client` and both, and build and test `quoll-cache` and `quoll-redact` each time. quoll's dev-dependency on
-    `quoll-cache` with `reqwest` turns on `quoll-redact`'s features in those rows, so four more rows run
-    `quoll-redact` and `quoll-cache` alone, with no feature and with `reqwest`. They leave the guides out, with
+    `client` and both, and build and test `quoll-cache` and `quoll-redact` each time. Two more rows run
+    `quoll-redact` and `quoll-cache` alone, outside the unification of features. They leave the guides out, with
     `--exclude quoll-guides`. The guides turn on `quoll`'s features, and cargo would unify them into the whole
     build. So a local `cargo test --workspace` builds `quoll` with both features.
   - The same three for the guides, with `--package quoll-guides`.

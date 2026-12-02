@@ -65,13 +65,16 @@ pub type Result<T, E = Problem> = std::result::Result<T, Error<E>>;
 ///
 /// Every error has a [kind](Error::kind), an [`ErrorKind`]: [`ErrorKind::Status`] of its status, or what went wrong
 /// in a call that got no answer to read, which has no status: a connection refused is [`ErrorKind::Connect`], an
-/// answer that is not the route's result [`ErrorKind::Decode`]. Its sources show the URL of the call by its origin and
-/// its path alone, without its credentials and its query, where a query scheme sends its key: the errors of reqwest
-/// and of reqwest-middleware, as the client and its middleware give them, are stripped. A reqwest error that a
-/// middleware of the application's, or of another crate, wraps in an error type of its own, as reqwest-retry's
-/// `RetryError`, is out of reach, in the error and in the span of [`client::trace`]: the middleware strips it, with
-/// `reqwest::Error::without_url`, or [`client::retry`] takes the place of reqwest-retry's. Such an error is of the kind
+/// answer that is not the route's result [`ErrorKind::Decode`]. Such an error of a middleware is of the kind
 /// [`ErrorKind::Middleware`], its cause among its sources.
+///
+/// Every error from outside that an error keeps, the cause of a call, of [`Error::internal`] or of a cached value,
+/// shows each URL written in its text without its credentials, its query, where a query scheme sends its key, and its
+/// fragment, and each `Bearer` token as `Bearer [redacted]`: in its sources, their `Debug`, the server's log of it and
+/// the span of [`client::trace`]. Its sources are then a copy of the messages, which keeps their text but not their
+/// types. That holds whatever the type that wraps the error: a middleware's, as reqwest-retry's `RetryError`, anyhow or
+/// eyre. An app that wants the query in its logs logs it itself, before it returns the error. A secret written in the
+/// text outside a URL, other than a `Bearer` token, stays as it is: the app keeps it out of its errors.
 ///
 #[cfg_attr(feature = "client", doc = "[`client::trace`]: crate::client::trace")]
 #[cfg_attr(feature = "client", doc = "[`client::retry`]: crate::client::retry")]
@@ -112,7 +115,7 @@ pub(crate) enum Repr<E> {
     /// could not be loaded.
     Internal {
         status: StatusCode,
-        source: Arc<dyn StdError + Send + Sync>,
+        source: Arc<quoll_redact::Redacted>,
     },
     /// What another API answered: its status, the answer with its detail when the body is an `E`, its body as it
     /// came, none for an error a fake builds, and its message, which the detail gives. A handler returning it answers
@@ -129,7 +132,7 @@ pub(crate) enum Repr<E> {
     Failed {
         kind: ErrorKind,
         message: String,
-        source: Option<Arc<dyn StdError + Send + Sync>>,
+        source: Option<Arc<quoll_redact::Redacted>>,
     },
 }
 
@@ -164,12 +167,11 @@ impl Error {
     /// A 500 for a failure of the server's own. The server logs `error` through `tracing` and never sends it: the
     /// caller sees the status alone.
     ///
-    /// With the `client` feature, or quoll-cache's `reqwest` in the same build, the URL of each reqwest error in
-    /// `error` keeps its origin and its path alone, as the client's own errors do: the log shows no credentials and no query, where a query scheme sends its key, and
-    /// no fragment. A reqwest error given as `error`, alone or as the error of a reqwest-middleware chain, is stripped
-    /// in place and keeps its type. One among the sources of an error type of the application's own is behind `&`:
-    /// the logged error is then a copy of the messages of `error` and of its sources, which keeps their text, not
-    /// their types. quoll-cache strips the errors of its loads by the same rule.
+    /// Each URL written in `error` or in its sources keeps its scheme, its host, its port and its path alone, as the
+    /// client's own errors do, whatever their types: the log shows no credentials, no query, where a query scheme
+    /// sends its key, and no fragment, and no `Bearer` token. The logged error is then a copy of the messages of
+    /// `error` and of its sources, which keeps their text, not their types. quoll-cache keeps the errors of its loads
+    /// by the same rule.
     ///
     /// ```
     /// use quoll::Error;
@@ -179,25 +181,14 @@ impl Error {
     /// assert_eq!(error.unwrap_err().status(), Some(http::StatusCode::INTERNAL_SERVER_ERROR));
     /// ```
     pub fn internal(error: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
-        let mut error = error.into();
-
-        // quoll-redact strips what the build's features reach: quoll's `client` turns them on, and so does
-        // quoll-cache's `reqwest` in a server without `client`.
-        quoll_redact::strip_urls(&mut *error);
-
-        let error: Box<dyn StdError + Send + Sync> = match quoll_redact::shown(&*error) {
-            Some(shown) => Box::new(shown),
-            None => error,
-        };
-
-        Self::internal_of(StatusCode::INTERNAL_SERVER_ERROR, error)
+        Self::internal_of(StatusCode::INTERNAL_SERVER_ERROR, error.into())
     }
 
     /// A failure of the server's own, answered `status` alone: the server logs `error` and never sends it.
     pub(crate) fn internal_of(status: StatusCode, error: Box<dyn StdError + Send + Sync>) -> Self {
         Self::of(Repr::Internal {
             status,
-            source: Arc::from(error),
+            source: Arc::new(quoll_redact::Redacted::new(error)),
         })
     }
 
@@ -305,7 +296,7 @@ impl<E> Error<E> {
         Self::of(Repr::Failed {
             kind,
             message: message.into(),
-            source: source.map(Arc::from),
+            source: source.map(|source| Arc::new(quoll_redact::Redacted::new(source))),
         })
     }
 
@@ -745,7 +736,7 @@ impl<E: fmt::Debug> StdError for Error<E> {
             | Repr::Failed {
                 source: Some(source),
                 ..
-            } => Some(&**source),
+            } => Some(source.as_error()),
             Repr::Problem { .. } | Repr::Upstream { .. } | Repr::Failed { source: None, .. } => {
                 None
             }

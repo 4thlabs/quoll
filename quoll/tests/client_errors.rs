@@ -162,6 +162,8 @@ async fn a_failure_tried_again_shows_no_key() {
     assert_shows_no_key(&error, "/api/keyed");
 }
 
+/// The closure is given the error as reqwest gives it, its URL whole: the app's own code reads it. What quoll shows of
+/// it, the attempt's debug form and the call's error, shows no key.
 #[tokio::test]
 async fn an_attempt_retry_decides_on_shows_no_key() {
     let url = dead_url().await;
@@ -175,7 +177,7 @@ async fn an_attempt_retry_decides_on_shows_no_key() {
             shown
                 .lock()
                 .expect("no test panics while holding it")
-                .push(format!("{error}\n{error:?}\n{attempt:?}"));
+                .push(format!("{error}\n{attempt:?}"));
             attempt.transient()
         })
     };
@@ -188,8 +190,11 @@ async fn an_attempt_retry_decides_on_shows_no_key() {
 
     assert_eq!(shown.len(), 2);
     for shown in shown.iter() {
-        assert!(!shown.contains(KEY), "{shown}");
-        assert!(shown.contains("/api/keyed"), "{shown}");
+        let (raw, attempt) = shown.split_once('\n').expect("the error, then the attempt");
+
+        assert!(raw.contains(KEY), "the error as reqwest gives it: {raw}");
+        assert!(!attempt.contains(KEY), "{attempt}");
+        assert!(attempt.contains("/api/keyed"), "{attempt}");
     }
 }
 

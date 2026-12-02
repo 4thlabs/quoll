@@ -1,8 +1,6 @@
-//! With the feature `reqwest`, the URL of a load's reqwest error shows without its query wherever the error goes: in
-//! the `WARN` of a failure no reader waits for, through another cache, and to its reader. The tests are alone in their
+//! The URL of a load's error shows without its query wherever the error goes: in the `WARN` of a failure no reader
+//! waits for, through another cache, and to its reader, whatever the error's type. The tests are alone in their
 //! binary, each with its subscriber, as in `warn.rs`.
-
-#![cfg(feature = "reqwest")]
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -189,12 +187,40 @@ async fn a_reader_gets_the_error_stripped() {
     assert!(text.contains("http://127.0.0.1:1/today"), "{text}");
     assert!(!text.contains("s3cret"), "{text}");
 
+    let debug = format!("{error:?}");
+
+    assert!(!debug.contains("s3cret"), "{debug}");
+
+    // The loader's error as it gave it, for the app's own code.
     let reqwest = error
         .downcast_ref::<reqwest::Error>()
         .expect("its type kept");
 
-    assert_eq!(
-        reqwest.url().map(reqwest::Url::as_str),
-        Some("http://127.0.0.1:1/today")
-    );
+    assert_eq!(reqwest.url().map(reqwest::Url::as_str), Some(URL));
+}
+
+async fn fetched_anyhow() -> anyhow::Result<String> {
+    Ok(reqwest::get(URL).await?.text().await?)
+}
+
+#[tokio::test]
+async fn a_reqwest_error_in_anyhow_is_stripped() {
+    let ended = Ended::default();
+    let cache: Cache<String> =
+        Cache::builder()
+            .source(&ended)
+            .build(|ended: Ended, _| async move {
+                let got = fetched_anyhow().await;
+
+                ended.send_modify(|count| *count += 1);
+                got
+            });
+
+    stripped("anyhow, warn", &warned(&cache, &ended).await);
+
+    let error = cache.get().await.unwrap_err();
+    let text = format!("{error} {error:?}");
+
+    assert!(text.contains("http://127.0.0.1:1/today"), "{text}");
+    assert!(!text.contains("s3cret"), "the reader's error: {text}");
 }
