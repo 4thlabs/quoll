@@ -76,6 +76,15 @@ impl<V> Clone for Told<V> {
     }
 }
 
+impl<V> Drop for Told<V> {
+    fn drop(&mut self) {
+        // The value and the error may each be the last of their `Arc`s, wherever a state is dropped: each `Drop` of the
+        // user's caught on its own, as two panics at once would abort.
+        crate::worker::dropped(self.kept.take());
+        crate::worker::dropped(self.failure.take());
+    }
+}
+
 /// Waits for the load of `done` to end, and gives what it gave.
 pub(crate) async fn outcome<V: Clone>(mut done: Done<V>) -> Result<V, Error> {
     let ended = match done.wait_for(Option::is_some).await {
@@ -773,12 +782,14 @@ impl<K, V> Table<K, V> {
 
     /// Clears the worker `worker` of `key`, dropped before its end: by its runtime, which stops, or by a panic. The key
     /// keeps its value, its window and its warm policy, and its next call starts a worker. The load it ran and the
-    /// load asked for end with it: they are given back, to be dropped out of the lock.
+    /// load asked for end with it: they are given back, to be dropped out of the lock. When its runtime `stopped`,
+    /// and not by a panic, the followers that wait are woken, to give the key a worker on their own runtime.
     pub(crate) fn forget(
         &mut self,
         hash: u64,
         key: &Arc<K>,
         worker: u64,
+        stopped: bool,
         dropped: &mut Vec<Removed<K, V>>,
     ) -> Option<Ends<V>> {
         let at = self.own(hash, key, worker)?;
@@ -795,7 +806,7 @@ impl<K, V> Table<K, V> {
 
         // A follower that waits wakes and calls the key, which gives it a worker on the follower's runtime: its warm
         // reloads go on with no other call.
-        if let Some(told) = &entry.told {
+        if stopped && let Some(told) = &entry.told {
             told.send_modify(|_| ());
         }
 

@@ -256,6 +256,10 @@ where
         if let Some(spawn) = spawn {
             spawn.spawn();
         }
+
+        // The last cache dropped meanwhile leaves this `Arc` the last one: the user's loader, expiry and values are
+        // dropped with it, their `Drop` caught.
+        worker::dropped(inner);
     }
 }
 
@@ -269,7 +273,16 @@ impl<K, V> Drop for Follower<K, V> {
             let mut removed = Vec::new();
             let taken = inner.lock().unfollow(self.hash, &key, &mut removed);
 
-            worker::dropped((taken, removed));
+            // Each part on its own, as two panics at once would abort. The last cache dropped meanwhile leaves this
+            // `Arc` the last one, dropped with its `Drop` caught.
+            if let Some((told, (kept, failure))) = taken {
+                worker::dropped(told);
+                worker::dropped(kept);
+                worker::dropped(failure);
+            }
+
+            worker::dropped(removed);
+            worker::dropped(inner);
         }
 
         // The last `Arc` of a key removed from its table may be this one.

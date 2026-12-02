@@ -130,15 +130,20 @@ impl<V: Clone> Changes<V> {
     }
 
     /// What `state` tells this follower, from what it gave last: nothing when it gave that state already.
-    fn tell(&mut self, state: Told<V>) -> Option<Result<V, Error>> {
-        let Told { kept, failure } = state;
+    fn tell(&mut self, mut state: Told<V>) -> Option<Result<V, Error>> {
+        let (kept, failure) = (state.kept.take(), state.failure.take());
 
         if let Some(error) = failure {
             if matches!(self.seen, Seen::Failure) {
+                // Once a load replaced them, these clones may be the last: each `Drop` of the user's caught on its own,
+                // as two panics at once would abort.
+                dropped(kept);
+                dropped(error);
                 return None;
             }
 
-            dropped((mem::replace(&mut self.seen, Seen::Failure), kept));
+            dropped(mem::replace(&mut self.seen, Seen::Failure));
+            dropped(kept);
             return Some(Err(error));
         }
 
@@ -170,16 +175,80 @@ fn differ<V>(same: fn(&V, &V) -> bool, before: &V, after: &V) -> bool {
 impl<V> Drop for Changes<V> {
     fn drop(&mut self) {
         // The value it gave last, and the state the channel holds once its entry is gone, may hold the last of their
-        // `Arc`s: the user's `Drop`, caught.
-        dropped((
-            self.told.take(),
-            mem::replace(&mut self.seen, Seen::Nothing),
-        ));
+        // `Arc`s: each `Drop` of the user's caught on its own.
+        dropped(self.told.take());
+        dropped(mem::replace(&mut self.seen, Seen::Nothing));
     }
 }
 
 impl<V> fmt::Debug for Changes<V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Changes").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::*;
+    use crate::Policy;
+
+    /// A key that does nothing when it is called.
+    struct Nowhere;
+
+    impl Followed for Nowhere {
+        fn call(&self) {}
+    }
+
+    /// Panics as it is dropped, once `breaks` is set.
+    #[derive(Debug, Clone)]
+    struct Fragile(Arc<AtomicBool>);
+
+    impl Drop for Fragile {
+        fn drop(&mut self) {
+            assert!(!self.0.swap(false, Ordering::SeqCst), "the Drop panicked");
+        }
+    }
+
+    impl fmt::Display for Fragile {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("fragile")
+        }
+    }
+
+    impl std::error::Error for Fragile {}
+
+    #[test]
+    fn a_failure_told_already_drops_the_last_clones_of_the_state_with_their_panic_caught() {
+        let (value, error) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (_sender, receiver) = watch::channel(Told {
+            kept: None,
+            failure: None,
+        });
+        let mut changes = Changes::new(receiver, Box::new(Nowhere), |_: &Fragile, _| true);
+
+        changes.seen = Seen::Failure;
+        // The only clones of the state: a load replaced it in the channel meanwhile.
+        let state = Told {
+            kept: Some(Arc::new(Kept::new(
+                Fragile(Arc::clone(&value)),
+                Instant::now(),
+                Policy::fresh(Duration::from_secs(60)),
+            ))),
+            failure: Some(Error::failed(Box::new(Fragile(Arc::clone(&error))))),
+        };
+
+        value.store(true, Ordering::SeqCst);
+        error.store(true, Ordering::SeqCst);
+        assert!(changes.tell(state).is_none(), "told already");
+        assert!(!value.load(Ordering::SeqCst), "the value dropped");
+        assert!(!error.load(Ordering::SeqCst), "the error dropped");
     }
 }
