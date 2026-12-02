@@ -9,7 +9,7 @@ use std::time::Duration;
 ///   background, unless the last load failed less than its wait ago. Past both, the value is expired: a read waits
 ///   for a new load.
 /// - [`.warm()`](Policy::warm): the value is reloaded with no reader at 9/10 of `fresh` after each load ends, from
-///   its first load on.
+///   its first load on, and never sooner than 100 ms after it.
 /// - [`.retry(first)`](Policy::retry): after a failed load, a load with no reader, a stale read's or a warm one, waits
 ///   `first`, doubled at each failure in a row, up to `fresh`, or `first` when `fresh` is shorter. 2 s by default.
 ///
@@ -71,9 +71,9 @@ impl Policy {
     /// tenth of `fresh` is the reload's budget: a load that ends within it leaves no reader waiting, with or without a
     /// `stale`. After a failed load, the reload waits as [`retry`](Policy::retry) says.
     ///
-    /// A reload never starts sooner than 1 s after the load before it ends, after a success as after a failure, so that
-    /// a tiny `fresh` does not reload in a loop. A value fresh for less than about 1.1 s is then expired for a while
-    /// before its reload, and a read in that time waits for a load.
+    /// A reload never starts sooner than 100 ms after the load before it ends, after a success as after a failure, so
+    /// that a tiny `fresh` does not reload in a loop: 10 times a second at most. A value fresh for less than about
+    /// 112 ms is then expired for a while before its reload, and a read in that time waits for a load.
     ///
     /// A `fresh` of zero has no time to reload ahead in: `warm` then changes nothing. A reload that would wait 100
     /// years or more never starts.
@@ -86,14 +86,15 @@ impl Policy {
     }
 
     /// After a failed load, a load with no reader waits `first`, doubled at each failure in a row, up to `fresh`, or
-    /// `first` when `fresh` is shorter. A
-    /// stale read meanwhile gets the stale value and starts nothing, and a warm reload starts at the end of the wait.
-    /// A read with no usable value, a [`refresh`](crate::Cache::refresh) and the end of a
+    /// `first` when `fresh` is shorter. A stale read meanwhile gets the stale value and starts nothing. A warm reload
+    /// starts at the end of the wait, and never sooner than 100 ms after the failed load, as after a success. A read with
+    /// no usable value, a [`refresh`](crate::Cache::refresh) and the end of a
     /// [`refresh_after`](crate::Cache::refresh_after) window load at once. A success, an invalidation or an eviction
     /// ends the wait. 2 s by default.
     ///
     /// A `first` above `fresh` is kept. `Duration::ZERO` tries again at the next read. A warm reload then still waits
-    /// 9/10 of `fresh`, so that it does not loop on a source that fails. A wait of 100 years or more never ends.
+    /// 9/10 of `fresh`, and 100 ms at least, so that it does not loop on a source that fails. A wait of 100 years or more
+    /// never ends.
     ///
     /// ```
     /// use std::time::Duration;

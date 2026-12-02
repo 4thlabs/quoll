@@ -5,8 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 
 /// Why a load gave no value: the loader's own error, a panic, its load dropped before its end, with its runtime, its
-/// cache, or its key evicted while it waited for a runtime, or no Tokio runtime to start it in. Every reader of that
-/// load gets a clone of it.
+/// cache, or its key evicted while it waited for a runtime, or no Tokio runtime to start it in. Every reader of a load
+/// gets a clone of its error. A read that found no runtime started no load, and gets an error of its own.
 ///
 /// It shows as the loader's error, keeps its [`source`](StdError::source), and gives it back by
 /// [`downcast_ref`](Error::downcast_ref).

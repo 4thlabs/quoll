@@ -33,7 +33,7 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.12.0" }
 - **The `Display` of an internal error shows its status**: `internal error (500)`, or `internal error (502)` for a
   cached value's load ([#156](https://github.com/4thlabs/quoll/issues/156)).
 - **`quoll-cache` never panics on what a caller does**: `max_capacity(0)` keeps nothing, a zero `fresh` is not warm,
-  a warm reload waits 1 s at least, `get` with no runtime is an `Error` ([#161](https://github.com/4thlabs/quoll/issues/161)).
+  a warm reload waits 100 ms at least, `get` with no runtime is an `Error` ([#161](https://github.com/4thlabs/quoll/issues/161)).
 
 ## [0.12.0] - 2026-11-26
 

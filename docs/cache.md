@@ -110,11 +110,12 @@ A `Policy` says how long a value is used once it is loaded.
 - **`.warm()`**: the value is reloaded with no reader at 9/10 of `fresh` after each load ends, from its first load on.
   The last tenth of `fresh` is the reload's budget: a reload that ends within it leaves no reader waiting, with or
   without a `stale`. A value fresh for a minute, whose load takes a second, starts its reload 54 s after each load
-  ends, and no read waits. A reload never starts sooner than 1 s after the load before it ends, after a success as
-  after a failure, so that a tiny `fresh` does not reload in a loop. A value fresh for less than about 1.1 s is then
-  expired for a while before its reload, and a read in that time waits for a load.
+  ends, and no read waits. A reload never starts sooner than 100 ms after the load before it ends, after a success
+  as after a failure, so that a tiny `fresh` does not reload in a loop: 10 times a second at most. A value fresh for
+  less than about 112 ms is then expired for a while before its reload, and a read in that time waits for a load.
 - **`.retry(first)`**: after a failed load, the next load with no reader waits `first`, doubled at each failure in a
-  row, up to `fresh`, or `first` when `fresh` is shorter. 2 s by default (see [Errors and panics](#errors-and-panics)).
+  row, up to `fresh`, or `first` when `fresh` is shorter. A warm reload also waits 100 ms at least. 2 s by default (see
+  [Errors and panics](#errors-and-panics)).
   Changed on 2026-12-02: the wait stopped at `fresh` even below `first`, which made a `fresh` of zero load at every
   read and cut a `first` above `fresh`.
 - A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
@@ -378,13 +379,15 @@ fn main() {
 - A reload that fails leaves the value it would have replaced, while that value is stale.
 - After a failed load, a load with no reader waits: 2 s, doubled at each failure in a row, up to `fresh`, or 2 s when
   `fresh` is shorter. A stale read meanwhile gets the stale value and starts nothing. A warm reload starts at the end
-  of the wait. Against a source that fails at once, a value read a thousand times a second is loaded 5 times in the
-  first minute, then once per `fresh`. Fresh for no time and stale for an hour, it is loaded 30 times a minute.
+  of the wait, and never sooner than 100 ms after the failed load, as after a success. Against a source that fails at
+  once, a value read a thousand times a second is loaded 5 times in the first minute, then once per `fresh`. Fresh for
+  no time and stale for an hour, it is loaded 30 times a minute.
 - A read with no usable value, a `refresh`, awaited or not, and the end of a `refresh_after` window load at once,
   whatever the wait. A success ends the wait, and so does an invalidation or an eviction. `changes()` sees nothing of
   a failure.
 - `Policy::retry(first)` sets the first wait. A `first` above `fresh` is kept. `Duration::ZERO` tries again at the
-  next read, and a warm reload still waits 9/10 of `fresh`, so that it never loops on a source that fails.
+  next read, and a warm reload still waits 9/10 of `fresh`, and 100 ms at least, so that it never loops on a source
+  that fails.
 - A failure that no reader waits for is logged at `WARN`, through `tracing`, with its sources: a stale reload, a warm
   one, or a refresh nobody awaits. The field `retry_in` gives when the cache loads the value again on its own: its
   warm reload, the end of a `refresh_after` window, or a refresh asked while the load ran, which loads at once
