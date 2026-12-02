@@ -112,13 +112,8 @@ url = { version = "2", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]
-# The errors an app's load or handler returns, as it writes them with `?`: anyhow, eyre and thiserror, and a reqwest
-# that is not quoll's.
+# An error a load returns with `?`, whose logs the tests read through `log::Scrubbed`.
 anyhow = "1"
-async-trait = "0.1"
-eyre = "0.6"
-reqwest012 = { package = "reqwest", version = "0.12", default-features = false }
-thiserror = "2"
 # Validates the OpenAPI documents of the tests against the official schema of OpenAPI 3.1.
 jsonschema = { version = "0.61", default-features = false }
 schemars = "1"

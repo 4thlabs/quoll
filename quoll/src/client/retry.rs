@@ -280,7 +280,8 @@ impl Attempt<'_> {
     /// The error of an attempt that got no answer: no connection, a connection cut, a deadline passed, a middleware
     /// after `retry` that failed it, one that turned an answer into an error among them, whose status is not an
     /// answer's here. It is as reqwest gives it, without the key of a query scheme: [`key`](super::key) takes it
-    /// back out on the way up, as `retry` comes before it.
+    /// back out on the way up, as `retry` comes before it. A middleware between `retry` and `key` that wraps the error
+    /// in a type of its own, as reqwest-retry's `RetryError`, keeps the key, out of `key`'s reach.
     pub fn error(&self) -> Option<&reqwest_middleware::Error> {
         self.result.as_ref().err()
     }

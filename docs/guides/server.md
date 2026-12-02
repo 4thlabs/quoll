@@ -578,8 +578,8 @@ action back when the server returns.
 ## Logs
 
 quoll logs through `tracing`. The errors it logs are fields, with their sources, as they were returned: a 500's cause,
-a cached value's failure, a client's call. A key that `client::key` adds is never in them, because each scheme keeps
-its own secret out. Any other secret written in a log is the writer's to take out: a password in a DSN, a token in
+a cached value's failure, a client's call. A key that `client::key` adds is not in them, because each scheme keeps
+its own secret out, unless a middleware after `key` wraps the error in a type of its own. Any other secret written in a log is the writer's to take out: a password in a DSN, a token in
 another API's text, a key in the app's own URL.
 
 `quoll::log::Scrubbed` is that writer. The app gives it to its subscriber, as in the example above:
@@ -603,11 +603,15 @@ tracing_subscriber::fmt()
   it, the token goes when it follows a `:` or a `=`, holds a digit or one of `-._~+/=`, or is 16 characters long or
   more. So `the bearer of the token` stays as it is.
 
-The app adds its own keys with `Scrubbed::with_keys`:
+The app adds its own keys with `Scrubbed::with_keys`, which takes them by value, such as names read from its config.
+The writer keeps them once, and `to` makes the writer of each event, which shares them:
 
 ```rust
+let keys = vec![String::from("session_id")];
+let scrubbed = quoll::log::Scrubbed::with_keys(std::io::sink(), keys);
+
 tracing_subscriber::fmt()
-    .with_writer(|| quoll::log::Scrubbed::with_keys(std::io::stdout(), &["session_id"]))
+    .with_writer(move || scrubbed.to(std::io::stdout()))
     .init();
 ```
 
@@ -618,7 +622,9 @@ As with every framework, what does not go through the writer is the app's to kee
 - The `Debug` of a `url::Url` field writes the URL's parts as fields, with no `://`, so the writer does not read it as
   a URL. Log a URL with `%url`, its `Display`.
 - What is written elsewhere: `eprintln!`, the app's own response bodies, and another layer, such as an OpenTelemetry
-  or a Sentry exporter. Their own pipelines redact, like the OpenTelemetry Collector's `redaction` processor.
+  or a Sentry exporter. Their own pipelines redact, like the OpenTelemetry Collector's `redaction` processor. The span
+  of `client::trace` records a failure's messages in `error.message` and `error.cause_chain` as they came, and an
+  exporter sends them past the writer.
 - A panic, which the default hook writes to stderr. quoll installs no hook. A hook of the app's own sends panics
   through `tracing`, and so through the writer:
 

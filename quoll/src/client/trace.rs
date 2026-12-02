@@ -23,9 +23,15 @@ use crate::{ErrorKind, Route};
 /// The span records the status of the answer, or the error of a call that got none, and the
 /// [kind](crate::ErrorKind) of a failure in `error.type`, as OpenTelemetry's conventions name it: the code of an
 /// error status, `404`, or `connect`, `timeout`... A reqwest error of a status that a middleware fails the call with
-/// is `middleware`, with no status code: nothing says which client's answer it was. The error's message, which reqwest
-/// writes with the URL, holds no key of a query scheme: [`key`](super::key) takes it back out. Added first, it is one
-/// span around the whole call, its attempts and its redirects.
+/// is `middleware`, with no status code: nothing says which client's answer it was. Added first, it is one span around
+/// the whole call, its attempts and its redirects.
+///
+/// A failure's message and the messages of its sources are recorded as they came, in `error.message` and
+/// `error.cause_chain`. They hold no key of a query scheme: [`key`](super::key) takes it back out, unless a middleware
+/// after `key` wraps the reqwest error in a type of its own. Any other secret in them, the app's own key in a URL, is
+/// taken out of the logs by [`log::Scrubbed`](crate::log::Scrubbed), which the fmt layer writes through. A layer that
+/// exports the span, an OpenTelemetry exporter among them, sends the fields past it: what it exports is the app's to
+/// redact, in its pipeline.
 ///
 /// ```no_run
 /// # use quoll::client;
@@ -93,8 +99,7 @@ impl ReqwestOtelSpanBackend for Operation {
     }
 }
 
-/// The message of `error`, and the messages of it and of each error it comes from joined with `: `. The key of a query
-/// scheme is not in them: [`key`](super::key), after `trace`, takes it back out on the way up.
+/// The message of `error`, and the messages of it and of each error it comes from joined with `: `, as they came.
 fn messages(error: &reqwest_middleware::Error) -> (String, String) {
     let mut chain = Vec::new();
     let mut current: Option<&(dyn StdError + 'static)> = Some(error);

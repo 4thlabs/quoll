@@ -268,7 +268,8 @@ async fn main() -> Result<()> {
 - `body()` is the body as it came: its first 64 KiB.
 - The error's sources are the errors of the call, of reqwest and of its middleware, as they came: a caller downcasts
   them. The key of a query scheme is not in them, because `client::key` takes it back out on the way up. The route's
-  own pairs stay.
+  own pairs stay. A middleware placed after `key` that wraps the reqwest error in a type of its own, such as reqwest-retry's
+  `RetryError`, is out of its reach and keeps the key: give such a middleware before `key`.
 - An error of the server's, `Error::internal(cause)` or a cached value that could not be loaded, keeps its cause as
   it was given: `error.source()` is that cause. The server logs it with its sources. `quoll::log::Scrubbed`, the
   writer of the app's subscriber, takes the credentials, sensitive query values and `Bearer` tokens out of that log:

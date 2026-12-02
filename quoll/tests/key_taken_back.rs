@@ -403,3 +403,69 @@ async fn an_internal_error_keeps_the_reqwest_error_it_was_given() {
 
     assert_eq!(given.url().map(reqwest::Url::as_str), Some(url.as_str()));
 }
+
+/// A reqwest error in a type of the middleware's own, as reqwest-retry's `RetryError` holds it.
+#[derive(Debug)]
+struct Wrapped(reqwest::Error);
+
+impl std::fmt::Display for Wrapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl StdError for Wrapped {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.0.source()
+    }
+}
+
+/// A middleware that fails each call with the reqwest error of the rest of the chain in a type of its own.
+fn wrapping() -> impl Middleware {
+    middleware(|request, extensions, next| {
+        Box::pin(async move {
+            next.run(request, extensions)
+                .await
+                .map_err(|error| match error {
+                    reqwest_middleware::Error::Reqwest(error) => {
+                        reqwest_middleware::Error::middleware(Wrapped(error))
+                    }
+                    error => error,
+                })
+        })
+    })
+}
+
+/// The call of the route with the query key, `wrapping` before or after `key`: the call's error.
+async fn wrapped_call(before_key: bool) -> quoll::Error {
+    let mut http = ClientBuilder::new(reqwest::Client::new());
+
+    if before_key {
+        http = http
+            .with(wrapping())
+            .with(quoll::client::key::<Key>(SECRET));
+    } else {
+        http = http
+            .with(quoll::client::key::<Key>(SECRET))
+            .with(wrapping());
+    }
+
+    Sky::client_with(http.build(), REFUSED)
+        .expect("the url is the api's")
+        .forecasts()
+        .today(2)
+        .await
+        .expect_err("the call fails")
+}
+
+/// The limit of `key`: a middleware after it that wraps the reqwest error in its own type keeps the key, out of its
+/// reach. Given before `key`, the same middleware sees the error without it.
+#[tokio::test]
+async fn a_middleware_after_key_that_wraps_the_error_in_its_own_type_keeps_the_key() {
+    let after = shown(&wrapped_call(false).await);
+    let before = shown(&wrapped_call(true).await);
+
+    assert!(after.contains(SECRET), "out of key's reach: {after}");
+    assert!(!before.contains(SECRET), "{before}");
+    assert!(before.contains("page=2"), "{before}");
+}

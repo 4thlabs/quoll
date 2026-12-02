@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use crate::text::scrubbed;
 
@@ -30,27 +31,56 @@ use crate::text::scrubbed;
 /// The sensitive keys are compared in any case: `access_token`, `api_key`, `api-key`, `apikey`, `auth`,
 /// `awsaccesskeyid`, `client_secret`, `id_token`, `key`, `passwd`, `password`, `pwd`, `refresh_token`, `secret`, `sig`,
 /// `signature`, `token`, `x-amz-credential`, `x-amz-security-token`, `x-amz-signature`, `x-goog-credential` and
-/// `x-goog-signature`. [`with_keys`](Scrubbed::with_keys) adds the app's own. Every other pair of a query stays, so
-/// that a log still says what was asked.
+/// `x-goog-signature`. [`with_keys`](Scrubbed::with_keys) adds the app's own, from its config as well, kept once and
+/// shared by each writer [`to`](Scrubbed::to) makes:
+///
+/// ```
+/// # use std::io::Write;
+/// # use quoll_redact::Scrubbed;
+/// let keys = Scrubbed::with_keys(std::io::sink(), ["session_id".to_owned()]);
+/// // For each event, a writer that shares the keys: `.with_writer(move || keys.to(std::io::stdout()))`.
+/// let mut log = keys.to(Vec::new());
+///
+/// log.write_all(b"https://x.example/p?session_id=abc&page=2")?;
+/// assert_eq!(log.into_inner(), b"https://x.example/p?session_id=REDACTED&page=2");
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// Every other pair of a query stays, so that a log still says what was asked.
 ///
 /// The `Debug` of a `url::Url` writes its parts as fields, with no `://`, and the scan does not read it as a URL: log
 /// a URL with its `Display`.
 #[derive(Debug, Clone)]
 pub struct Scrubbed<W> {
     inner: W,
-    keys: &'static [&'static str],
+    /// The app's own keys, shared by the writers made from one another; `None` for the default keys alone, so that a
+    /// writer made for each event allocates nothing.
+    keys: Option<Arc<[String]>>,
 }
 
 impl<W: Write> Scrubbed<W> {
     /// Scrubs what is written to `inner`.
     pub fn new(inner: W) -> Self {
-        Self::with_keys(inner, &[])
+        Self { inner, keys: None }
     }
 
     /// Scrubs what is written to `inner`, the values of `keys` masked too: the names of the app's own query keys that
     /// hold a secret, compared in any case.
-    pub fn with_keys(inner: W, keys: &'static [&'static str]) -> Self {
-        Self { inner, keys }
+    pub fn with_keys(inner: W, keys: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let keys: Arc<[String]> = keys.into_iter().map(Into::into).collect();
+
+        Self {
+            inner,
+            keys: Some(keys),
+        }
+    }
+
+    /// A writer to `inner` that masks the same keys, which it shares: the one a subscriber makes for each event.
+    pub fn to<V: Write>(&self, inner: V) -> Scrubbed<V> {
+        Scrubbed {
+            inner,
+            keys: self.keys.clone(),
+        }
     }
 
     /// The writer the scrubbed text goes to.
@@ -65,8 +95,14 @@ impl<W: Write> Write for Scrubbed<W> {
     /// character replaced.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let text = String::from_utf8_lossy(bytes);
+        let keys: Vec<&str> = self
+            .keys
+            .iter()
+            .flat_map(|keys| keys.iter())
+            .map(String::as_str)
+            .collect();
 
-        match scrubbed(&text, self.keys) {
+        match scrubbed(&text, &keys) {
             Cow::Borrowed(_) => self.inner.write_all(bytes)?,
             Cow::Owned(scrubbed) => self.inner.write_all(scrubbed.as_bytes())?,
         }
@@ -221,7 +257,10 @@ mod tests {
 
     #[test]
     fn the_keys_of_the_app_are_masked() {
-        let mut writer = Scrubbed::with_keys(Vec::new(), &["session"]);
+        // Read from a config at run time: owned, with no leak.
+        let configured = vec![String::from("session")];
+        let keys = Scrubbed::with_keys(Vec::new(), configured);
+        let mut writer = keys.to(Vec::new());
 
         writer
             .write_all(b"https://x.example/p?session=s&page=2")
