@@ -1219,7 +1219,7 @@ impl Clone for Fragile {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_key_whose_clone_panics_leaves_its_key_working() {
+async fn a_refresh_clones_no_key_for_its_worker() {
     let source = Source::new(Duration::ZERO);
     let cache: Cache<u64, Fragile> = Cache::builder()
         .source(&source)
@@ -1235,7 +1235,8 @@ async fn a_key_whose_clone_panics_leaves_its_key_working() {
     let refreshed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cache.refresh(key)));
 
     FRAGILE.store(false, Ordering::SeqCst);
-    assert!(refreshed.is_err(), "the clone for its worker panicked");
+    // The worker shares the key the table stores: only its load clones it.
+    assert!(refreshed.is_ok(), "no clone for its worker");
 
     let again = timeout(SECOND, cache.refresh(Fragile(1))).await;
 
@@ -1509,7 +1510,7 @@ impl Clone for Brittle {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_invalidation_that_panics_leaves_no_key_without_its_worker() {
+async fn an_invalidation_clones_no_key_and_keeps_the_loads_asked_for() {
     let source = Source::new(Duration::ZERO);
     let cache: Cache<u64, Brittle> = Cache::builder()
         .source(&source)
@@ -1520,19 +1521,16 @@ async fn an_invalidation_that_panics_leaves_no_key_without_its_worker() {
         .join()
         .unwrap();
 
-    // The clone of 2 for the list of the keys, then the one for its worker panics, once 1 has its worker.
+    // A clone of 2 would panic at the second: an invalidation runs none.
     *BRITTLE.lock().unwrap() = Some(1);
 
     let invalidated =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cache.invalidate_all()));
 
     *BRITTLE.lock().unwrap() = None;
-    assert!(invalidated.is_err(), "the clone panicked");
-    assert!(timeout(SECOND, two).await.expect("2 ends").is_err());
-    assert!(
-        timeout(SECOND, one).await.expect("1 ends").is_err(),
-        "dropped with its worker, unspawned"
-    );
+    assert!(invalidated.is_ok(), "no clone");
+    assert!(timeout(SECOND, two).await.expect("2 ends").is_ok());
+    assert!(timeout(SECOND, one).await.expect("1 ends").is_ok());
 
     let read = timeout(SECOND, cache.get(Brittle(1))).await;
 
