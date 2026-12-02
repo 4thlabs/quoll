@@ -562,14 +562,21 @@ async fn the_followers_of_a_value_make_one_load() {
 
     assert_eq!(value.get().await.ok(), Some(1));
 
+    let loaded = Instant::now();
     let followers = [value.changes(), value.changes(), value.changes()];
 
-    sleep(30 * SECOND).await;
-    assert_eq!(source.loads(), 1 + 3, "one reload per 10 s, not three");
+    for (load, at) in [(2, 9), (3, 19), (4, 29)] {
+        timeout(60 * SECOND, source.started(load))
+            .await
+            .expect("followed: reloaded with no reader");
+        assert_eq!(loaded.elapsed(), at * SECOND, "load {load}");
+        assert_eq!(source.loads(), load, "one reload for the three");
+    }
 
     drop(followers);
+    source.ended(4).await;
     sleep(60 * SECOND).await;
-    assert_eq!(source.loads(), 4);
+    assert_eq!(source.loads(), 4, "no follower: no reload with no reader");
 }
 
 #[tokio::test(start_paused = true)]
@@ -577,20 +584,38 @@ async fn a_warm_value_loads_as_often_followed_or_not() {
     let (alone, followed) = (Source::new(SECOND), Source::new(SECOND));
     let policy = Policy::fresh(10 * SECOND).warm();
     let (left, watched) = (cached(policy, &alone), cached(policy, &followed));
+    let (first, second) = tokio::join!(left.get(), watched.get());
 
-    left.get().await.unwrap();
-    watched.get().await.unwrap();
+    first.unwrap();
+    second.unwrap();
 
-    let changes = watched.changes();
+    let loaded = Instant::now();
+    let mut changes = Some(watched.changes());
 
-    sleep(95 * SECOND).await;
-    assert_eq!(alone.loads(), 1 + 9, "at 10 s, 20 s... 90 s");
-    assert_eq!(followed.loads(), alone.loads());
+    // Each reload 9 s after the load before it ends, followed from the second load to the fifth, then no longer.
+    for (load, at) in [(2, 9), (3, 19), (4, 29), (5, 39), (6, 49), (7, 59)] {
+        if load == 6 {
+            drop(changes.take());
+        }
 
-    drop(changes);
-    sleep(95 * SECOND).await;
-    assert_eq!(alone.loads(), 1 + 19);
-    assert_eq!(followed.loads(), alone.loads(), "warm without its follower");
+        let (alone_started, followed_started) = tokio::join!(
+            async {
+                alone.started(load).await;
+                loaded.elapsed()
+            },
+            async {
+                followed.started(load).await;
+                loaded.elapsed()
+            },
+        );
+
+        assert_eq!(alone_started, at * SECOND, "load {load} of the value alone");
+        assert_eq!(
+            followed_started,
+            at * SECOND,
+            "load {load} of the followed one"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

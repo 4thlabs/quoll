@@ -60,6 +60,12 @@ impl<V: Clone> Changes<V> {
     /// The state as it is at the first call, then the next change: a value that differs from the one before it, the
     /// first failure of a row, or the first success after it. `None` once the value is gone: the cache dropped, or
     /// the value invalidated or evicted.
+    ///
+    /// # Errors
+    ///
+    /// `Some(Err(error))` with the error of the last load, at the first call when that load failed after the value
+    /// kept, and then at the first failure of each row of failures. The value kept stays, and the next success is
+    /// told even when its value is equal.
     pub async fn next(&mut self) -> Option<Result<V, Error>> {
         loop {
             self.told.changed().await.ok()?;
