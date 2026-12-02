@@ -157,6 +157,7 @@ fn evict<C: Bench>(bencher: Bencher) {
     bencher.bench(|| cache.get(&keys[pick(POOL) as usize]));
 }
 
+/// The cost of the driver of the async caches alone.
 mod driver {
     use super::*;
 
@@ -171,6 +172,7 @@ mod driver {
     }
 }
 
+/// The miss of the two async caches, read from tasks of the runtime.
 mod tasks {
     use std::sync::Arc;
 
@@ -250,6 +252,7 @@ mod tasks {
 /// The four benches of one size, for each cache.
 macro_rules! benches {
     ($module:ident, $size:ident) => {
+        #[doc = concat!("The benches of ", stringify!($module), " keys and values.")]
         mod $module {
             use super::*;
 

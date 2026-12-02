@@ -11,9 +11,23 @@ use std::thread::{self, Thread};
 
 use tokio::runtime::{EnterGuard, Runtime};
 
+/// The variable that sets the workers of the runtime: one per hardware thread without it.
+const WORKERS: &str = "QUOLL_BENCH_WORKERS";
+
 /// The runtime of every load.
 static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    let workers = std::env::var(WORKERS).ok().map(|workers| {
+        workers
+            .parse::<usize>()
+            .expect("QUOLL_BENCH_WORKERS, a count of threads")
+    });
+
+    if let Some(workers) = workers {
+        builder.worker_threads(workers);
+    }
+
+    builder
         .enable_all()
         .build()
         .expect("a runtime for the benches")

@@ -21,6 +21,9 @@ cargo bench --bench throughput -- small::hit    # the benches whose name holds `
 cargo bench --bench hit_ratio                   # the hit ratios and what `evict` keeps, under a minute
 ```
 
+`QUOLL_BENCH_WORKERS=2 cargo bench` runs the loads of `quoll-cache` on a runtime of 2 workers, rather than one per
+hardware thread.
+
 ## The machine
 
 - An Intel Core i5-14400: 6 performance cores and 4 efficient ones, 16 threads, 20 MiB of L3 cache, up to 4.7 GHz.
@@ -88,6 +91,30 @@ polled on the reader's thread, and the thread parks while a load runs. `driver` 
 
 A miss of `quoll-cache` in `miss`, `mixed` and `evict` pays the second cost, because its load runs in a task. A tokio
 task that reads in a server does not park a thread, so `tasks` times the miss there.
+
+### The workers of the runtime
+
+The runtime has one worker per hardware thread, 16 here, beside divan's own threads, on 10 cores. Only the loads of
+`quoll-cache` run on it, so at 8 and 16 threads its times of `miss`, `mixed` and `evict` include that
+oversubscription. `QUOLL_BENCH_WORKERS=2` caps the runtime at 2 workers. A run of both, for `quoll-cache`, shows that
+the cap changes its times by up to 25 %. It makes `miss` and `evict` 3 to 17 % faster at 8 and 16 threads, and
+`mixed` 8 to 25 % slower. This table comes from a run of its own, on 2026-12-03, at a load of 1.7 to 5.6. The
+results below all use 16 workers.
+
+| bench | workers | 1 thread | 2 | 4 | 8 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| small miss | 16 | 6.692 µs | 5.414 µs | 8.762 µs | 17.85 µs | 38.07 µs |
+| small miss | 2 | 5.855 µs | 5.052 µs | 7.736 µs | 16.14 µs | 32.94 µs |
+| small mixed | 16 | 696.9 ns | 838.8 ns | 1.862 µs | 4.397 µs | 9.648 µs |
+| small mixed | 2 | 753.3 ns | 976.5 ns | 2.033 µs | 4.961 µs | 10.67 µs |
+| small evict | 16 | 6.412 µs | 5.382 µs | 8.276 µs | 16.5 µs | 35.95 µs |
+| small evict | 2 | 6.75 µs | 5.586 µs | 7.843 µs | 14.85 µs | 32.34 µs |
+| large miss | 16 | 6.632 µs | 5.712 µs | 8.561 µs | 16.84 µs | 35.95 µs |
+| large miss | 2 | 6.806 µs | 5.84 µs | 7.5 µs | 14.42 µs | 29.88 µs |
+| large mixed | 16 | 767.6 ns | 945.1 ns | 1.962 µs | 4.563 µs | 10.07 µs |
+| large mixed | 2 | 959.7 ns | 1.023 µs | 2.236 µs | 5.156 µs | 11.02 µs |
+| large evict | 16 | 6.99 µs | 6.516 µs | 8.6 µs | 16.49 µs | 35.82 µs |
+| large evict | 2 | 6.762 µs | 5.911 µs | 7.506 µs | 16.06 µs | 32.08 µs |
 
 ## Results
 

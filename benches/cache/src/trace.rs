@@ -40,8 +40,14 @@ pub struct Zipf {
 
 impl Zipf {
     /// The distribution over `n` ranks, of exponent `s`.
+    ///
+    /// # Panics
+    ///
+    /// If `n` is zero: a distribution needs a rank to draw.
     #[must_use]
     pub fn new(n: usize, s: f64) -> Self {
+        assert!(n > 0, "a Zipf distribution of no rank");
+
         let weights: Vec<f64> = (1..=n).map(|rank| (rank as f64).powf(-s)).collect();
         let total: f64 = weights.iter().sum();
         let mut sum = 0.0;
