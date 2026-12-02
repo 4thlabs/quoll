@@ -10,6 +10,7 @@
 //! exits. An invalidation while a load runs, or with a load asked for, moves the worker to the key's new entry instead:
 //! the key's next load starts once the running one ends, so that a key has one load at a time.
 
+use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,8 +26,6 @@ use crate::{Error, Policy};
 /// A value a load kept, shared by the readers, the entry and what follows the changes: the user's `Clone` of the
 /// value runs in each reader, out of every lock.
 pub(crate) struct Kept<V> {
-    /// The id of the load that kept it, in the order the loads of the cache start.
-    pub(crate) id: u64,
     pub(crate) value: V,
     /// When its load ended: its freshness counts from then.
     at: Instant,
@@ -59,17 +58,12 @@ pub(crate) type Ends<V> = watch::Sender<Option<Outcome<V>>>;
 /// The end of a load, which its readers wait for.
 pub(crate) type Done<V> = watch::Receiver<Option<Outcome<V>>>;
 
-/// What is told to what follows the changes: the value kept, and the last load when it failed after it.
+/// The state of a key as what follows its changes sees it: the value kept, and the error of the last load when it
+/// failed after it. Never written but by [`Entry::publish`], from the entry, under the table's lock: it is the entry's
+/// state, not a copy that each path updates.
 pub(crate) struct Told<V> {
     pub(crate) kept: Option<Arc<Kept<V>>>,
-    pub(crate) failure: Option<Failure>,
-}
-
-/// A load that failed after the value kept: its id, in the order the loads of the cache start, and its error.
-#[derive(Clone)]
-pub(crate) struct Failure {
-    pub(crate) id: u64,
-    pub(crate) error: Error,
+    pub(crate) failure: Option<Error>,
 }
 
 // By hand: a derive would ask for `V: Clone`, and the clone shares the value's `Arc`.
@@ -92,12 +86,6 @@ pub(crate) async fn outcome<V: Clone>(mut done: Done<V>) -> Result<V, Error> {
     };
 
     ended.map(|kept| kept.value.clone())
-}
-
-/// What follows the changes of a value: the last value told, and how two values compare.
-pub(crate) struct Tell<V> {
-    pub(crate) told: watch::Sender<Told<V>>,
-    pub(crate) same: fn(&V, &V) -> bool,
 }
 
 /// The table of a family: its keys, least recently read first.
@@ -127,9 +115,11 @@ pub(crate) struct Entry<V> {
     /// Its worker still runs the load of the entry an invalidation removed. Until that load ends, the entry is not
     /// evicted: a new entry of its key would start a second load beside it.
     orphan_runs: bool,
-    tell: Option<Arc<Tell<V>>>,
-    /// The last load, when it failed after the value kept: told first to what starts to follow the changes.
-    failure: Option<Failure>,
+    /// The state told to what follows the changes, while something does, or until the table sees the last follower
+    /// go.
+    told: Option<watch::Sender<Told<V>>>,
+    /// The error of the last load, when it failed after the value kept.
+    failure: Option<Error>,
 }
 
 /// The load that runs.
@@ -177,14 +167,14 @@ pub(crate) enum Step<V> {
     Exit,
 }
 
-/// What the end of a load gives back out of the lock.
+/// What a load replaced: the value, the error and the state told before, whose `Drop`, the user's, runs out of the
+/// lock.
+pub(crate) type Replaced<V> = (Option<Arc<Kept<V>>>, Option<Error>, Option<Told<V>>);
+
+/// What the end of a load gives back out of the lock. Nothing in it is left to do for the entry: what follows the
+/// changes was told under the lock.
 pub(crate) struct Finished<V> {
-    /// What follows the changes, to tell the value kept.
-    pub(crate) tell: Option<Arc<Tell<V>>>,
-    /// The value replaced, which the user's `Drop` drops out of the lock.
-    pub(crate) replaced: Option<Arc<Kept<V>>>,
-    /// The failure a success or a later failure replaced, whose error the user's `Drop` drops out of the lock.
-    pub(crate) replaced_failure: Option<Failure>,
+    pub(crate) replaced: Replaced<V>,
     /// After a failed load, the wait until the load the key's worker starts on its own: its warm reload, the end of a
     /// window, or a refresh asked while the load ran. `None` when only a read loads it again.
     pub(crate) retry_in: Option<Duration>,
@@ -194,22 +184,15 @@ impl<V> Finished<V> {
     /// The end of a load that is no longer the key's: it changes nothing.
     pub(crate) fn orphan() -> Self {
         Self {
-            tell: None,
-            replaced: None,
-            replaced_failure: None,
+            replaced: (None, None, None),
             retry_in: None,
         }
     }
 }
 
 impl<V> Kept<V> {
-    pub(crate) fn new(id: u64, value: V, at: Instant, policy: Policy) -> Self {
-        Self {
-            id,
-            value,
-            at,
-            policy,
-        }
+    pub(crate) fn new(value: V, at: Instant, policy: Policy) -> Self {
+        Self { value, at, policy }
     }
 }
 
@@ -224,7 +207,7 @@ impl<V> Entry<V> {
             window: None,
             worker: None,
             orphan_runs: false,
-            tell: None,
+            told: None,
             failure: None,
         }
     }
@@ -264,22 +247,62 @@ impl<V> Entry<V> {
         self.window.get_or_insert(end);
     }
 
-    /// What follows the values the loads keep from now on, starting from the value kept and the last load's failure.
-    pub(crate) fn changes(&mut self, same: fn(&V, &V) -> bool) -> watch::Receiver<Told<V>> {
-        self.tell
-            .get_or_insert_with(|| {
-                let told = Told {
-                    kept: self.kept.clone(),
-                    failure: self.failure.clone(),
-                };
+    /// A follower of the key's state, from the state as it is.
+    pub(crate) fn follow(&mut self) -> watch::Receiver<Told<V>> {
+        if self.told.is_none() {
+            self.told = Some(watch::Sender::new(self.state()));
+        }
 
-                Arc::new(Tell {
-                    told: watch::Sender::new(told),
-                    same,
-                })
-            })
-            .told
-            .subscribe()
+        self.told.as_ref().expect("made above").subscribe()
+    }
+
+    /// The state as what follows the changes sees it.
+    fn state(&self) -> Told<V> {
+        Told {
+            kept: self.kept.clone(),
+            failure: self.failure.clone(),
+        }
+    }
+
+    /// Tells the entry's state to what follows its changes, after each change of its value or its failure: the one
+    /// place the state told is written. The followers wake when the value kept is another one, or when a failure
+    /// starts or ends. A failure after a failure only replaces the error a new follower is told first. No user code
+    /// runs here: the state replaced is given back, to be dropped out of the lock.
+    fn publish(&self) -> Option<Told<V>> {
+        let told = self.told.as_ref()?;
+        let mut state = Some(self.state());
+        let mut before = None;
+
+        told.send_if_modified(|told| {
+            let state = state.take().expect("called once");
+            let another = match (&told.kept, &state.kept) {
+                (Some(before), Some(now)) => !Arc::ptr_eq(before, now),
+                (before, now) => before.is_some() != now.is_some(),
+            };
+            let moved = another || told.failure.is_some() != state.failure.is_some();
+
+            before = Some(mem::replace(told, state));
+            moved
+        });
+        before
+    }
+
+    /// Wakes the worker when it sleeps past what is due, or for what is no longer due, so that it decides again: a
+    /// change that makes a key due sooner, or that ends what it waited for. Whether the key has a worker.
+    fn rouse(&mut self, due: Option<Instant>) -> bool {
+        let Some(worker) = &mut self.worker else {
+            return false;
+        };
+
+        if worker
+            .until
+            .is_some_and(|until| due.is_none_or(|due| due < until))
+        {
+            worker.until = None;
+            worker.wake.notify_one();
+        }
+
+        true
     }
 
     /// The end of the running load, else of the load asked for, which this read asks for when no other did.
@@ -330,9 +353,9 @@ impl<V> Entry<V> {
 
     /// Whether a `Changes` follows the key: then it is reloaded as a warm key is, until the last one is dropped.
     fn is_followed(&self) -> bool {
-        self.tell
+        self.told
             .as_ref()
-            .is_some_and(|tell| tell.told.receiver_count() > 0)
+            .is_some_and(|told| told.receiver_count() > 0)
     }
 
     /// Whether the entry holds nothing: no value, no load, no worker, no window and nothing that follows its changes.
@@ -342,7 +365,7 @@ impl<V> Entry<V> {
             && self.next.is_none()
             && self.window.is_none()
             && self.worker.is_none()
-            && self.tell.is_none()
+            && self.told.is_none()
     }
 
     /// When the key has something to do: now for a load asked for, else the window's end or the warm reload.
@@ -516,6 +539,13 @@ impl<K, V> Table<K, V> {
             .collect()
     }
 
+    /// The key at `at` as it is stored, with its hash.
+    pub(crate) fn stored(&self, at: At) -> (u64, Arc<K>) {
+        let (hash, key) = self.entries.key(at);
+
+        (hash, Arc::clone(key))
+    }
+
     /// The entry of `key`, the same `Arc`, found with no user code.
     pub(crate) fn find_same(&self, hash: u64, key: &Arc<K>) -> Option<At> {
         self.entries.find_same(hash, key)
@@ -529,16 +559,13 @@ impl<K, V> Table<K, V> {
         let (hash, key) = self.entries.key(at);
         let key = Arc::clone(key);
         let entry = self.entries.get_mut(at);
-        let due = entry.due(now)?;
+        let due = entry.due(now);
 
-        if let Some(worker) = &mut entry.worker {
-            if worker.until.is_some_and(|until| due < until) {
-                worker.until = None;
-                worker.wake.notify_one();
-            }
-
+        if entry.rouse(due) {
             return None;
         }
+
+        due?;
 
         // With no runtime here, the work waits in the entry for the key's next call.
         let handle = Handle::try_current().ok()?;
@@ -552,6 +579,26 @@ impl<K, V> Table<K, V> {
         self.ids += 1;
 
         Some(Spawn::new(handle, inner, key, hash, id, wake))
+    }
+
+    /// Counts what follows the changes of `key`, one of whose followers went: with none left, the key goes back to its
+    /// policy. Its worker, which slept until a follower's warm reload, wakes to decide again, and an entry left with
+    /// nothing is removed. It spawns nothing: it runs as a follower drops. The state told is given back, to be
+    /// dropped out of the lock.
+    pub(crate) fn unfollow(
+        &mut self,
+        hash: u64,
+        key: &Arc<K>,
+        dropped: &mut Vec<Removed<K, V>>,
+    ) -> Option<watch::Sender<Told<V>>> {
+        let at = self.entries.find_same(hash, key)?;
+        let entry = self.entries.get_mut(at);
+        let told = entry.told.take_if(|told| told.receiver_count() == 0);
+        let due = entry.due(Instant::now());
+
+        entry.rouse(due);
+        self.leave(at, dropped);
+        told
     }
 
     /// What the worker `worker` of `key` does next.
@@ -664,36 +711,32 @@ impl<K, V> Table<K, V> {
         // value kept, no load has a reader to lack: nothing retries, and nothing is told.
         let kept = match outcome {
             Ok(kept) => kept,
-            Err(error) => return Self::failed(entry, load, error, now),
+            Err(error) => return Self::failed(entry, error, now),
         };
 
         entry.failed = None;
 
-        let replaced_failure = entry.failure.take();
-
-        // A value read for no time at all is not kept: only the readers of its load share it.
-        if kept.policy.usable_for().is_zero() {
-            return Finished {
-                replaced: entry.kept.take(),
-                replaced_failure,
-                ..Finished::orphan()
-            };
-        }
+        let failure = entry.failure.take();
+        // A value read for no time at all is not kept: only the readers of its load share it. While a `Changes`
+        // follows the key, it is kept for its followers, who are told it, and a read still waits for a load.
+        let replaced = if kept.policy.usable_for().is_zero() && !entry.is_followed() {
+            entry.kept.take()
+        } else {
+            entry.kept.replace(kept)
+        };
 
         Finished {
-            replaced: entry.kept.replace(kept),
-            replaced_failure,
-            tell: entry.tell.clone(),
+            replaced: (replaced, failure, entry.publish()),
             retry_in: None,
         }
     }
 
     /// The end of the load `load` of `entry`, which failed with `error`.
-    fn failed(entry: &mut Entry<V>, load: u64, error: Error, now: Instant) -> Finished<V> {
-        let replaced_failure = entry
+    fn failed(entry: &mut Entry<V>, error: Error, now: Instant) -> Finished<V> {
+        let failure = entry
             .kept
             .is_some()
-            .then(|| entry.failure.replace(Failure { id: load, error }))
+            .then(|| entry.failure.replace(error))
             .flatten();
 
         entry.failed = entry
@@ -707,10 +750,7 @@ impl<K, V> Table<K, V> {
 
         Finished {
             retry_in,
-            // A failure after a value is told.
-            tell: entry.kept.as_ref().and(entry.tell.clone()),
-            replaced: None,
-            replaced_failure,
+            replaced: (None, failure, entry.publish()),
         }
     }
 

@@ -17,6 +17,7 @@ use futures_util::future::BoxFuture;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 
+use crate::changes::Followed;
 use crate::keys::At;
 use crate::table::{Done, Entry, Found, Table, Touch, outcome};
 use crate::worker;
@@ -105,7 +106,18 @@ where
     where
         V: PartialEq,
     {
-        Changes::new(self.with_made(key, |entry| entry.changes(V::eq)))
+        let (told, (hash, key)) = self
+            .with_at(key, Touch::Other, |table, at| {
+                (table.get_mut(at).follow(), table.stored(at))
+            })
+            .expect("a touch that is no read makes the entry");
+        let follower = Follower {
+            inner: Arc::downgrade(&self.inner),
+            hash,
+            key: Some(key),
+        };
+
+        Changes::new(told, Box::new(follower), V::eq)
     }
 
     pub(crate) fn invalidate(&self, key: &K) {
@@ -153,6 +165,16 @@ where
         touch: Touch,
         change: impl FnOnce(&mut Entry<V>) -> R,
     ) -> Option<R> {
+        self.with_at(key, touch, |table, at| change(table.get_mut(at)))
+    }
+
+    /// [`with_entry`](Self::with_entry), with the table and the entry's place.
+    fn with_at<R>(
+        &self,
+        key: K,
+        touch: Touch,
+        change: impl FnOnce(&mut Table<K, V>, At) -> R,
+    ) -> Option<R> {
         let hash = self.inner.hasher.hash_one(&key);
         let mut key = Some(key);
         let mut dropped = Vec::new();
@@ -161,7 +183,7 @@ where
 
             table
                 .entry(hash, &mut key, touch, self.inner.capacity, &mut dropped)
-                .map(|at| (change(table.get_mut(at)), table.settle(at, &self.inner)))
+                .map(|at| (change(&mut table, at), table.settle(at, &self.inner)))
         };
 
         // The key, when the table did not take it, with what the change removed.
@@ -202,6 +224,56 @@ where
         for spawn in spawns {
             spawn.spawn();
         }
+    }
+}
+
+/// The key a [`Changes`] follows: its entry found again by its stored hash and as the same `Arc`, with no user code.
+/// It holds no `Arc` of the cache: the cache dropped ends its followers.
+struct Follower<K, V> {
+    inner: Weak<Inner<K, V>>,
+    hash: u64,
+    /// Taken as the follower drops, where its `Drop`, the user's, is caught.
+    key: Option<Arc<K>>,
+}
+
+impl<K, V> Followed for Follower<K, V>
+where
+    K: Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    fn call(&self) {
+        let (Some(inner), Some(key)) = (self.inner.upgrade(), &self.key) else {
+            return;
+        };
+        let spawn = {
+            let mut table = inner.lock();
+
+            table
+                .find_same(self.hash, key)
+                .and_then(|at| table.settle(at, &inner))
+        };
+
+        if let Some(spawn) = spawn {
+            spawn.spawn();
+        }
+    }
+}
+
+impl<K, V> Drop for Follower<K, V> {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+
+        if let Some(inner) = self.inner.upgrade() {
+            let mut removed = Vec::new();
+            let told = inner.lock().unfollow(self.hash, &key, &mut removed);
+
+            worker::dropped((told, removed));
+        }
+
+        // The last `Arc` of a key removed from its table may be this one.
+        worker::dropped(key);
     }
 }
 
