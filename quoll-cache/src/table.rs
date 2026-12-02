@@ -77,7 +77,7 @@ pub(crate) struct Entry<V> {
     /// When the last load ended, whatever it gave: the loads with no reader start from it.
     tried: Option<Instant>,
     /// The wait after the last load, when it failed: the policy's `retry`, doubled at each failure in a row, up to
-    /// `fresh`.
+    /// `fresh`, or `retry` when `fresh` is shorter.
     failed: Option<Duration>,
     loading: Option<Loading<V>>,
     /// The load asked for, by a refresh or a read, which the worker starts once it is free.
@@ -142,7 +142,8 @@ pub(crate) struct Finished<V> {
     pub(crate) tell: Option<Arc<Tell<V>>>,
     /// The value replaced, which the user's `Drop` drops out of the lock.
     pub(crate) replaced: Option<Arc<Kept<V>>>,
-    /// The wait before a load with no reader, after a failed load of a key that keeps a value.
+    /// After a failed load, the wait until the load the key's worker starts on its own: its warm reload, the end of a
+    /// window, or a refresh asked while the load ran. `None` when only a read loads it again.
     pub(crate) retry_in: Option<Duration>,
 }
 
@@ -280,26 +281,6 @@ impl<V> Entry<V> {
             && self.window.is_none()
             && self.worker.is_none()
             && self.tell.is_none()
-    }
-
-    /// When the next load with no reader may start: the warm reload of a warm value, else the reload of a stale read,
-    /// which comes no sooner than the value is stale. `None` when no such load follows: the value is not read stale,
-    /// or it is past its stale window by then, and its next read waits for its load.
-    fn alone_due(&self) -> Option<Instant> {
-        let kept = self.kept.as_ref()?;
-
-        if kept.policy.is_warm() {
-            return self.warm_due();
-        }
-
-        let stale = kept.at.checked_add(kept.policy.fresh_for())?;
-        let due = self.reload_due()?.max(stale);
-
-        // Past the end of the clock, the stale window never ends.
-        match kept.at.checked_add(kept.policy.usable_for()) {
-            Some(end) if due >= end => None,
-            _ => Some(due),
-        }
     }
 
     /// When the key has something to do: now for a load asked for, else the window's end or the warm reload.
@@ -602,10 +583,9 @@ impl<K, V> Table<K, V> {
                 .as_ref()
                 .map(|kept| kept.policy.retry_after(entry.failed));
 
-            // From the deadline the engine waits for, so that the log says what it does.
-            let retry_in = entry
-                .alone_due()
-                .map(|due| due.saturating_duration_since(now));
+            // The deadline the key's worker sleeps until: a load the engine starts on its own. A load that only a read
+            // starts is not one.
+            let retry_in = entry.due(now).map(|due| due.saturating_duration_since(now));
 
             return Finished {
                 retry_in,

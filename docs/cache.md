@@ -120,7 +120,9 @@ A `Policy` says how long a value is used once it is loaded.
   without a `stale`. A value fresh for a minute, whose load takes a second, starts its reload 54 s after each load
   ends, and no read waits.
 - **`.retry(first)`**: after a failed load, the next load with no reader waits `first`, doubled at each failure in a
-  row, up to `fresh`. 2 s by default (see [Errors and panics](#errors-and-panics)).
+  row, up to `fresh`, or `first` when `fresh` is shorter. 2 s by default (see [Errors and panics](#errors-and-panics)).
+  Changed on 2026-12-02: the wait stopped at `fresh` even below `first`, which made a `fresh` of zero load at every
+  read and cut a `first` above `fresh`.
 - A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
   `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it. With a `stale`, it is kept for
   its `stale`.
@@ -371,19 +373,22 @@ fn main() {
 - The `Error` shows as the loader's error, keeps its `source()`, and gives it back by `downcast_ref::<E>()`.
 - Nothing is kept of a failed load. A read with no usable value loads again, and gets the error of its own load.
 - A reload that fails leaves the value it would have replaced, while that value is stale.
-- After a failed load, a load with no reader waits: 2 s, doubled at each failure in a row, up to `fresh`. A stale
-  read meanwhile gets the stale value and starts nothing. A warm reload starts at the end of the wait. Against a
-  source that fails at once, a value read a thousand times a second is loaded 5 times in the first minute, then once
-  per `fresh`.
+- After a failed load, a load with no reader waits: 2 s, doubled at each failure in a row, up to `fresh`, or 2 s when
+  `fresh` is shorter. A stale read meanwhile gets the stale value and starts nothing. A warm reload starts at the end
+  of the wait. Against a source that fails at once, a value read a thousand times a second is loaded 5 times in the
+  first minute, then once per `fresh`. Fresh for no time and stale for an hour, it is loaded 30 times a minute.
 - A read with no usable value, a `refresh`, awaited or not, and the end of a `refresh_after` window load at once,
   whatever the wait. A success ends the wait, and so does an invalidation or an eviction. `changes()` sees nothing of
   a failure.
-- `Policy::retry(first)` sets the first wait. `Duration::ZERO` tries again at the next read, and a warm reload still
-  waits 9/10 of `fresh`, so that it never loops on a source that fails.
+- `Policy::retry(first)` sets the first wait. A `first` above `fresh` is kept. `Duration::ZERO` tries again at the
+  next read, and a warm reload still waits 9/10 of `fresh`, so that it never loops on a source that fails.
 - A failure that no reader waits for is logged at `WARN`, through `tracing`, with its sources: a stale reload, a warm
-  one, or a refresh nobody awaits. The field `retry_in` gives the wait before the next load with no reader. It is
-  there only when such a load follows: the warm reload of a warm value, or the reload of a stale read, which comes no
-  sooner than the value is stale. A value past its stale window by then has none: its next read waits for its load.
+  one, or a refresh nobody awaits. The field `retry_in` gives when the cache loads the value again on its own: its
+  warm reload, the end of a `refresh_after` window, or a refresh asked while the load ran, which loads at once
+  (`retry_in=0ns`). A read with no usable value or a `refresh` may load it sooner. A value that is not warm is loaded
+  again only by a read, and the field is left out: a stale read once the wait is over, any read once the value is
+  expired. Changed on 2026-12-02: the field gave the earliest stale read that could reload, which no load followed
+  when nothing read the value.
 - With the feature `reqwest`, or quoll's `client`, each reqwest URL in a load's error has no credentials, no query
   and no fragment: in the error each reader gets, in the `WARN` and in a quoll server's log. The scheme, the host, the
   port and the path stay. A reqwest error that the load returns, alone or in a reqwest-middleware error, keeps its
