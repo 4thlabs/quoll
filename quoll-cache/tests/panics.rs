@@ -538,3 +538,108 @@ fn a_key_whose_clone_panics_in_its_load_gives_the_loads_panic() {
     );
     assert_eq!(loads.count(), 1, "the panic came before the loader");
 }
+
+/// A panic's payload whose own `Drop` panics: dropped where the cache caught it, it would panic again, out of the catch.
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        panic!("the payload's drop broke");
+    }
+}
+
+/// A value whose `Drop` panics with a [`Bomb`] once `breaks` is set.
+#[derive(Debug)]
+struct Dud(Arc<AtomicBool>);
+
+impl Drop for Dud {
+    fn drop(&mut self) {
+        if self.0.swap(false, SeqCst) {
+            panic::panic_any(Bomb);
+        }
+    }
+}
+
+#[test]
+fn an_invalidation_that_drops_a_value_whose_drop_panics_with_a_payload_that_panics_returns() {
+    let breaks = Arc::new(AtomicBool::new(false));
+    let value: Cache<Arc<Dud>> = Cache::builder()
+        .source(&breaks)
+        .build(|breaks: Arc<AtomicBool>, _| async move { Ok::<_, String>(Arc::new(Dud(breaks))) });
+
+    drop(paused().block_on(value.get()).unwrap());
+    breaks.store(true, SeqCst);
+
+    let invalidated = panic::catch_unwind(AssertUnwindSafe(|| value.invalidate()));
+
+    assert!(invalidated.is_ok(), "the payload is not dropped");
+}
+
+#[test]
+fn a_load_that_panics_with_a_payload_that_panics_on_drop_gives_its_readers_the_panic() {
+    let loads = Arc::new(AtomicU32::new(0));
+    let value: Cache<u32> =
+        Cache::builder()
+            .source(&loads)
+            .build(|loads: Arc<AtomicU32>, _| async move {
+                if loads.fetch_add(1, SeqCst) == 0 {
+                    panic::panic_any(Bomb);
+                }
+
+                Ok::<_, String>(7)
+            });
+    let rt = paused();
+
+    assert_eq!(
+        rt.block_on(within(value.get())),
+        Some(Err(
+            "the load of a cached value panicked (panic: true)".to_owned()
+        ))
+    );
+    assert_eq!(
+        rt.block_on(within(value.get())),
+        Some(Ok(7)),
+        "the next read loads"
+    );
+}
+
+/// A value whose `PartialEq` panics with a [`Bomb`] once `breaks` is set.
+#[derive(Debug, Clone)]
+struct Touchy(u32, Arc<AtomicBool>);
+
+impl PartialEq for Touchy {
+    fn eq(&self, other: &Self) -> bool {
+        if self.1.swap(false, SeqCst) {
+            panic::panic_any(Bomb);
+        }
+
+        self.0 == other.0
+    }
+}
+
+#[test]
+fn a_comparison_that_panics_with_a_payload_that_panics_on_drop_counts_as_a_change() {
+    let breaks = Arc::new(AtomicBool::new(false));
+    let loads = Arc::new(AtomicU32::new(0));
+    let value: Cache<Touchy> = Cache::builder()
+        .source(&(Arc::clone(&breaks), loads))
+        .build(
+            |(breaks, loads): (Arc<AtomicBool>, Arc<AtomicU32>), _| async move {
+                Ok::<_, String>(Touchy(loads.fetch_add(1, SeqCst), breaks))
+            },
+        );
+    let rt = paused();
+    let mut changes = value.changes();
+
+    let seen = rt.block_on(async {
+        value.get().await.unwrap();
+        breaks.store(true, SeqCst);
+
+        let refreshed = within(value.refresh().into_future()).await;
+
+        (refreshed, timeout(SECOND, changes.next()).await)
+    });
+
+    assert!(matches!(seen.0, Some(Ok(Touchy(1, _)))), "{seen:?}");
+    assert!(matches!(seen.1, Ok(Some(Touchy(1, _)))), "{seen:?}");
+}

@@ -4,8 +4,9 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
 
-/// Why a load gave no value: the loader's own error, a panic, or its load dropped before its end, with its runtime, its
-/// cache, or its key evicted while it waited for a runtime. Every reader of that load gets a clone of it.
+/// Why a load gave no value: the loader's own error, a panic, its load dropped before its end, with its runtime, its
+/// cache, or its key evicted while it waited for a runtime, or no Tokio runtime to start it in. Every reader of that
+/// load gets a clone of it.
 ///
 /// It shows as the loader's error, keeps its [`source`](StdError::source), and gives it back by
 /// [`downcast_ref`](Error::downcast_ref).
@@ -34,6 +35,8 @@ enum Inner {
     Panicked,
     /// The load was dropped before it ended: with its runtime, its cache, or its key evicted while it waited.
     Dropped,
+    /// A read had to start a load where no Tokio runtime runs.
+    NoRuntime,
 }
 
 impl Error {
@@ -55,12 +58,18 @@ impl Error {
         }
     }
 
+    pub(crate) fn no_runtime() -> Self {
+        Self {
+            inner: Arc::new(Inner::NoRuntime),
+        }
+    }
+
     /// The loader's error, when it is a `T`.
     #[must_use]
     pub fn downcast_ref<T: StdError + 'static>(&self) -> Option<&T> {
         match &*self.inner {
             Inner::Failed(error) => error.downcast_ref(),
-            Inner::Panicked | Inner::Dropped => None,
+            Inner::Panicked | Inner::Dropped | Inner::NoRuntime => None,
         }
     }
 
@@ -77,6 +86,9 @@ impl fmt::Display for Error {
             Inner::Failed(error) => error.fmt(f),
             Inner::Panicked => f.write_str("the load of a cached value panicked"),
             Inner::Dropped => f.write_str("the load of a cached value was dropped before it ended"),
+            Inner::NoRuntime => {
+                f.write_str("a cached value must load within a Tokio runtime, and none runs here")
+            }
         }
     }
 }
@@ -87,6 +99,7 @@ impl fmt::Debug for Error {
             Inner::Failed(error) => error.fmt(f),
             Inner::Panicked => f.write_str("Panicked"),
             Inner::Dropped => f.write_str("Dropped"),
+            Inner::NoRuntime => f.write_str("NoRuntime"),
         }
     }
 }
@@ -95,7 +108,7 @@ impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match &*self.inner {
             Inner::Failed(error) => error.source(),
-            Inner::Panicked | Inner::Dropped => None,
+            Inner::Panicked | Inner::Dropped | Inner::NoRuntime => None,
         }
     }
 }

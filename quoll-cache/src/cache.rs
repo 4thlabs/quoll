@@ -38,11 +38,15 @@ use crate::{Changes, Error, Refresh};
 /// A key's work runs on the Tokio runtime of the call that gives it, or on the one its worker already runs on. In an
 /// app with one runtime, every load runs on it. From a thread with no runtime, enter one with
 /// [`Handle::enter`](tokio::runtime::Handle::enter), or the load waits for the key's next call. A
-/// [`get`](Cache::get) that must load there panics. A `refresh`, a `refresh_after` or an invalidation there never
-/// panics: its load waits, or ends with an [`Error`] if the key is evicted first. On a `current_thread` runtime, a load
-/// runs only while that runtime is driven, and a reader on another runtime waits for it. A runtime that stops ends the
-/// load running on it and the refresh queued after it, with an [`Error`]. The value kept stays, and the window and the
-/// warm reloads go on from the key's next call.
+/// [`get`](Cache::get) that must load there returns an [`Error`]. A `refresh`, a `refresh_after` or an invalidation
+/// there waits: its load starts at the key's next call, or ends with an [`Error`] if the key is evicted first. On a
+/// `current_thread` runtime, a load runs only while that runtime is driven, and a reader on another runtime waits for
+/// it. A runtime that stops ends the load running on it and the refresh queued after it, with an [`Error`]. The value
+/// kept stays, and the window and the warm reloads go on from the key's next call.
+///
+/// The runtime needs its timers: `enable_time` or `enable_all` on its builder, which `#[tokio::main]` and
+/// `#[tokio::test]` turn on. On a runtime without them, the worker of a warm key or of a window panics in tokio as it
+/// goes to sleep, and the read itself still returns. tokio gives no way to check it beforehand.
 ///
 /// A cache holds 10 000 keys at most, or the bound of [`max_capacity`](crate::CacheBuilder::max_capacity). A new key
 /// past the bound evicts the key least recently read, with its value and its warm reloads.
@@ -55,6 +59,9 @@ pub struct Cache<V, K: Shape = One> {
 pub struct One;
 
 /// A key of a cache of a value per key, `Cache<V, K>`: any type that is `Clone`, `Eq` and `Hash`.
+///
+/// A key's `Hash` and `Eq` must not call the cache that holds it. Its `Eq` runs under the cache's lock, which such a
+/// call waits for without end.
 pub trait Key: Clone + Eq + Hash + Send + Sync + 'static {}
 
 impl<T: Clone + Eq + Hash + Send + Sync + 'static> Key for T {}
@@ -118,12 +125,9 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
     ///
     /// # Errors
     ///
-    /// The error of the load this read waited for, or its panic.
-    ///
-    /// # Panics
-    ///
-    /// With "quoll-cache: get must be called within a Tokio runtime", as `tokio::spawn` does, when it must start a load
-    /// and no Tokio runtime runs here. A read that joins a running load, or one the key's worker runs next, does not.
+    /// The error of the load this read waited for, or its panic. An error when it must start a load and no Tokio
+    /// runtime runs here: "a cached value must load within a Tokio runtime, and none runs here". A read that joins a
+    /// running load, or one the key's worker runs next, gets that load's value.
     pub async fn get(&self) -> Result<V, Error> {
         self.family.get(()).await
     }
@@ -166,12 +170,9 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     ///
     /// # Errors
     ///
-    /// The error of the load this read waited for, or its panic.
-    ///
-    /// # Panics
-    ///
-    /// With "quoll-cache: get must be called within a Tokio runtime", as `tokio::spawn` does, when it must start a load
-    /// and no Tokio runtime runs here. A read that joins a running load, or one the key's worker runs next, does not.
+    /// The error of the load this read waited for, or its panic. An error when it must start a load and no Tokio
+    /// runtime runs here: "a cached value must load within a Tokio runtime, and none runs here". A read that joins a
+    /// running load, or one the key's worker runs next, gets that load's value.
     pub async fn get(&self, key: K) -> Result<V, Error> {
         self.family.get(key).await
     }

@@ -118,7 +118,12 @@ A `Policy` says how long a value is used once it is loaded.
 - A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
   `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it. With a `stale`, it is kept for
   its `stale`.
-- `warm()` needs a `fresh` above zero. It panics otherwise, and does not compile in a `const`.
+- `warm()` on a `fresh` of zero changes nothing: such a value has no time to be reloaded ahead in.
+  `Policy::fresh(Duration::ZERO).warm()` is `Policy::fresh(Duration::ZERO)`, from a `const`, from config or from an
+  `Expiry`. Changed on 2026-12-02: it panicked, and did not compile in a `const`.
+- A wait of 100 years or more never ends: a `fresh` whose warm reload would come that late, a `refresh_after` window
+  or a wait after a failure. tokio's timer cannot hold a deadline near the end of its clock, and a century is past
+  any wait an app means.
 
 `expire_after` takes one `Policy` for every value of the cache. A builder without it keeps its values until they are
 invalidated or evicted.
@@ -194,10 +199,14 @@ fn main() {
   app with one runtime, every load runs on it. The cache keeps no runtime of its own.
 - From a thread with no runtime, enter one with `handle.enter()`, or the load waits in the cache for the key's next
   call from a runtime.
-- There, a `get` that must start a load panics, as `tokio::spawn` does: "quoll-cache: get must be called within a
-  Tokio runtime". A `get` that joins a running load does not.
+- There, a `get` that must start a load returns an `Error` that is not a panic: "a cached value must load within a
+  Tokio runtime, and none runs here". A `get` that joins a running load gets its value. Changed on 2026-12-02: it
+  panicked, as `tokio::spawn` does.
 - There, `refresh`, `refresh_after` and the invalidations never panic. Their load waits for the key's next call. A key
   evicted meanwhile ends it, with an `Error` that is not a panic.
+- The runtime needs its timers: `enable_time` or `enable_all` on its builder, which `#[tokio::main]` and
+  `#[tokio::test]` turn on. On a runtime without them, the worker of a warm key or of a window panics in tokio as it
+  goes to sleep, and the read itself still returns. tokio gives no way to check it beforehand.
 - On a `current_thread` runtime, a load runs only while that runtime is driven, inside its `block_on`. A reader on
   another runtime waits for it. The cache cannot detect it, as tokio cannot.
 - A runtime that stops ends the load running on it and the refresh queued after it. Their readers get an `Error`
@@ -393,9 +402,13 @@ fn main() {
 - A key's `Clone` runs only for its load: a panic in it is the load's, an `Error` whose `is_panic()` is true.
 - A key's `Hash` or `Eq` that panics reaches the call that runs it, and leaves the cache as it was. The cache hashes
   a key once per call, and keeps its hash: its worker, an eviction and a table that grows never run them.
+- A key's `Hash` and `Eq` must not call the cache that holds it. Its `Eq` runs under the cache's lock, which such a
+  call waits for without end.
 - A panic in the `PartialEq` of a value, in the `Drop` of a key or of a value the cache replaces, invalidates or
   evicts, including when its last handle is dropped, or in the `Display` of an error the cache logs, is caught and
   logged at `WARN`. The key goes on loading, and the call that invalidated or evicted it returns.
+- The payload of each panic the cache catches is leaked, never dropped: its own `Drop` could panic again, out of the
+  catch. It costs a few bytes per panic.
 - Two panics at once abort the process, as everywhere in Rust: a value's `Clone` that panics in a read, then its
   `Drop` as the read unwinds.
 - In a quoll handler, `?` turns an `Error` into a `quoll::Error`. The one the load gave, when it was one, keeps its
@@ -426,6 +439,9 @@ async fn main() {
 ## Capacity
 
 - A cache holds 10 000 keys at most. `max_capacity(n)` sets another bound.
+- `max_capacity(0)` keeps no value: only the readers that come during a load share it, as with a `fresh` of zero.
+  Each `build` of such a cache logs it at `WARN`: "max_capacity(0): this cache keeps nothing". Changed on 2026-12-02:
+  it panicked.
 - A new key past the bound evicts the key least recently read, with its value and its warm reloads.
 - `changes(key)` and `refresh_after(key, window)` on a key with no entry yet make one, which counts toward the bound
   as a read key does. Many such keys that are never read evict the values that are.

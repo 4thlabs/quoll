@@ -10,7 +10,6 @@
 //! than by the map, so that a key whose load runs is never evicted.
 
 use std::hash::{BuildHasher, Hash, RandomState};
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -24,7 +23,7 @@ use crate::worker;
 use crate::{Changes, Error, Policy};
 
 /// The keys a cache holds when its builder gives no other bound.
-pub(crate) const CAPACITY: NonZeroUsize = NonZeroUsize::new(10_000).expect("not zero");
+pub(crate) const CAPACITY: usize = 10_000;
 
 /// What loads the value of a key.
 pub(crate) type Loader<K, V> = Arc<dyn Fn(K) -> BoxFuture<'static, Result<V, Error>> + Send + Sync>;
@@ -45,7 +44,7 @@ pub(crate) struct WeakFamily<K, V> {
 pub(crate) struct Inner<K, V> {
     pub(crate) chooser: Chooser<K, V>,
     pub(crate) loader: Loader<K, V>,
-    capacity: NonZeroUsize,
+    capacity: usize,
     /// The hasher of the keys, run out of the lock: the table keeps each key's hash.
     hasher: RandomState,
     table: Mutex<Table<K, V>>,
@@ -56,11 +55,7 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    pub(crate) fn new(
-        chooser: Chooser<K, V>,
-        loader: Loader<K, V>,
-        capacity: NonZeroUsize,
-    ) -> Self {
+    pub(crate) fn new(chooser: Chooser<K, V>, loader: Loader<K, V>, capacity: usize) -> Self {
         Self {
             inner: Arc::new(Inner {
                 chooser,
@@ -88,8 +83,8 @@ where
             // The user's `Clone` runs out of the lock.
             Found::Ready(kept) => Ok(kept.value.clone()),
             Found::Wait(done) => outcome(done).await,
-            // As `tokio::spawn` does, so that the cause shows at the first try.
-            Found::NoRuntime => panic!("quoll-cache: get must be called within a Tokio runtime"),
+            // The first read shows the cause, through its `Result`, as `Handle::try_current` does.
+            Found::NoRuntime => Err(Error::no_runtime()),
         }
     }
 
@@ -98,8 +93,8 @@ where
     }
 
     pub(crate) fn refresh_after(&self, key: K, window: Duration) {
-        // A window past the end of the clock never ends: it loads nothing.
-        let Some(end) = Instant::now().checked_add(window) else {
+        // A window of a century or more never ends: it loads nothing.
+        let Some(end) = crate::table::after(Instant::now(), window) else {
             return;
         };
 
