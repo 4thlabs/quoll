@@ -23,9 +23,9 @@ use crate::{ErrorKind, Route};
 /// The span records the status of the answer, or the error of a call that got none, and the
 /// [kind](crate::ErrorKind) of a failure in `error.type`, as OpenTelemetry's conventions name it: the code of an
 /// error status, `404`, or `connect`, `timeout`... A reqwest error of a status that a middleware fails the call with
-/// is `middleware`, with no status code: nothing says which client's answer it was. It holds no URL with its query,
-/// which may hold a credential: the error's message, which reqwest writes with the URL, shows its origin and its path
-/// alone. Added first, it is one span around the whole call, its attempts and its redirects.
+/// is `middleware`, with no status code: nothing says which client's answer it was. The error's message, which reqwest
+/// writes with the URL, holds no key of a query scheme: [`key`](super::key) takes it back out. Added first, it is one
+/// span around the whole call, its attempts and its redirects.
 ///
 /// ```no_run
 /// # use quoll::client;
@@ -79,7 +79,7 @@ impl ReqwestOtelSpanBackend for Operation {
                 }
             }
             Err(error) => {
-                let (message, chain) = without_urls(error);
+                let (message, chain) = messages(error);
 
                 span.record(OTEL_STATUS_CODE, "ERROR");
                 span.record(
@@ -93,15 +93,14 @@ impl ReqwestOtelSpanBackend for Operation {
     }
 }
 
-/// The message of `error`, and the messages of it and of each error it comes from joined with `: `, each URL in them
-/// without its credentials, its query, which may hold a credential, and its fragment. The one log of quoll that sees an
-/// error from outside before it is kept as a `Redacted`: it goes through the same scan.
-fn without_urls(error: &reqwest_middleware::Error) -> (String, String) {
+/// The message of `error`, and the messages of it and of each error it comes from joined with `: `. The key of a query
+/// scheme is not in them: [`key`](super::key), after `trace`, takes it back out on the way up.
+fn messages(error: &reqwest_middleware::Error) -> (String, String) {
     let mut chain = Vec::new();
     let mut current: Option<&(dyn StdError + 'static)> = Some(error);
 
     while let Some(error) = current {
-        chain.push(quoll_redact::stripped_text(&error.to_string()).into_owned());
+        chain.push(error.to_string());
         current = error.source();
     }
 

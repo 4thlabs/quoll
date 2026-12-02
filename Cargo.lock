@@ -1632,7 +1632,6 @@ dependencies = [
  "pin-project-lite",
  "quoll-cache",
  "quoll-macros",
- "quoll-redact",
  "reqwest 0.12.28",
  "reqwest 0.13.5",
  "reqwest-middleware",
@@ -1660,13 +1659,9 @@ dependencies = [
 name = "quoll-cache"
 version = "0.12.0"
 dependencies = [
- "anyhow",
  "cap",
  "futures-util",
  "hashbrown",
- "quoll-redact",
- "reqwest 0.13.5",
- "reqwest-middleware",
  "tokio",
  "tracing",
  "tracing-subscriber",

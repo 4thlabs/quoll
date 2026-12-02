@@ -191,7 +191,7 @@ fn deliver<V>(
         // waits for nothing: the field is left out.
         let retry_in = finished.retry_in.map(tracing::field::debug);
 
-        // With its sources, each URL in them stripped when the error was made.
+        // With its sources, as the load gave it: the app's writer scrubs what the logs show of it.
         tracing::warn!(
             error = error as &dyn std::error::Error,
             retry_in,

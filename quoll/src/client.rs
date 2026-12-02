@@ -185,8 +185,9 @@ pub fn basic(user: impl Into<String>, password: impl Into<String>) -> impl Middl
 /// - `scheme Session = cookie "session";`: as the cookie `session`, after the cookies the request already has, all in
 ///   one `Cookie` header; reqwest adds the cookies of its jar only to a request with no `Cookie` header, so none of
 ///   them is sent to a route that takes the scheme;
-/// - `scheme Token = query "token";`: as the key `token` of the query, after the route's own, which a log of the URL
-///   shows;
+/// - `scheme Token = query "token";`: as the key `token` of the query, after the route's own. On the way back, `key`
+///   takes that pair back out of the URL of the answer and of a reqwest error, so that no middleware before it, the
+///   closure of [`retry`], the call's error nor a log of any of them sees it; the route's own pairs stay;
 /// - `scheme Login = openid "...";`: in `Authorization: Bearer`.
 ///
 /// A route is told by the scheme's type, not its name: two contracts that each declare a `Key`, called through one
@@ -242,9 +243,15 @@ pub fn key<S: ClientScheme>(secret: impl Into<S::Secret>) -> impl Middleware {
         };
 
         match written {
-            Ok(added) => {
+            Ok(added) if added.query.is_empty() => {
                 apply(&mut request, added);
                 next.run(request, extensions)
+            }
+            Ok(added) => {
+                let pairs = added.query.clone();
+
+                apply(&mut request, added);
+                Box::pin(async move { taken_back(next.run(request, extensions).await, &pairs) })
             }
             Err(unsendable) => {
                 Box::pin(async move { Err(reqwest_middleware::Error::middleware(unsendable)) })
@@ -274,6 +281,90 @@ fn apply(request: &mut Request, added: Added) {
     for (key, value) in query {
         set_query_pair(request, &key, &value);
     }
+}
+
+/// `outcome` without the `pairs` that [`key`] added to the query: out of the URL of the answer, and of each reqwest
+/// error the error holds, as the rest of the chain and its middleware give them. The route's own pairs stay as they
+/// were written, and the error stays reqwest's.
+fn taken_back(
+    outcome: reqwest_middleware::Result<Response>,
+    pairs: &[(String, String)],
+) -> reqwest_middleware::Result<Response> {
+    let mut error = match outcome {
+        Ok(response) => return Ok(answer_without(response, pairs)),
+        Err(error) => error,
+    };
+
+    error_without(&mut error, pairs);
+    Err(error)
+}
+
+/// `response`, its URL without `pairs`. reqwest keeps the URL in a private field: the answer goes through
+/// `http::Response`, which keeps its extensions, the connection of a `101` among them, and comes back with the URL
+/// given by [`ResponseBuilderExt::url`](reqwest::ResponseBuilderExt::url).
+fn answer_without(response: Response, pairs: &[(String, String)]) -> Response {
+    let mut url = response.url().clone();
+
+    if !without_pairs(&mut url, pairs) {
+        return response;
+    }
+
+    let (mut parts, body) = http::Response::<reqwest::Body>::from(response).into_parts();
+    let marked = reqwest::ResponseBuilderExt::url(http::Response::builder(), url)
+        .body(())
+        .expect("a builder given only a URL builds a response");
+
+    parts.extensions.extend(marked.into_parts().0.extensions);
+    Response::from(http::Response::from_parts(parts, body))
+}
+
+/// Takes `pairs` out of the URL of each reqwest error `error` holds: itself, and in a middleware's error a reqwest error
+/// or a `reqwest_middleware::Error`, as `reqwest_middleware::Error::middleware` wraps them.
+fn error_without(error: &mut reqwest_middleware::Error, pairs: &[(String, String)]) {
+    let inner = match error {
+        reqwest_middleware::Error::Reqwest(error) => {
+            if let Some(url) = error.url_mut() {
+                without_pairs(url, pairs);
+            }
+            return;
+        }
+        reqwest_middleware::Error::Middleware(inner) => inner,
+    };
+
+    if let Some(url) = inner
+        .downcast_mut::<reqwest::Error>()
+        .and_then(reqwest::Error::url_mut)
+    {
+        without_pairs(url, pairs);
+    } else if let Some(error) = inner.downcast_mut::<reqwest_middleware::Error>() {
+        error_without(error, pairs);
+    }
+}
+
+/// Takes each of `pairs` out of the query of `url`, each other pair kept as it was written; whether one was there.
+fn without_pairs(url: &mut reqwest::Url, pairs: &[(String, String)]) -> bool {
+    let Some(query) = url.query() else {
+        return false;
+    };
+    let added = |segment: &&str| {
+        url::form_urlencoded::parse(segment.as_bytes())
+            .next()
+            .is_some_and(|(name, value)| {
+                pairs
+                    .iter()
+                    .any(|(key, secret)| *key == name && *secret == value)
+            })
+    };
+
+    if !query.split('&').any(|segment| added(&segment)) {
+        return false;
+    }
+
+    let kept: Vec<&str> = query.split('&').filter(|segment| !added(segment)).collect();
+    let kept = kept.join("&");
+
+    url.set_query((!kept.is_empty()).then_some(kept.as_str()));
+    true
 }
 
 /// Puts `name=value` at the end of the request's query, in the place of any value of `name` it has: a call of a

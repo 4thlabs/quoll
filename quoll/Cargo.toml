@@ -74,9 +74,6 @@ percent-encoding = "2"
 pin-project-lite = "0.2"
 quoll-macros = { version = "0.12.0", path = "../quoll-macros" }
 quoll-cache = { version = "0.12.0", path = "../quoll-cache", optional = true }
-# The one type of every error from outside that an error of quoll keeps, its text stripped of the URLs' credentials,
-# queries and fragments, as quoll-cache keeps a load's error. It has no dependency.
-quoll-redact = { version = "0.12.0", path = "../quoll-redact" }
 # TLS through rustls with the platform's roots, and the system's proxy settings, as reqwest's defaults have them.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"], optional = true }
 reqwest-middleware = { version = "0.5", optional = true }
