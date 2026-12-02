@@ -139,7 +139,7 @@ pub(crate) struct Finished<V> {
     pub(crate) tell: Option<Arc<Tell<V>>>,
     /// The value replaced, which the user's `Drop` drops out of the lock.
     pub(crate) replaced: Option<Arc<Kept<V>>>,
-    /// The wait before a load with no reader, after a failed load of the key.
+    /// The wait before a load with no reader, after a failed load of a key that keeps a value.
     pub(crate) retry_in: Option<Duration>,
 }
 
@@ -432,6 +432,11 @@ where
             return Step::Exit;
         };
         let ends = if let Some(next) = entry.next.take() {
+            // A window that has ended is this load too: its events came before it starts.
+            if entry.window.is_some_and(|end| end <= now) {
+                entry.window = None;
+            }
+
             Some(next)
         } else if entry.window.is_some_and(|end| end <= now) {
             entry.window = None;
@@ -491,17 +496,18 @@ where
         entry.loading = None;
         entry.tried = Some(now);
 
-        // Nothing is kept of a failed load: the value before it stays, and the next load with no reader waits.
+        // Nothing is kept of a failed load: the value before it stays, and the next load with no reader waits. With no
+        // value kept, no load has a reader to lack: nothing retries.
         let Some(kept) = kept else {
-            let wait = entry
+            let retry_in = entry
                 .kept
                 .as_ref()
-                .map_or(Duration::ZERO, |kept| kept.policy.retry_after(entry.failed));
+                .map(|kept| kept.policy.retry_after(entry.failed));
 
-            entry.failed = Some(wait);
+            entry.failed = retry_in;
 
             return Finished {
-                retry_in: Some(wait),
+                retry_in,
                 ..Finished::orphan()
             };
         };

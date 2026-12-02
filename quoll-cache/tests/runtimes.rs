@@ -127,15 +127,16 @@ fn a_refresh_from_a_runtime_that_stops_leaves_the_warm_reloads_running() {
 
     let other = Builder::new_current_thread().enable_time().build().unwrap();
 
-    // Asked while the warm reload sleeps: the key's worker, on the first runtime, loads it.
-    assert_eq!(
-        other.block_on(async { value.refresh().await }).ok(),
-        Some(2)
-    );
+    // Asked from another runtime, whether the warm reload sleeps or runs: the key's worker, on the first runtime,
+    // loads it.
+    let refreshed = other.block_on(async { value.refresh().await });
+
+    assert!(refreshed.is_ok_and(|ended| ended >= 2));
     drop(other);
 
-    // A load every 300 ms, on the first runtime.
-    let reloaded = warm.block_on(async { timeout(10 * SECOND, loads.have_ended(4)).await });
+    // Two more warm reloads, on the first runtime.
+    let ended = loads.ended();
+    let reloaded = warm.block_on(async { timeout(10 * SECOND, loads.have_ended(ended + 2)).await });
 
     assert!(reloaded.is_ok(), "warm still");
 }
@@ -485,13 +486,18 @@ async fn an_idle_key_has_no_task_and_a_warm_key_one() {
         fresh.get(key).await.unwrap();
         warm.get(key).await.unwrap();
     }
-    tokio::task::yield_now().await;
-
     let metrics = tokio::runtime::Handle::current().metrics();
+    // The workers of the fresh keys exit once their load is told; the warm ones sleep until 54 s.
+    let settled = timeout(SECOND, async {
+        while metrics.num_alive_tasks() != 10 {
+            sleep(MILLISECOND).await;
+        }
+    })
+    .await;
 
-    assert_eq!(
-        metrics.num_alive_tasks(),
-        10,
-        "one sleeping worker per warm key"
+    assert!(
+        settled.is_ok(),
+        "one sleeping worker per warm key: {} tasks",
+        metrics.num_alive_tasks()
     );
 }
