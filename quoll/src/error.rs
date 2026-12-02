@@ -164,8 +164,8 @@ impl Error {
     /// A 500 for a failure of the server's own. The server logs `error` through `tracing` and never sends it: the
     /// caller sees the status alone.
     ///
-    /// With the `client` feature, the URL of each reqwest error in `error` keeps its origin and its path alone, as
-    /// the client's own errors do: the log shows no credentials and no query, where a query scheme sends its key, and
+    /// With the `client` feature, or quoll-cache's `reqwest` in the same build, the URL of each reqwest error in
+    /// `error` keeps its origin and its path alone, as the client's own errors do: the log shows no credentials and no query, where a query scheme sends its key, and
     /// no fragment. A reqwest error given as `error`, alone or as the error of a reqwest-middleware chain, is stripped
     /// in place and keeps its type. One among the sources of an error type of the application's own is behind `&`:
     /// the logged error is then a copy of the messages of `error` and of its sources, which keeps their text, not
@@ -179,9 +179,16 @@ impl Error {
     /// assert_eq!(error.unwrap_err().status(), Some(http::StatusCode::INTERNAL_SERVER_ERROR));
     /// ```
     pub fn internal(error: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
-        let error = error.into();
-        #[cfg(feature = "client")]
-        let error = client::without_query(error);
+        let mut error = error.into();
+
+        // quoll-redact strips what the build's features reach: quoll's `client` turns them on, and so does
+        // quoll-cache's `reqwest` in a server without `client`.
+        quoll_redact::strip_urls(&mut *error);
+
+        let error: Box<dyn StdError + Send + Sync> = match quoll_redact::shown(&*error) {
+            Some(shown) => Box::new(shown),
+            None => error,
+        };
 
         Self::internal_of(StatusCode::INTERNAL_SERVER_ERROR, error)
     }

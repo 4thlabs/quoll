@@ -7,7 +7,8 @@
 //!
 //! The entry's worker acts on it (see [`crate::worker`]). A key has a worker only while it has something to do. An
 //! entry dropped, by an invalidation, an eviction or its cache, wakes its worker, which then finds the entry gone and
-//! exits. An invalidation with a load asked for moves the worker to the key's new entry instead, to run that load.
+//! exits. An invalidation while a load runs, or with a load asked for, moves the worker to the key's new entry instead:
+//! the key's next load starts once the running one ends, so that a key has one load at a time.
 
 use std::hash::Hash;
 use std::num::NonZeroUsize;
@@ -85,6 +86,9 @@ pub(crate) struct Entry<V> {
     /// The end of a `refresh_after` window.
     window: Option<Instant>,
     worker: Option<Worker>,
+    /// Its worker still runs the load of the entry an invalidation removed. Until that load ends, the entry is not
+    /// evicted: a new entry of its key would start a second load beside it.
+    orphan_runs: bool,
     tell: Option<Arc<Tell<V>>>,
 }
 
@@ -175,6 +179,7 @@ impl<V> Entry<V> {
             next: None,
             window: None,
             worker: None,
+            orphan_runs: false,
             tell: None,
         }
     }
@@ -192,7 +197,7 @@ impl<V> Entry<V> {
 
         if age < kept.policy.usable_for() {
             // A running load reloads it already. After a failure, the reload waits.
-            if self.loading.is_none() && self.reload_due().is_none_or(|due| due <= now) {
+            if self.loading.is_none() && self.reload_due().is_some_and(|due| due <= now) {
                 self.next.get_or_insert_with(|| watch::Sender::new(None));
             }
 
@@ -246,7 +251,8 @@ impl<V> Entry<V> {
         Found::Wait(self.refresh())
     }
 
-    /// When a load with no reader may start: `fresh` after the last load ended, or its wait when it failed.
+    /// When a load with no reader may start: `fresh` after the last load ended, or its wait when it failed. `None`
+    /// when it is past the end of the clock, and never due.
     fn reload_due(&self) -> Option<Instant> {
         let kept = self.kept.as_ref()?;
 
@@ -341,6 +347,7 @@ where
                 .find(|(key, entry)| {
                     *key != new
                         && entry.loading.is_none()
+                        && !entry.orphan_runs
                         && (entry.next.is_none() || entry.worker.is_none())
                 })
                 .map(|(key, _)| key.clone());
@@ -352,7 +359,8 @@ where
 
     /// Removes `key`, for an invalidation: its value, its window, its warm reloads and what follows its changes go to
     /// `dropped`. Its running load becomes an orphan, which answers its readers and keeps nothing. A load asked for
-    /// still runs: it is the first load of the key's new entry, which keeps it.
+    /// still runs: it is the first load of the key's new entry, which keeps it. While the orphan runs, the key's new
+    /// entry keeps its worker, so that a load asked for after the invalidation starts once the orphan ends.
     pub(crate) fn remove(
         &mut self,
         key: &K,
@@ -365,16 +373,18 @@ where
         };
 
         // The orphan's readers hold their own receivers: the entry's is not one, so that a failure no reader waits
-        // for is still logged.
-        removed.loading = None;
+        // for is still logged. An entry invalidated again before its worker's orphan ended still has it running.
+        let runs = removed.loading.take().is_some() || removed.orphan_runs;
+        let orphan_runs = runs && removed.worker.is_some();
 
-        if let Some(next) = removed.next.take() {
+        if removed.next.is_some() || orphan_runs {
             let mut entry = Entry::new();
 
-            // The key's worker goes with the load asked for: it runs it once its orphan load ends, on its runtime,
-            // whether or not this call has one.
-            entry.next = Some(next);
+            // The key's worker goes with its running load and with the load asked for: it runs the next load once
+            // its orphan ends, on its runtime, whether or not this call has one.
+            entry.next = removed.next.take();
             entry.worker = removed.worker.take();
+            entry.orphan_runs = orphan_runs;
             self.entries.put(key.clone(), entry);
             spawns.extend(self.settle(key, inner));
         }
@@ -431,6 +441,10 @@ where
             // Invalidated or evicted: an orphan.
             return Step::Exit;
         };
+
+        // The worker is free: the load it ran has ended.
+        entry.orphan_runs = false;
+
         let ends = if let Some(next) = entry.next.take() {
             // A window that has ended is this load too: its events came before it starts.
             if entry.window.is_some_and(|end| end <= now) {
@@ -497,17 +511,17 @@ where
         entry.tried = Some(now);
 
         // Nothing is kept of a failed load: the value before it stays, and the next load with no reader waits. With no
-        // value kept, no load has a reader to lack: nothing retries.
+        // value kept, no load has a reader to lack: nothing retries. Nor does a value that is neither warm nor read
+        // stale, which no load with no reader reloads: the log gives no wait.
         let Some(kept) = kept else {
-            let retry_in = entry
-                .kept
-                .as_ref()
-                .map(|kept| kept.policy.retry_after(entry.failed));
+            let policy = entry.kept.as_ref().map(|kept| kept.policy);
 
-            entry.failed = retry_in;
+            entry.failed = policy.map(|policy| policy.retry_after(entry.failed));
 
             return Finished {
-                retry_in,
+                retry_in: entry
+                    .failed
+                    .filter(|_| policy.is_some_and(|policy| policy.reloads_alone())),
                 ..Finished::orphan()
             };
         };
@@ -540,6 +554,7 @@ where
 
         entry.worker = None;
         entry.loading = None;
+        entry.orphan_runs = false;
         entry.next.take()
     }
 }

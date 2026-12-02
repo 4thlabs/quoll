@@ -66,8 +66,9 @@ cargo quoll dev                                                    # the notes s
   from git, at the same tag as `quoll`. `quoll`'s feature `server` depends on it, for `From<quoll_cache::Error>`. Its
   spec is `docs/cache.md`, whose Rust blocks the guides' crate runs. Its feature `reqwest` strips the URLs of a
   load's reqwest errors, and its tests of it are `tests/redacted.rs`, which run with `--features reqwest`.
-- `quoll-redact/`: the URLs of reqwest's errors without their credentials, query and fragment. It serves `quoll`'s
-  `client` and `quoll-cache`, which depend on it, and users never name it: its API follows theirs. With no feature
+- `quoll-redact/`: the URLs of reqwest's errors without their credentials, query and fragment. It serves `quoll`
+  and `quoll-cache`, which always depend on it, and users never name it: its API follows theirs. `quoll`'s `client`
+  and `quoll-cache`'s `reqwest` turn its stripping on. With no feature
   it strips nothing and has no dependency; `reqwest` and `reqwest-middleware` reach those crates' errors.
 - `quoll-cli/`: the binary `cargo-quoll`, which runs `cargo quoll gen`, `build` and `dev`. A workspace configures it in
   its `[workspace.metadata.quoll]`, like the notes example does. It does not depend on `quoll`: it runs the contract's

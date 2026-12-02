@@ -153,7 +153,8 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
     }
 
     /// Drops the value and its warm reloads: the next read waits for a new load. A load running now still answers its
-    /// readers, and keeps nothing. A refresh queued after that load still loads once it ends, and keeps its value.
+    /// readers, and keeps nothing. A refresh queued after that load still loads once it ends, and keeps its value. Any
+    /// load the value needs afterwards also starts once it ends: a key has one load at a time.
     pub fn invalidate(&self) {
         self.family.invalidate_all();
     }
@@ -186,11 +187,17 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
 
     /// Starts a load of `key` once `window` has passed. The `refresh_after` calls of the key that come meanwhile join
     /// it. The key invalidated during the window is not loaded.
+    ///
+    /// A key with no entry yet gets one, which counts toward [`max_capacity`](crate::CacheBuilder::max_capacity) as a read
+    /// key does: many keys that are never read evict the values that are.
     pub fn refresh_after(&self, key: K, window: Duration) {
         self.family.refresh_after(key, window);
     }
 
     /// Follows the value of `key`: each value a load keeps from now on, when it differs from the one before it.
+    ///
+    /// A key with no entry yet gets one, which counts toward [`max_capacity`](crate::CacheBuilder::max_capacity) as a read
+    /// key does: many keys that are never read evict the values that are.
     #[must_use]
     pub fn changes(&self, key: K) -> Changes<V>
     where
@@ -201,7 +208,7 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
 
     /// Drops the value of `key` and its warm reloads: its next read waits for a new load. A load of it running now
     /// still answers its readers, and keeps nothing. A refresh queued after that load still loads once it ends, and
-    /// keeps its value.
+    /// keeps its value. Any load the key needs afterwards also starts once it ends: a key has one load at a time.
     pub fn invalidate(&self, key: &K) {
         self.family.invalidate(key);
     }
