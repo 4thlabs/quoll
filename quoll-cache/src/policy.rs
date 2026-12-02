@@ -15,7 +15,8 @@ use std::time::Duration;
 ///
 /// A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
 /// `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it, unless a
-/// [`Changes`](crate::Changes) follows its key: then it is kept for its followers, and a read still waits for a load.
+/// [`Changes`](crate::Changes) follows its key: then it is kept for its followers until the last one is dropped, and
+/// a read still waits for a load.
 /// With a `stale`, it is kept for its `stale`.
 ///
 /// ```

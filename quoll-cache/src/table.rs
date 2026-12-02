@@ -167,6 +167,13 @@ pub(crate) enum Step<V> {
     Exit,
 }
 
+/// What the last follower's drop takes out of an entry: the state told, and a value usable for no time, kept for
+/// the followers alone, with its failure.
+pub(crate) type Unfollowed<V> = (
+    Option<watch::Sender<Told<V>>>,
+    (Option<Arc<Kept<V>>>, Option<Error>),
+);
+
 /// What a load replaced: the value, the error and the state told before, whose `Drop`, the user's, runs out of the
 /// lock.
 pub(crate) type Replaced<V> = (Option<Arc<Kept<V>>>, Option<Error>, Option<Told<V>>);
@@ -582,23 +589,33 @@ impl<K, V> Table<K, V> {
     }
 
     /// Counts what follows the changes of `key`, one of whose followers went: with none left, the key goes back to its
-    /// policy. Its worker, which slept until a follower's warm reload, wakes to decide again, and an entry left with
-    /// nothing is removed. It spawns nothing: it runs as a follower drops. The state told is given back, to be
-    /// dropped out of the lock.
+    /// policy, and a value usable for no time, kept for the followers alone, goes with its failure. Its worker, which
+    /// slept until a follower's warm reload, wakes to decide again, and an entry left with nothing is removed. It
+    /// spawns nothing: it runs as a follower drops. What it takes out is given back, to be dropped out of the lock.
     pub(crate) fn unfollow(
         &mut self,
         hash: u64,
         key: &Arc<K>,
         dropped: &mut Vec<Removed<K, V>>,
-    ) -> Option<watch::Sender<Told<V>>> {
+    ) -> Option<Unfollowed<V>> {
         let at = self.entries.find_same(hash, key)?;
         let entry = self.entries.get_mut(at);
         let told = entry.told.take_if(|told| told.receiver_count() == 0);
+        let unkept = if told.is_some()
+            && entry
+                .kept
+                .as_ref()
+                .is_some_and(|kept| kept.policy.usable_for().is_zero())
+        {
+            (entry.kept.take(), entry.failure.take())
+        } else {
+            (None, None)
+        };
         let due = entry.due(Instant::now());
 
         entry.rouse(due);
         self.leave(at, dropped);
-        told
+        Some((told, unkept))
     }
 
     /// What the worker `worker` of `key` does next.
@@ -775,6 +792,12 @@ impl<K, V> Table<K, V> {
         }
 
         let next = entry.next.take();
+
+        // A follower that waits wakes and calls the key, which gives it a worker on the follower's runtime: its warm
+        // reloads go on with no other call.
+        if let Some(told) = &entry.told {
+            told.send_modify(|_| ());
+        }
 
         self.leave(at, dropped);
         next
