@@ -9,9 +9,9 @@ use super::Error;
 ///
 /// Any other error, or a panic, is a failure of the server's own, as [`Error::internal`] is, answered 502: the server
 /// logs it, with its sources, and never sends it. The caller sees the status alone, as the load's error may hold a
-/// URL, a key or a query that is not the caller's to read. quoll-cache made that error without the credentials, the
-/// query and the fragment of each reqwest URL in it, by the rule of [`Error::internal`]. quoll's `client` feature
-/// turns that on, as quoll-cache's own `reqwest` feature does.
+/// URL, a key or a query that is not the caller's to read. quoll-cache kept that error as quoll keeps every error from
+/// outside, by the rule of [`Error::internal`]: each URL written in its text or its sources shows without its
+/// credentials, its query and its fragment, whatever its type, in every build.
 ///
 /// The error of an api with `#[error(F)]`, a `quoll::Error<F>`, is not a `quoll::Error`: a load that returns one
 /// converts it with `.map_err(<quoll::Error>::from)`, so that it keeps its status, its headers and its text, as `?`
