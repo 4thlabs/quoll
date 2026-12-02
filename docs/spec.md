@@ -2,7 +2,7 @@
 # The REST contract
 
 > [!NOTE]
-> **Validated** by the maintainer on 2026-12-01.
+> **Validated** by the maintainer on 2026-12-02.
 
 A modern, type-safe REST toolkit for Rust: from a client for any API to the server behind your frontend. A REST contract written once in Rust, from which a macro generates a server on axum, a client on reqwest and an OpenAPI 3.1 document; the document feeds whatever generator of OpenAPI the frontend chooses, orval, openapi-typescript, hey-api, Kiota..., which `cargo quoll` runs. No UI. It takes the REST spec of the C++ Quoll, now [quoll-http](https://github.com/4thlabs/quoll-http), as its model.
 
@@ -137,6 +137,14 @@ Decided by the maintainer:
 - **2026-12-01**:
   - values are kept on the server by one engine in a crate of its own, `quoll-cache`, with no dependency on `quoll`, which any async call of an app reads, a `Cache` field of its state ([#156](https://github.com/4thlabs/quoll/issues/156)); its spec is [Caching](cache.md);
   - the feature `server` of `quoll` depends on it, `quoll::Error` is `Clone`, and `From<quoll_cache::Error> for quoll::Error` gives the `quoll::Error` the load gave, else a 502 of the server's own, logged with its sources and answered with its status alone, as an internal error is, so that a handler writes `self.forecasts.get(city).await?`.
+- **2026-12-02**, the engine of `quoll-cache` once reviewed ([#156](https://github.com/4thlabs/quoll/issues/156)), each rule written in [Caching](cache.md):
+  - a key's work runs on the Tokio runtime of the call that gives it, or on the one its worker already runs on; the cache keeps no runtime of its own, and a thread with no runtime enters one with `handle.enter()`, or its load waits for the key's next call; there, a `get` that must start a load panics with "quoll-cache: get must be called within a Tokio runtime", and `refresh`, `refresh_after` and the invalidations never panic; a runtime that stops ends its running and queued loads with an `Error` that is not a panic, and the value kept stays; a load on a `current_thread` runtime runs only while it is driven, which is documented, not detected; rejected: running on the last runtime the cache saw, which can stop or be left undriven unknown to the cache, and `CacheBuilder::runtime(&Handle)`, left for later;
+  - a refresh queued at an invalidation is kept by the key's new entry, and starts once the running load ends, on the key's worker: a key has one load at a time, across an invalidation too;
+  - an error the load gave that is not a `quoll::Error` is a 502 with a fixed body, its cause logged with its sources, the query and credentials of each reqwest URL stripped; a `quoll::Error<F>` is converted in the load with `.map_err(<quoll::Error>::from)` to keep its status, headers and text;
+  - a value usable for no time, `fresh` of zero and no `stale`, is not kept;
+  - a panic in the user's code, the load, the `Expiry`, the `Display` of an error the cache logs, a `PartialEq` or a `Drop`, is caught and logged, and the key goes on loading;
+  - after a failed load, a load with no reader, a stale read's or a warm one, waits 2 s, doubled at each failure in a row, up to `fresh`; a read with no usable value, a `refresh` and the end of a `refresh_after` window load at once; a success, an invalidation or an eviction end the wait; the `WARN` of a failure no reader waits for gives `retry_in`; `Policy::retry(first)` sets the first wait, `Duration::ZERO` trying again at the next read; rejected: a fixed wait of `fresh`, which sees a source back only `fresh` later, a cap of 60 s, which asks a rate-limited source more than when it answers, and log throttling alone, which leaves the loads;
+  - a warm value is reloaded at 9/10 of `fresh` after each load ends, so that a reload that ends within the last tenth leaves no reader waiting.
 
 ## Stack and crates
 

@@ -12,6 +12,7 @@
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use lru::LruCache;
 use tokio::runtime::Handle;
@@ -73,8 +74,11 @@ pub(crate) struct Table<K, V> {
 /// All the state of one key.
 pub(crate) struct Entry<V> {
     kept: Option<Arc<Kept<V>>>,
-    /// When the last load ended, whatever it gave: a warm value is reloaded `fresh` after it.
+    /// When the last load ended, whatever it gave: the loads with no reader start from it.
     tried: Option<Instant>,
+    /// The wait after the last load, when it failed: the policy's `retry`, doubled at each failure in a row, up to
+    /// `fresh`.
+    failed: Option<Duration>,
     loading: Option<Loading<V>>,
     /// The load asked for, by a refresh or a read, which the worker starts once it is free.
     next: Option<Ends<V>>,
@@ -98,10 +102,14 @@ struct Worker {
     until: Option<Instant>,
 }
 
-/// Whether finding an entry counts as a read of its key, which keeps it from eviction.
+/// Whether finding an entry counts as a read of its key, which keeps it from eviction, and whether a key with no
+/// entry gets one.
 #[derive(Clone, Copy)]
 pub(crate) enum Touch {
     Read,
+    /// A read that makes no entry: from a thread with no runtime, a new key would need a load that nothing runs, and
+    /// its entry could evict a key that is read.
+    ReadFound,
     Other,
 }
 
@@ -131,6 +139,19 @@ pub(crate) struct Finished<V> {
     pub(crate) tell: Option<Arc<Tell<V>>>,
     /// The value replaced, which the user's `Drop` drops out of the lock.
     pub(crate) replaced: Option<Arc<Kept<V>>>,
+    /// The wait before a load with no reader, after a failed load of the key.
+    pub(crate) retry_in: Option<Duration>,
+}
+
+impl<V> Finished<V> {
+    /// The end of a load that is no longer the key's: it changes nothing.
+    pub(crate) fn orphan() -> Self {
+        Self {
+            tell: None,
+            replaced: None,
+            retry_in: None,
+        }
+    }
 }
 
 impl<V> Kept<V> {
@@ -149,6 +170,7 @@ impl<V> Entry<V> {
         Self {
             kept: None,
             tried: None,
+            failed: None,
             loading: None,
             next: None,
             window: None,
@@ -169,8 +191,8 @@ impl<V> Entry<V> {
         }
 
         if age < kept.policy.usable_for() {
-            // A running load reloads it already.
-            if self.loading.is_none() {
+            // A running load reloads it already. After a failure, the reload waits.
+            if self.loading.is_none() && self.reload_due().is_none_or(|due| due <= now) {
                 self.next.get_or_insert_with(|| watch::Sender::new(None));
             }
 
@@ -224,12 +246,28 @@ impl<V> Entry<V> {
         Found::Wait(self.refresh())
     }
 
-    /// When a warm value is reloaded: `fresh` after its last load ended, whatever that load gave.
+    /// When a load with no reader may start: `fresh` after the last load ended, or its wait when it failed.
+    fn reload_due(&self) -> Option<Instant> {
+        let kept = self.kept.as_ref()?;
+
+        // Past the end of the clock: never due.
+        self.tried?
+            .checked_add(self.failed.unwrap_or(kept.policy.fresh_for()))
+    }
+
+    /// When a warm value is reloaded: at 9/10 of `fresh` after the last load ended, so that a load that ends within
+    /// the last tenth leaves no reader waiting, or at the end of its wait when it failed. A wait of zero would loop on
+    /// a source that fails: the reload then waits as after a success.
     fn warm_due(&self) -> Option<Instant> {
         let kept = self.kept.as_ref().filter(|kept| kept.policy.is_warm())?;
+        let fresh = kept.policy.fresh_for();
+        let wait = match self.failed {
+            Some(wait) if !wait.is_zero() => wait,
+            _ => fresh - fresh / 10,
+        };
 
-        // Fresh past the end of the clock: never due.
-        self.tried?.checked_add(kept.policy.fresh_for())
+        // Past the end of the clock: never due.
+        self.tried?.checked_add(wait)
     }
 
     /// When the key has something to do: now for a load asked for, else the window's end or the warm reload.
@@ -263,26 +301,30 @@ where
         }
     }
 
-    /// The entry of `key`, made when it has none, which may evict the keys least recently read past `capacity`: they
-    /// go to `dropped`, for the caller to drop out of the lock.
+    /// The entry of `key`, made when it has none but for [`Touch::ReadFound`], which may evict the keys least recently
+    /// read past `capacity`: they go to `dropped`, for the caller to drop out of the lock.
     pub(crate) fn entry(
         &mut self,
         key: &K,
         touch: Touch,
         capacity: NonZeroUsize,
         dropped: &mut Vec<Entry<V>>,
-    ) -> &mut Entry<V> {
+    ) -> Option<&mut Entry<V>> {
         let found = match touch {
-            Touch::Read => self.entries.get(key).is_some(),
+            Touch::Read | Touch::ReadFound => self.entries.get(key).is_some(),
             Touch::Other => self.entries.contains(key),
         };
 
         if !found {
+            if let Touch::ReadFound = touch {
+                return None;
+            }
+
             self.entries.put(key.clone(), Entry::new());
             self.evict(key, capacity, dropped);
         }
 
-        self.entries.peek_mut(key).expect("found or made above")
+        self.entries.peek_mut(key)
     }
 
     /// Evicts the keys least recently read past `capacity`, but `new` and the keys whose load runs or is about to:
@@ -325,6 +367,7 @@ where
         // The orphan's readers hold their own receivers: the entry's is not one, so that a failure no reader waits
         // for is still logged.
         removed.loading = None;
+
         if let Some(next) = removed.next.take() {
             let mut entry = Entry::new();
 
@@ -442,34 +485,41 @@ where
                 .is_some_and(|loading| loading.id == load)
         });
         let Some(entry) = entry else {
-            return Finished {
-                tell: None,
-                replaced: None,
-            };
+            return Finished::orphan();
         };
 
         entry.loading = None;
         entry.tried = Some(now);
 
-        // Nothing is kept of a failed load: the value before it stays.
+        // Nothing is kept of a failed load: the value before it stays, and the next load with no reader waits.
         let Some(kept) = kept else {
+            let wait = entry
+                .kept
+                .as_ref()
+                .map_or(Duration::ZERO, |kept| kept.policy.retry_after(entry.failed));
+
+            entry.failed = Some(wait);
+
             return Finished {
-                tell: None,
-                replaced: None,
+                retry_in: Some(wait),
+                ..Finished::orphan()
             };
         };
+
+        entry.failed = None;
 
         // A value read for no time at all is not kept: only the readers of its load share it.
         if kept.policy.usable_for().is_zero() {
             return Finished {
-                tell: None,
                 replaced: entry.kept.take(),
+                ..Finished::orphan()
             };
         }
 
         Finished {
             replaced: entry.kept.replace(kept),
             tell: entry.tell.clone(),
+            retry_in: None,
         }
     }
 

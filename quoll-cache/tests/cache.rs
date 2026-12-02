@@ -1,13 +1,13 @@
 //! The rules of a cache, each on paused time: the clock moves only when every task waits.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use quoll_cache::{Cache, Expiry, One, Policy, Tags};
 use tokio::sync::watch;
-use tokio::time::{Instant, advance, sleep, timeout};
+use tokio::time::{Instant, advance, sleep, sleep_until, timeout};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -264,12 +264,16 @@ async fn a_warm_value_reloads_with_no_reader() {
     let reload = Instant::now();
 
     source.started(4).await;
-    assert_eq!(reload.elapsed(), 22 * SECOND, "10 s after each load ends");
+    assert_eq!(reload.elapsed(), 20 * SECOND, "9 s after each load ends");
+
+    let asked = Instant::now();
+
     assert_eq!(
         value.get().await.ok(),
         Some(2),
         "never stale, never waited for"
     );
+    assert_eq!(asked.elapsed(), Duration::ZERO, "read at once");
 
     drop(value);
     sleep(60 * SECOND).await;
@@ -277,7 +281,7 @@ async fn a_warm_value_reloads_with_no_reader() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_warm_value_that_fails_is_tried_again_fresh_after() {
+async fn a_warm_value_that_fails_is_tried_again_after_a_wait_that_doubles_up_to_fresh() {
     let source = Source::new(SECOND);
     let value = cached(
         Policy::fresh(10 * SECOND).stale(Duration::MAX).warm(),
@@ -290,13 +294,13 @@ async fn a_warm_value_that_fails_is_tried_again_fresh_after() {
 
     let failing = Instant::now();
 
-    // Loads start at 0 s, then 11 s, 22 s... 99 s: one try 10 s after each ends.
-    source.started(10).await;
-    assert_eq!(
-        failing.elapsed(),
-        98 * SECOND,
-        "one try per 11 s, no loop and no backoff"
-    );
+    // The warm reload 9 s after the first load ended, then after each 1 s failure a wait of 2 s, 4 s, 8 s, then 10 s,
+    // the value's fresh.
+    for (load, at) in [(2, 9), (3, 12), (4, 17), (5, 26), (6, 37), (7, 48), (8, 59)] {
+        source.started(load).await;
+        assert_eq!(failing.elapsed(), at * SECOND, "load {load}");
+    }
+
     assert_eq!(
         value.get().await.ok(),
         Some(1),
@@ -637,7 +641,7 @@ async fn a_failed_load_goes_to_its_readers_and_is_not_kept() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_reload_keeps_the_stale_value() {
+async fn a_failed_reload_keeps_the_stale_value_and_the_next_one_waits() {
     let source = Source::new(SECOND);
     let value = cached(Policy::fresh(10 * SECOND).stale(60 * SECOND), &source);
 
@@ -646,19 +650,44 @@ async fn a_failed_reload_keeps_the_stale_value() {
     advance(20 * SECOND).await;
     assert_eq!(value.get().await.ok(), Some(1));
     source.ended(2).await;
+
+    let failed = Instant::now();
+
     assert_eq!(
         value.get().await.ok(),
         Some(1),
         "the reload failed: the stale value stays"
     );
-    source.started(3).await;
+    advance(SECOND).await;
+    assert_eq!(value.get().await.ok(), Some(1));
+    assert_eq!(
+        source.loads(),
+        2,
+        "within the wait, a stale read loads nothing"
+    );
 
+    advance(SECOND).await;
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.started(3).await;
+    assert_eq!(
+        failed.elapsed(),
+        2 * SECOND,
+        "the first read after the wait"
+    );
+    source.ended(3).await;
+
+    // The third load failed: the wait is 4 s now. Past `fresh + stale`, a read loads at once, and gets its error.
     advance(60 * SECOND).await;
+
+    let asked = Instant::now();
+
     assert_eq!(
         value.get().await.unwrap_err().to_string(),
         "the source is down",
         "expired"
     );
+    assert_eq!(asked.elapsed(), SECOND, "its own load");
+    assert_eq!(source.loads(), 4);
 }
 
 #[tokio::test(start_paused = true)]
@@ -785,11 +814,7 @@ async fn an_evicted_key_stops_its_warm_reloads() {
     let evicted = Instant::now();
 
     source.started(2 + 3).await;
-    assert_eq!(
-        evicted.elapsed(),
-        30 * SECOND,
-        "2 alone reloads, every 10 s"
-    );
+    assert_eq!(evicted.elapsed(), 27 * SECOND, "2 alone reloads, every 9 s");
 }
 
 /// An informer: loaded at the start, refreshed at each event, warm as the net for an event lost.
@@ -1236,4 +1261,189 @@ async fn a_drop_that_panics_leaves_an_eviction_or_an_invalidation_returning() {
     keys.get(1).await.unwrap();
     breaks.store(true, Ordering::SeqCst);
     keys.invalidate(&1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warm_value_is_read_at_once_at_each_instant_around_its_reload() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND).warm(), &source);
+
+    value.get().await.unwrap();
+
+    let loaded = Instant::now();
+
+    // The reload starts 9 s after the load ended, and ends at 10 s, when the value stops being fresh.
+    for tenths in 80..=125 {
+        sleep_until(loaded + tenths * SECOND / 10).await;
+
+        let asked = Instant::now();
+
+        value.get().await.unwrap();
+        assert_eq!(asked.elapsed(), Duration::ZERO, "at {tenths}/10 s");
+    }
+
+    assert_eq!(source.loads(), 2);
+}
+
+/// A value kept by `policy` and loaded from a source that fails from its second load on, a stale read's reload at
+/// 21 s, which has just failed.
+async fn failing(policy: Policy) -> (Arc<Source>, Cache<u64>) {
+    let source = Source::new(SECOND);
+    let value = cached(policy, &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.fail.store(true, Ordering::SeqCst);
+    advance(20 * SECOND).await;
+    assert_eq!(value.get().await.ok(), Some(1), "stale: a reload starts");
+    source.ended(2).await;
+
+    (source, value)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_and_the_end_of_a_window_load_at_once_during_the_wait() {
+    let (source, value) = failing(Policy::fresh(10 * SECOND).stale(60 * SECOND)).await;
+    let failed = Instant::now();
+
+    value.refresh_after(SECOND / 4);
+    source.started(3).await;
+    assert_eq!(failed.elapsed(), SECOND / 4, "at the end of the window");
+    source.ended(3).await;
+
+    source.fail.store(false, Ordering::SeqCst);
+    source.change();
+
+    let asked = Instant::now();
+
+    assert_eq!(value.refresh().await.ok(), Some(2));
+    assert_eq!(asked.elapsed(), SECOND, "its own load, at once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_success_ends_the_wait() {
+    let source = Source::new(SECOND);
+    let value = cached(
+        Policy::fresh(10 * SECOND).stale(Duration::MAX).warm(),
+        &source,
+    );
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.fail.store(true, Ordering::SeqCst);
+
+    let start = Instant::now();
+
+    // Fails at 10 s, waits 2 s, and the third load succeeds at 13 s.
+    source.started(3).await;
+    source.fail.store(false, Ordering::SeqCst);
+    assert_eq!(start.elapsed(), 12 * SECOND);
+
+    // Reloaded 9 s after, which fails: the wait starts again from 2 s.
+    source.started(4).await;
+    source.fail.store(true, Ordering::SeqCst);
+    assert_eq!(start.elapsed(), 22 * SECOND);
+    source.started(5).await;
+    assert_eq!(
+        start.elapsed(),
+        25 * SECOND,
+        "2 s after the failure, not 8 s"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_invalidation_ends_the_wait() {
+    let (source, value) = failing(Policy::fresh(10 * SECOND).stale(60 * SECOND)).await;
+
+    // A second failure in a row: the wait is 4 s.
+    advance(2 * SECOND).await;
+    value.get().await.unwrap();
+    source.ended(3).await;
+
+    value.invalidate();
+    source.fail.store(false, Ordering::SeqCst);
+    assert_eq!(value.get().await.ok(), Some(1), "loaded again");
+    source.fail.store(true, Ordering::SeqCst);
+    advance(10 * SECOND).await;
+    value.get().await.unwrap();
+    source.ended(5).await;
+
+    // The first failure of the new entry: 2 s.
+    advance(2 * SECOND).await;
+    value.get().await.unwrap();
+    assert!(
+        timeout(SECOND, source.started(6)).await.is_ok(),
+        "the stale read after 2 s reloads"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_of_zero_tries_again_at_the_next_read() {
+    let (source, value) = failing(
+        Policy::fresh(10 * SECOND)
+            .stale(60 * SECOND)
+            .retry(Duration::ZERO),
+    )
+    .await;
+    let failed = Instant::now();
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.started(3).await;
+    assert_eq!(failed.elapsed(), Duration::ZERO);
+}
+
+/// The clones of the key `Brittle(2)` left before one panics, while it is set.
+static BRITTLE: Mutex<Option<u32>> = Mutex::new(None);
+
+/// A key whose `Clone`, for `Brittle(2)`, panics once [`BRITTLE`] runs out.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Brittle(u32);
+
+impl Clone for Brittle {
+    fn clone(&self) -> Self {
+        if self.0 == 2 {
+            let mut left = BRITTLE.lock().unwrap();
+
+            match *left {
+                Some(0) => {
+                    *left = None;
+                    drop(left);
+                    panic!("the key's clone broke");
+                }
+                Some(n) => *left = Some(n - 1),
+                None => {}
+            }
+        }
+
+        Self(self.0)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_invalidation_that_panics_leaves_no_key_without_its_worker() {
+    let source = Source::new(Duration::ZERO);
+    let cache: Cache<u64, Brittle> = Cache::builder()
+        .source(&source)
+        .build(|source: Arc<Source>, _| source.load());
+    let off = cache.clone();
+    // Asked for from a thread with no runtime: each waits in its entry, 1 the key read last.
+    let (two, one) = std::thread::spawn(move || (off.refresh(Brittle(2)), off.refresh(Brittle(1))))
+        .join()
+        .unwrap();
+
+    // The clone of 2 for the list of the keys, then the one for its new entry panics, once 1 has its worker.
+    *BRITTLE.lock().unwrap() = Some(1);
+
+    let invalidated =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cache.invalidate_all()));
+
+    *BRITTLE.lock().unwrap() = None;
+    assert!(invalidated.is_err(), "the clone panicked");
+    assert!(timeout(SECOND, two).await.expect("2 ends").is_err());
+    assert!(
+        timeout(SECOND, one).await.expect("1 ends").is_err(),
+        "dropped with its worker, unspawned"
+    );
+
+    let read = timeout(SECOND, cache.get(Brittle(1))).await;
+
+    assert!(read.is_ok_and(|read| read.is_ok()), "1 gets a worker again");
 }
