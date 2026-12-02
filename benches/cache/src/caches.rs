@@ -4,6 +4,7 @@
 //! and that clone is part of its time. quick_cache and mini-moka borrow it, and clone it only to store it.
 
 use std::convert::Infallible;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,6 +27,12 @@ pub trait Bench: Send + Sync + 'static {
     /// Runs the eviction that the cache put off, so that it holds what its bound says. Only moka and mini-moka put it
     /// off.
     fn settle(&self) {}
+
+    /// Whether the cache holds `key`, by its own API, which reads no value and changes no order. quoll-cache has
+    /// none: `None`.
+    fn contains(&self, _key: &<Self::S as Size>::Key) -> Option<bool> {
+        None
+    }
 }
 
 /// What the loads of a cache count, for its hit ratio. The timed benches count nothing, so that their threads share
@@ -107,6 +114,10 @@ impl<S: Size> Bench for MokaSync<S> {
     fn settle(&self) {
         self.cache.run_pending_tasks();
     }
+
+    fn contains(&self, key: &S::Key) -> Option<bool> {
+        Some(self.cache.contains_key(key))
+    }
 }
 
 /// moka's `future::Cache`, read with `get_with` through [`block_on`].
@@ -138,6 +149,10 @@ impl<S: Size> Bench for MokaFuture<S> {
 
     fn settle(&self) {
         block_on(self.cache.run_pending_tasks());
+    }
+
+    fn contains(&self, key: &S::Key) -> Option<bool> {
+        Some(self.cache.contains_key(key))
     }
 }
 
@@ -172,6 +187,10 @@ impl<S: Size> Bench for QuickCache<S> {
 
     fn invalidate(&self, key: &S::Key) {
         self.cache.remove(key);
+    }
+
+    fn contains(&self, key: &S::Key) -> Option<bool> {
+        Some(self.cache.contains_key(key))
     }
 }
 
@@ -210,4 +229,23 @@ impl<S: Size> Bench for MiniMoka<S> {
     fn settle(&self) {
         mini_moka::sync::ConcurrentCacheExt::sync(&self.cache);
     }
+
+    fn contains(&self, key: &S::Key) -> Option<bool> {
+        Some(self.cache.contains_key(key))
+    }
 }
+
+// The caches' own `Debug` needs a `Debug` value, which the benches do not ask of their values.
+macro_rules! debug {
+    ($($name:ident),*) => {
+        $(
+            impl<S: Size> fmt::Debug for $name<S> {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.debug_struct(stringify!($name)).finish_non_exhaustive()
+                }
+            }
+        )*
+    };
+}
+
+debug!(Quoll, MokaSync, MokaFuture, QuickCache, MiniMoka);
