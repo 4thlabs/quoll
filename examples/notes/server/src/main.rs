@@ -1,6 +1,9 @@
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    // Every line the subscriber writes goes through `Scrubbed`, which takes the secrets out of it.
+    tracing_subscriber::fmt()
+        .with_writer(|| quoll::log::Scrubbed::new(std::io::stdout()))
+        .init();
 
     let app = notes_server::App::in_memory();
     let password = notes_server::random_hex();

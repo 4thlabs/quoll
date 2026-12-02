@@ -1,17 +1,15 @@
-//! What quoll and quoll-cache show of an error that comes from outside them: its text, each URL written in it with its
-//! scheme, its host, its port and its path, never its credentials, its query, where a query scheme sends its key, nor
-//! its fragment, and each `Bearer` token as `Bearer [redacted]`. One rule, in one crate, for every log of both.
+//! A writer that scrubs the logs written through it: each URL in them loses its credentials, the values of its
+//! sensitive query keys are masked, and each `Bearer` token is replaced. quoll re-exports it as `quoll::log::Scrubbed`,
+//! which its guides give the `tracing` subscriber of an app.
 //!
-//! The rule reads the text of the error and of each of its sources, whatever their types: an error boxed by anyhow or
-//! eyre, a `#[error(transparent)]` wrapper, an `io::Error::other` or a `String` are read as a reqwest error is. It has
-//! no dependency. A secret written outside a URL, other than a `Bearer` token, stays as it is.
+//! The rule reads the text of each line, whatever wrote it: quoll's logs, the app's own, a span's fields, in text or in
+//! JSON. It has no dependency. What is written elsewhere, by another layer, `eprintln!` or a panic with the default
+//! hook, is not written through it.
 //!
-//! The crate serves quoll and quoll-cache, which depend on it: its API follows theirs, with no promise of its own.
-//! Users depend on quoll or quoll-cache, never on this crate.
+//! The crate serves quoll, which depends on it: its API follows quoll's, with no promise of its own. Users name it
+//! through quoll.
 
-mod redacted;
-mod shown;
+mod scrubbed;
 mod text;
 
-pub use redacted::Redacted;
-pub use text::stripped_text;
+pub use scrubbed::Scrubbed;

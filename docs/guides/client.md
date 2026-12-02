@@ -255,6 +255,9 @@ fn client(token: &str, key: &str) -> quoll::Result<ApiClient> {
   `key::<Bearer>`, and `basic` is `key::<Basic>`.
 - A scheme is told apart by its type: two contracts that each declare a `Key` each get their own. Each header that
   `key` writes is marked sensitive.
+- The key of a query scheme is taken back out on the way up: out of the URL of the answer and of a reqwest error. So
+  no middleware before `key`, the closure of `retry`, the call's error and no log of them sees it. The route's own
+  pairs stay. Any other secret in a log is the writer's to take out: see [Logs](server.md#logs).
 - A credential that the server would not read, such as a token with a space or a key with a line break, fails each
   call that would send it. The error does not show the credential.
 

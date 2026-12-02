@@ -11,7 +11,7 @@ use super::Error;
 /// logs it, with its sources, and never sends it. The caller sees the status alone, as the load's error may hold a
 /// URL, a key or a query that is not the caller's to read. Its source is the cache's error, whose
 /// [`downcast_ref`](quoll_cache::Error::downcast_ref) gives the load's error as the load returned it. The app's
-/// writer, `quoll::log::Scrubbed`, keeps the credentials and the keys written in it out of the log.
+/// writer, [`log::Scrubbed`](crate::log::Scrubbed), keeps the credentials and the keys written in it out of the log.
 ///
 /// The error of an api with `#[error(F)]`, a `quoll::Error<F>`, is not a `quoll::Error`: a load that returns one
 /// converts it with `.map_err(<quoll::Error>::from)`, so that it keeps its status, its headers and its text, as `?`

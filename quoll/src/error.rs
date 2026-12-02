@@ -71,7 +71,7 @@ pub type Result<T, E = Problem> = std::result::Result<T, Error<E>>;
 /// An error keeps the error it comes from as it was given, the cause of a call, of [`Error::internal`] or of a cached
 /// value: its [`source`](StdError::source) is that error, which a caller downcasts. A key that [`client::key`] adds to
 /// the query of a call is never in it: `key` takes it back out of the reqwest error on the way up. Any other secret
-/// written in its text is kept out of the logs by the writer the app gives its subscriber, `quoll::log::Scrubbed`.
+/// written in its text is kept out of the logs by the writer the app gives its subscriber, [`log::Scrubbed`](crate::log::Scrubbed).
 ///
 #[cfg_attr(feature = "client", doc = "[`client::key`]: crate::client::key")]
 #[cfg_attr(not(feature = "client"), doc = "[`client::key`]: crate#features")]
@@ -163,7 +163,7 @@ impl Error {
     /// caller sees the status alone.
     ///
     /// `error` is kept as it is given, and is the error's [`source`](StdError::source). The server logs it with its
-    /// sources, as a field: the app's writer, `quoll::log::Scrubbed`, keeps the credentials, the
+    /// sources, as a field: the app's writer, [`log::Scrubbed`](crate::log::Scrubbed), keeps the credentials, the
     /// queries and the tokens written in it out of the logs.
     ///
     /// ```

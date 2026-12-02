@@ -266,10 +266,13 @@ async fn main() -> Result<()> {
 - `response()` is the answer, with that detail, its status and its headers.
 - `headers()` is the answer's headers, such as a `Retry-After` or a rate limit, whatever its body.
 - `body()` is the body as it came: its first 64 KiB.
-- The error's sources show each URL by its origin and its path alone, whatever error type wraps it: a middleware's,
-  like reqwest-retry's, included. They never show its credentials, its query, where a query scheme sends its key, or
-  its fragment, and a `Bearer` token shows as `Bearer [redacted]`. The sources are then a copy of the messages, which
-  keeps their text but not their types. An app that wants the query in its logs logs it before it returns the error.
+- The error's sources are the errors of the call, of reqwest and of its middleware, as they came: a caller downcasts
+  them. The key of a query scheme is not in them, because `client::key` takes it back out on the way up. The route's
+  own pairs stay.
+- An error of the server's, `Error::internal(cause)` or a cached value that could not be loaded, keeps its cause as
+  it was given: `error.source()` is that cause. The server logs it with its sources. `quoll::log::Scrubbed`, the
+  writer of the app's subscriber, takes the credentials, sensitive query values and `Bearer` tokens out of that log:
+  see [Logs](server.md#logs).
 
 A caller tells a status it expects apart from the others:
 

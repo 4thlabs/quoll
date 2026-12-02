@@ -163,7 +163,8 @@ quoll::api! {
 - `cookie`: a cookie. When the cookie is given twice, the first value that is not empty is read.
 - `query`: a key of the query. Given twice, or empty, it is a 401. A route that takes it reads no other value of that
   key. The macro refuses the key in the route's string. It cannot see the fields of a query struct: make sure none
-  of them has that name.
+  of them has that name. The client takes the key back out of the URL of the answer and of its errors, so that
+  nothing above `client::key` sees it.
 - `openid`: a bearer token from an OpenID Connect provider, and the document describes it that way. Quoll checks no
   token: `authenticate` does.
 

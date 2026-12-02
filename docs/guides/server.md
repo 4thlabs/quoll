@@ -87,7 +87,10 @@ impl NotesServer for App {
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    tracing_subscriber::fmt::init();
+    // Every line the subscriber writes goes through `Scrubbed`, which takes the secrets out of it.
+    tracing_subscriber::fmt()
+        .with_writer(|| quoll::log::Scrubbed::new(std::io::stdout()))
+        .init();
 
     let router = Api::router(ApiServices {
         notes: App::default(),
@@ -102,6 +105,8 @@ async fn main() -> std::io::Result<()> {
         .await
 }
 ```
+
+[Logs](#logs) says what `Scrubbed` takes out of each line.
 
 ## Services
 
@@ -569,6 +574,61 @@ async fn main() -> std::io::Result<()> {
 
 Once a server has listened to Ctrl-C and `SIGTERM`, tokio keeps handling them: the process does not get their default
 action back when the server returns.
+
+## Logs
+
+quoll logs through `tracing`. The errors it logs are fields, with their sources, as they were returned: a 500's cause,
+a cached value's failure, a client's call. A key that `client::key` adds is never in them, because each scheme keeps
+its own secret out. Any other secret written in a log is the writer's to take out: a password in a DSN, a token in
+another API's text, a key in the app's own URL.
+
+`quoll::log::Scrubbed` is that writer. The app gives it to its subscriber, as in the example above:
+
+```rust
+tracing_subscriber::fmt()
+    .with_writer(|| quoll::log::Scrubbed::new(std::io::stdout()))
+    .init();
+```
+
+- The fmt layer writes each event in one write, and `Scrubbed` scrubs it whole: the event's fields, its message and
+  the fields of its spans. That holds in every format: full, compact, pretty and JSON, with ANSI colours or not.
+- Each URL, of any scheme, loses its credentials: `postgres://app:hunter2@db:5432/notes` shows as
+  `postgres://db:5432/notes`.
+- In a URL's query and fragment, the value of a sensitive key shows as `REDACTED`, and every other pair stays:
+  `?city=paris&api_key=REDACTED`. The keys are compared in any case. They are `access_token`, `api_key`, `api-key`,
+  `apikey`, `auth`, `awsaccesskeyid`, `client_secret`, `id_token`, `key`, `passwd`, `password`, `pwd`,
+  `refresh_token`, `secret`, `sig`, `signature`, `token`, `x-amz-credential`, `x-amz-security-token`,
+  `x-amz-signature`, `x-goog-credential` and `x-goog-signature`.
+- A `Bearer` token shows as `Bearer [redacted]`. `Bearer` is read in any case. Written in lowercase, as prose writes
+  it, the token goes when it follows a `:` or a `=`, holds a digit or one of `-._~+/=`, or is 16 characters long or
+  more. So `the bearer of the token` stays as it is.
+
+The app adds its own keys with `Scrubbed::with_keys`:
+
+```rust
+tracing_subscriber::fmt()
+    .with_writer(|| quoll::log::Scrubbed::with_keys(std::io::stdout(), &["session_id"]))
+    .init();
+```
+
+### What stays the app's
+
+As with every framework, what does not go through the writer is the app's to keep clean:
+
+- The `Debug` of a `url::Url` field writes the URL's parts as fields, with no `://`, so the writer does not read it as
+  a URL. Log a URL with `%url`, its `Display`.
+- What is written elsewhere: `eprintln!`, the app's own response bodies, and another layer, such as an OpenTelemetry
+  or a Sentry exporter. Their own pipelines redact, like the OpenTelemetry Collector's `redaction` processor.
+- A panic, which the default hook writes to stderr. quoll installs no hook. A hook of the app's own sends panics
+  through `tracing`, and so through the writer:
+
+  ```rust
+  std::panic::set_hook(Box::new(|panic| {
+      tracing::error!(panic = %panic, "a thread panicked");
+  }));
+  ```
+
+  The `tracing-panic` crate gives such a hook, with the backtrace.
 
 ## Errors
 
