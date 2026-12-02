@@ -15,6 +15,8 @@
 //! clears the worker's record, and ends the running load and the load asked for. The key keeps its value, and its
 //! next call starts a new worker. The guard never spawns.
 
+use std::any::Any;
+use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Weak};
 
@@ -153,7 +155,7 @@ where
         Ok((value, policy))
     });
     let loaded = attempt.catch_unwind().await.unwrap_or_else(|payload| {
-        forget(payload);
+        discard(payload);
         Err(Error::panicked())
     });
     let now = Instant::now();
@@ -171,7 +173,7 @@ where
     let tail = AssertUnwindSafe(|| deliver(finished, outcome, kept, ends));
 
     if let Err(payload) = panic::catch_unwind(tail) {
-        forget(payload);
+        discard(payload);
         tracing::warn!("the end of a cached value's load panicked");
     }
 }
@@ -225,7 +227,7 @@ fn deliver<V>(
 /// so that a worker keeps running, and a call that evicts or invalidates keys returns.
 pub(crate) fn dropped<T>(value: T) {
     if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(value))) {
-        forget(payload);
+        discard(payload);
         tracing::warn!("the drop of a cached key or value panicked");
     }
 }
@@ -233,16 +235,18 @@ pub(crate) fn dropped<T>(value: T) {
 /// Whether `before` and `after` differ, by the user's `PartialEq`. A panic in it is caught, and counts as a change.
 fn differ<V>(same: fn(&V, &V) -> bool, before: &V, after: &V) -> bool {
     panic::catch_unwind(AssertUnwindSafe(|| !same(before, after))).unwrap_or_else(|payload| {
-        forget(payload);
+        discard(payload);
         tracing::warn!("the comparison of two cached values panicked");
         true
     })
 }
 
-/// Leaks the payload of a panic caught: its `Drop`, the user's, may panic again, out of the catch. A few bytes, once
-/// per panic.
-fn forget(payload: Box<dyn std::any::Any + Send>) {
-    std::mem::forget(payload);
+/// Drops the payload of a panic caught. Its `Drop`, the user's, may panic too: that second payload is leaked, never
+/// dropped, so that nothing panics out of the catch. Only a payload whose `Drop` panics leaks.
+fn discard(payload: Box<dyn Any + Send>) {
+    if let Err(again) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+        mem::forget(again);
+    }
 }
 
 impl<K, V> Guard<K, V> {

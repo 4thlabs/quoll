@@ -643,3 +643,69 @@ fn a_comparison_that_panics_with_a_payload_that_panics_on_drop_counts_as_a_chang
     assert!(matches!(seen.0, Some(Ok(Touchy(1, _)))), "{seen:?}");
     assert!(matches!(seen.1, Ok(Some(Touchy(1, _)))), "{seen:?}");
 }
+
+/// A panic's payload that counts its drops.
+struct Counted(Arc<AtomicU32>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
+#[test]
+fn the_payload_of_each_load_that_panics_is_dropped_once() {
+    let drops = Arc::new(AtomicU32::new(0));
+    let value: Cache<u32> =
+        Cache::builder()
+            .source(&drops)
+            .build(|drops: Arc<AtomicU32>, _| async move {
+                if drops.load(SeqCst) < 3 {
+                    panic::panic_any(Counted(drops));
+                }
+
+                Ok::<_, String>(7)
+            });
+    let rt = paused();
+
+    for _ in 0..3 {
+        assert!(
+            rt.block_on(within(value.get()))
+                .is_some_and(|read| read.is_err())
+        );
+    }
+
+    assert_eq!(drops.load(SeqCst), 3, "none leaks");
+    assert_eq!(rt.block_on(within(value.get())), Some(Ok(7)));
+}
+
+/// A value whose `Drop` panics with a [`Counted`] once `breaks` is set.
+#[derive(Debug)]
+struct Noisy(Arc<AtomicBool>, Arc<AtomicU32>);
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        if self.0.swap(false, SeqCst) {
+            panic::panic_any(Counted(Arc::clone(&self.1)));
+        }
+    }
+}
+
+#[test]
+fn the_payload_of_a_drop_that_panics_is_dropped_once() {
+    let breaks = Arc::new(AtomicBool::new(false));
+    let drops = Arc::new(AtomicU32::new(0));
+    let value: Cache<Arc<Noisy>> = Cache::builder()
+        .source(&(Arc::clone(&breaks), Arc::clone(&drops)))
+        .build(
+            |(breaks, drops): (Arc<AtomicBool>, Arc<AtomicU32>), _| async move {
+                Ok::<_, String>(Arc::new(Noisy(breaks, drops)))
+            },
+        );
+
+    drop(paused().block_on(value.get()).unwrap());
+    breaks.store(true, SeqCst);
+    value.invalidate();
+
+    assert_eq!(drops.load(SeqCst), 1, "it does not leak");
+}
