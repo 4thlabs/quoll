@@ -37,6 +37,7 @@ mod cache;
 mod changes;
 mod error;
 mod family;
+mod keys;
 mod policy;
 mod refresh;
 mod table;

@@ -392,9 +392,14 @@ fn main() {
   feature, an error shows as it is.
 - A load, or an `Expiry`, that panics gives each reader that waits for it an `Error` whose `is_panic()` is true. The
   kept value stays, and the next read loads again.
-- A panic in the `PartialEq` of a value, in the `Drop` of a value the cache replaces, invalidates or evicts, or in the
-  `Display` of an error the cache logs, is caught and logged at `WARN`. The key goes on loading, and the call that
-  invalidated or evicted it returns.
+- A key's `Clone` runs only for its load: a panic in it is the load's, an `Error` whose `is_panic()` is true.
+- A key's `Hash` or `Eq` that panics reaches the call that runs it, and leaves the cache as it was. The cache hashes
+  a key once per call, and keeps its hash: its worker, an eviction and a table that grows never run them.
+- A panic in the `PartialEq` of a value, in the `Drop` of a key or of a value the cache replaces, invalidates or
+  evicts, including when its last handle is dropped, or in the `Display` of an error the cache logs, is caught and
+  logged at `WARN`. The key goes on loading, and the call that invalidated or evicted it returns.
+- Two panics at once abort the process, as everywhere in Rust: a value's `Clone` that panics in a read, then its
+  `Drop` as the read unwinds.
 - In a quoll handler, `?` turns an `Error` into a `quoll::Error`. The one the load gave, when it was one, keeps its
   status, its headers and its text.
 - Any other error, or a panic, is answered 502 with the status alone, as an internal error is:

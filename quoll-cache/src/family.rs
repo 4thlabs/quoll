@@ -9,9 +9,8 @@
 //! The map grows as keys come, so that a cache of one value holds one key's room. The bound is kept by hand rather
 //! than by the map, so that a key whose load runs is never evicted.
 
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash, RandomState};
 use std::num::NonZeroUsize;
-use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -19,6 +18,7 @@ use futures_util::future::BoxFuture;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 
+use crate::keys::At;
 use crate::table::{Done, Entry, Found, Table, Touch, outcome};
 use crate::worker;
 use crate::{Changes, Error, Policy};
@@ -46,6 +46,8 @@ pub(crate) struct Inner<K, V> {
     pub(crate) chooser: Chooser<K, V>,
     pub(crate) loader: Loader<K, V>,
     capacity: NonZeroUsize,
+    /// The hasher of the keys, run out of the lock: the table keeps each key's hash.
+    hasher: RandomState,
     table: Mutex<Table<K, V>>,
 }
 
@@ -64,6 +66,7 @@ where
                 chooser,
                 loader,
                 capacity,
+                hasher: RandomState::new(),
                 table: Mutex::new(Table::new()),
             }),
         }
@@ -78,7 +81,7 @@ where
             Touch::ReadFound
         };
         let found = self
-            .with_entry(&key, touch, |entry| entry.read(now, runtime))
+            .with_entry(key, touch, |entry| entry.read(now, runtime))
             .unwrap_or(Found::NoRuntime);
 
         match found {
@@ -91,7 +94,7 @@ where
     }
 
     pub(crate) fn refresh(&self, key: K) -> Done<V> {
-        self.with_made(&key, Entry::refresh)
+        self.with_made(key, Entry::refresh)
     }
 
     pub(crate) fn refresh_after(&self, key: K, window: Duration) {
@@ -100,31 +103,42 @@ where
             return;
         };
 
-        self.with_made(&key, |entry| entry.refresh_after(end));
+        self.with_made(key, |entry| entry.refresh_after(end));
     }
 
-    pub(crate) fn changes(&self, key: &K) -> Changes<V>
+    pub(crate) fn changes(&self, key: K) -> Changes<V>
     where
         V: PartialEq,
     {
-        Changes::new(self.with_made(key, Entry::changes))
+        Changes::new(self.with_made(key, |entry| entry.changes(V::eq)))
     }
 
     pub(crate) fn invalidate(&self, key: &K) {
-        self.remove(|_| vec![key.clone()]);
+        // The user's `Hash`, out of the lock, then its `Eq`, before any change.
+        let hash = self.inner.hasher.hash_one(key);
+
+        self.remove(|table| table.find(hash, key).into_iter().collect());
     }
 
     pub(crate) fn invalidate_all(&self) {
-        self.remove(Table::keys);
+        self.remove(Table::all);
     }
 
-    /// Invalidates each key that `predicate` holds. The predicate is the user's code: it runs out of the lock, on a
-    /// copy of the keys.
+    /// Invalidates each key that `predicate` holds. The predicate is the user's code: it runs out of the lock, on the
+    /// keys as they are stored, then each key chosen is found again as the same `Arc`.
     pub(crate) fn invalidate_where(&self, predicate: impl Fn(&K) -> bool) {
         let keys = self.inner.lock().keys();
-        let invalidated: Vec<K> = keys.into_iter().filter(|key| predicate(key)).collect();
+        let (chosen, others): (Vec<_>, Vec<_>) =
+            keys.into_iter().partition(|(_, key)| predicate(key));
 
-        self.remove(|_| invalidated);
+        self.remove(|table| {
+            chosen
+                .iter()
+                .filter_map(|(hash, key)| table.find_same(*hash, key))
+                .collect()
+        });
+        // The last `Arc` of a key removed meanwhile may be one of these.
+        worker::dropped((chosen, others));
     }
 
     pub(crate) fn downgrade(&self) -> WeakFamily<K, V> {
@@ -135,25 +149,32 @@ where
 
     /// Runs `change` on the entry of `key`, then gives the key a worker if it needs one: the one way the state of a
     /// key changes from outside its worker. `None` when the key has no entry and `touch` makes none.
+    ///
+    /// The user's code runs at the edges: the key's `Hash` before the lock, its `Eq` under it before any change, and
+    /// the `Drop` of what the change removed, and of the key when the table did not take it, after it.
     fn with_entry<R>(
         &self,
-        key: &K,
+        key: K,
         touch: Touch,
         change: impl FnOnce(&mut Entry<V>) -> R,
     ) -> Option<R> {
+        let hash = self.inner.hasher.hash_one(&key);
+        let mut key = Some(key);
         let mut dropped = Vec::new();
-        let (result, settled) = {
+        let settled = {
             let mut table = self.inner.lock();
-            let entry = table.entry(key, touch, self.inner.capacity, &mut dropped)?;
-            let result = change(entry);
 
-            (result, table.settle(key, &self.inner))
+            table
+                .entry(hash, &mut key, touch, self.inner.capacity, &mut dropped)
+                .map(|at| (change(table.get_mut(at)), table.settle(at, &self.inner)))
         };
 
-        // The user's values, evicted, dropped out of the lock.
-        worker::dropped(dropped);
+        // The key, when the table did not take it, with what the change removed.
+        worker::dropped((dropped, key));
 
-        if let Some(spawn) = settled {
+        let (result, spawn) = settled?;
+
+        if let Some(spawn) = spawn {
             spawn.spawn();
         }
 
@@ -161,31 +182,23 @@ where
     }
 
     /// [`with_entry`](Self::with_entry) on the entry of `key`, made when it has none, for a call that does not read.
-    fn with_made<R>(&self, key: &K, change: impl FnOnce(&mut Entry<V>) -> R) -> R {
+    fn with_made<R>(&self, key: K, change: impl FnOnce(&mut Entry<V>) -> R) -> R {
         self.with_entry(key, Touch::Other, change)
             .expect("a touch that is no read makes the entry")
     }
 
-    /// Removes the keys that `chosen` gives, under the lock, then drops what they held and spawns the workers of the
-    /// loads they had asked for, out of it.
-    fn remove(&self, chosen: impl FnOnce(&Table<K, V>) -> Vec<K>) {
+    /// Removes the entries that `chosen` gives, under the lock, then drops what they held and spawns the workers of
+    /// the loads they had asked for, out of it.
+    fn remove(&self, chosen: impl FnOnce(&Table<K, V>) -> Vec<At>) {
         let mut dropped = Vec::new();
         let mut spawns = Vec::new();
-        // A key's `Clone` that panics stops the invalidation: what it removed is still dropped out of the lock, where
-        // a `Drop` that panics too is caught rather than abort the unwinding.
-        let removed = panic::catch_unwind(AssertUnwindSafe(|| {
+
+        {
             let mut table = self.inner.lock();
 
-            for key in chosen(&table) {
-                table.remove(&key, &self.inner, &mut dropped, &mut spawns);
+            for at in chosen(&table) {
+                table.remove(at, &self.inner, &mut dropped, &mut spawns);
             }
-        }));
-
-        if let Err(panic) = removed {
-            // Unspawned, each worker ends the loads of its key, which then gets a worker at its next call.
-            drop(spawns);
-            worker::dropped(dropped);
-            panic::resume_unwind(panic);
         }
 
         // What follows the changes of each key removed ends with its entry.
@@ -212,9 +225,8 @@ impl<K, V> WeakFamily<K, V> {
 
 impl<K, V> Inner<K, V> {
     pub(crate) fn lock(&self) -> MutexGuard<'_, Table<K, V>> {
-        // The user's code that runs under the lock is the `Hash`, `Eq` and `Clone` of a key, before any change of the
-        // table: a panic in it leaves the table as it was. An invalidation, whose `Clone` runs after, catches it and
-        // leaves the key with no entry.
+        // The one user code that runs under the lock is a key's `Eq`, in `Table::find`, before any change: a panic in it
+        // leaves the table as it was, and the lock's poison means nothing.
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

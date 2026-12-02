@@ -259,3 +259,53 @@ async fn the_failure_of_a_value_past_its_stale_window_has_no_retry_in() {
     );
     assert!(!logs.text().contains("retry_in"), "{}", logs.text());
 }
+
+/// A key whose `Drop` panics once its flag is set. Its id alone makes it.
+#[derive(Clone)]
+struct Loud(u32, Arc<std::sync::atomic::AtomicBool>);
+
+impl PartialEq for Loud {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for Loud {}
+
+impl std::hash::Hash for Loud {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        if self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("the key's drop broke");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_drop_of_an_evicted_key_that_panics_is_logged_at_warn() {
+    let logs = Logs::default();
+    let _logging = logging(&logs);
+    let breaks = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cache: Cache<u32, Loud> = Cache::builder()
+        .max_capacity(1)
+        .build(|(), key: Loud| async move { Ok::<_, String>(key.0) });
+
+    cache.get(Loud(1, Arc::clone(&breaks))).await.unwrap();
+    breaks.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // The key 2 evicts the key 1, whose last copy the cache drops.
+    assert_eq!(cache.get(Loud(2, Arc::default())).await.ok(), Some(2));
+    assert!(
+        logs.text().contains("WARN")
+            && logs
+                .text()
+                .contains("the drop of a cached key or value panicked"),
+        "{}",
+        logs.text()
+    );
+}

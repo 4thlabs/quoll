@@ -5,16 +5,16 @@
 //! left to do. There is no other task. An idle key costs none, and a warm key one that sleeps.
 //!
 //! The table decides each step, under the lock. The user's code runs out of it, and a panic in it is caught: the
-//! loader and the expiry in one `catch_unwind`, and what comes after a load in another, the `Display` of its error,
-//! the `PartialEq` of what follows the changes and the `Drop` of the values. The worker then goes on to the key's next
-//! load. As the loads of a key run in turn, a key's values are kept and told in the order its loads start.
+//! key's `Clone`, the loader and the expiry in one `catch_unwind`, and what comes after a load in another, the
+//! `Display` of its error, the `PartialEq` of what follows the changes and the `Drop` of the values. The worker finds
+//! its entry by the key's stored hash and as the same `Arc`, with no `Hash` or `Eq` of the user's. It then goes on to
+//! the key's next load. As the loads of a key run in turn, a key's values are kept and told in the order its loads start.
 //!
 //! A worker runs on the runtime it was spawned on until it exits. Its future owns one [`Guard`]. Dropped before its
 //! end, whatever the cause (its runtime stops, before or after it started, or a panic of the crate's own), the guard
 //! clears the worker's record, and ends the running load and the load asked for. The key keeps its value, and its
 //! next call starts a new worker. The guard never spawns.
 
-use std::hash::Hash;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Weak};
 
@@ -31,44 +31,37 @@ use crate::table::{Ends, Finished, Kept, Outcome, Step};
 /// unspawned, by a panic before the lock is released, it clears the record. A runtime that is gone drops its future
 /// at once, in the caller's thread, and its guard takes the lock.
 #[must_use = "a worker runs once it is spawned"]
-pub(crate) struct Spawn<K, V>
-where
-    K: Clone + Eq + Hash + Send + Sync + 'static,
-    V: Clone + Send + Sync + 'static,
-{
+pub(crate) struct Spawn<K, V> {
     handle: Handle,
     guard: Guard<K, V>,
     wake: Arc<Notify>,
 }
 
 /// What clears a worker's record when the worker is dropped before its end, spawned or not, whatever the reason.
-struct Guard<K, V>
-where
-    K: Clone + Eq + Hash + Send + Sync + 'static,
-    V: Clone + Send + Sync + 'static,
-{
+struct Guard<K, V> {
     inner: Weak<Inner<K, V>>,
-    key: K,
+    /// The key as its entry stores it, found again by its stored hash and as the same `Arc`, with no user code. Taken
+    /// as the guard drops, where its `Drop`, the user's, is caught.
+    key: Option<Arc<K>>,
+    hash: u64,
     id: u64,
     /// Whether the worker ran to its end: then there is nothing to clear.
     ended: bool,
 }
 
-impl<K, V> Spawn<K, V>
-where
-    K: Clone + Eq + Hash + Send + Sync + 'static,
-    V: Clone + Send + Sync + 'static,
-{
+impl<K, V> Spawn<K, V> {
     pub(crate) fn new(
         handle: Handle,
         inner: &Arc<Inner<K, V>>,
-        key: K,
+        key: Arc<K>,
+        hash: u64,
         id: u64,
         wake: Arc<Notify>,
     ) -> Self {
         let guard = Guard {
             inner: Arc::downgrade(inner),
-            key,
+            key: Some(key),
+            hash,
             id,
             ended: false,
         };
@@ -81,7 +74,11 @@ where
     }
 
     /// Spawns the worker. Its task holds no `Arc` of the cache while it sleeps or loads: the cache dropped ends it.
-    pub(crate) fn spawn(self) {
+    pub(crate) fn spawn(self)
+    where
+        K: Clone + Send + Sync + 'static,
+        V: Clone + Send + Sync + 'static,
+    {
         let Self {
             handle,
             guard,
@@ -95,7 +92,7 @@ where
 
 async fn work<K, V>(mut guard: Guard<K, V>, wake: Arc<Notify>)
 where
-    K: Clone + Eq + Hash + Send + Sync + 'static,
+    K: Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
     steps(&guard, &wake).await;
@@ -105,14 +102,19 @@ where
 /// The steps of a worker, until its key has nothing left to do, is no longer its own, or its cache is dropped.
 async fn steps<K, V>(guard: &Guard<K, V>, wake: &Notify)
 where
-    K: Clone + Eq + Hash + Send + Sync + 'static,
+    K: Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
     loop {
         let Some(inner) = guard.inner.upgrade() else {
             return;
         };
-        let step = inner.lock().step(&guard.key, guard.id);
+        let mut removed = Vec::new();
+        let step = inner
+            .lock()
+            .step(guard.hash, guard.key(), guard.id, &mut removed);
+
+        dropped(removed);
 
         match step {
             Step::Exit => return,
@@ -133,7 +135,7 @@ where
 /// readers, and told.
 async fn load<K, V>(guard: &Guard<K, V>, id: u64, ends: Ends<V>)
 where
-    K: Clone + Eq + Hash + Send + Sync + 'static,
+    K: Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
     let Some(inner) = guard.inner.upgrade() else {
@@ -143,7 +145,7 @@ where
 
     drop(inner);
 
-    let key = &guard.key;
+    let key = &**guard.key();
     let attempt = AssertUnwindSafe(async {
         let value = loader(key.clone()).await?;
         let policy = chooser(key, &value);
@@ -158,7 +160,9 @@ where
     let outcome = loaded.map(|(value, policy)| Arc::new(Kept::new(id, value, now, policy)));
     let kept = outcome.as_ref().ok().cloned();
     let finished = match guard.inner.upgrade() {
-        Some(inner) => inner.lock().finish(key, id, kept.clone(), now),
+        Some(inner) => inner
+            .lock()
+            .finish(guard.hash, guard.key(), id, kept.clone(), now),
         None => Finished::orphan(),
     };
 
@@ -220,7 +224,7 @@ fn deliver<V>(
 /// so that a worker keeps running, and a call that evicts or invalidates keys returns.
 pub(crate) fn dropped<T>(value: T) {
     if panic::catch_unwind(AssertUnwindSafe(|| drop(value))).is_err() {
-        tracing::warn!("the drop of a cached value panicked");
+        tracing::warn!("the drop of a cached key or value panicked");
     }
 }
 
@@ -232,22 +236,29 @@ fn differ<V>(same: fn(&V, &V) -> bool, before: &V, after: &V) -> bool {
     })
 }
 
-impl<K, V> Drop for Guard<K, V>
-where
-    K: Clone + Eq + Hash + Send + Sync + 'static,
-    V: Clone + Send + Sync + 'static,
-{
-    fn drop(&mut self) {
-        if self.ended {
-            return;
-        }
+impl<K, V> Guard<K, V> {
+    fn key(&self) -> &Arc<K> {
+        self.key.as_ref().expect("the key, until its guard drops")
+    }
+}
 
-        let Some(inner) = self.inner.upgrade() else {
+impl<K, V> Drop for Guard<K, V> {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
             return;
         };
-        // Taken out of the lock first, so that its awaiters are told out of it.
-        let next = inner.lock().forget(&self.key, self.id);
 
-        drop(next);
+        if !self.ended
+            && let Some(inner) = self.inner.upgrade()
+        {
+            // Taken out of the lock first, so that its awaiters are told out of it, and what it held dropped there.
+            let mut removed = Vec::new();
+            let next = inner.lock().forget(self.hash, &key, self.id, &mut removed);
+
+            dropped((next, removed));
+        }
+
+        // The last `Arc` of a key removed from its table may be this one.
+        dropped(key);
     }
 }

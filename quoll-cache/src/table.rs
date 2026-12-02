@@ -10,18 +10,16 @@
 //! exits. An invalidation while a load runs, or with a load asked for, moves the worker to the key's new entry instead:
 //! the key's next load starts once the running one ends, so that a key has one load at a time.
 
-use std::hash::Hash;
 use std::num::NonZeroUsize;
-use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lru::LruCache;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use crate::family::Inner;
+use crate::keys::{At, Keys};
 use crate::worker::Spawn;
 use crate::{Error, Policy};
 
@@ -68,7 +66,7 @@ pub(crate) struct Tell<V> {
 
 /// The table of a family: its keys, least recently read first.
 pub(crate) struct Table<K, V> {
-    entries: LruCache<K, Entry<V>>,
+    entries: Keys<K, Entry<V>>,
     /// The ids of the loads and of the workers, unique in the cache: an orphan's ids never match a new entry's.
     ids: u64,
 }
@@ -221,17 +219,14 @@ impl<V> Entry<V> {
     }
 
     /// What follows the values the loads keep from now on, starting from the value kept.
-    pub(crate) fn changes(&mut self) -> watch::Receiver<Told<V>>
-    where
-        V: PartialEq,
-    {
+    pub(crate) fn changes(&mut self, same: fn(&V, &V) -> bool) -> watch::Receiver<Told<V>> {
         let kept = self.kept.clone();
 
         self.tell
             .get_or_insert_with(|| {
                 Arc::new(Tell {
                     told: watch::Sender::new(kept),
-                    same: V::eq,
+                    same,
                 })
             })
             .told
@@ -326,125 +321,151 @@ impl<V> Drop for Entry<V> {
     }
 }
 
-impl<K, V> Table<K, V>
-where
-    K: Clone + Eq + Hash + Send + Sync + 'static,
-    V: Clone + Send + Sync + 'static,
-{
+/// What a change takes out of the table: a key and its entry, which the caller drops once the lock is released, where
+/// the user's `Drop` may run.
+pub(crate) type Removed<K, V> = (Arc<K>, Entry<V>);
+
+// No bound on `K` or `V`: no code of the user's can run here but the `Eq` of [`Table::find`] and [`Table::entry`],
+// which runs before their call changes anything. What leaves the table goes to `dropped`, never dropped here.
+impl<K, V> Table<K, V> {
     pub(crate) fn new() -> Self {
         Self {
-            entries: LruCache::unbounded(),
+            entries: Keys::new(),
             ids: 0,
         }
     }
 
+    /// The entry of the key equal to `key`, by the user's `Eq`, which changes nothing.
+    pub(crate) fn find(&self, hash: u64, key: &K) -> Option<At>
+    where
+        K: Eq,
+    {
+        self.entries.find(hash, key)
+    }
+
     /// The entry of `key`, made when it has none but for [`Touch::ReadFound`], which may evict the keys least recently
-    /// read past `capacity`: they go to `dropped`, for the caller to drop out of the lock.
+    /// read past `capacity`. A key made takes `key`; one found leaves it to the caller, to drop out of the lock.
     pub(crate) fn entry(
         &mut self,
-        key: &K,
+        hash: u64,
+        key: &mut Option<K>,
         touch: Touch,
         capacity: NonZeroUsize,
-        dropped: &mut Vec<Entry<V>>,
-    ) -> Option<&mut Entry<V>> {
-        let found = match touch {
-            Touch::Read | Touch::ReadFound => self.entries.get(key).is_some(),
-            Touch::Other => self.entries.contains(key),
-        };
+        dropped: &mut Vec<Removed<K, V>>,
+    ) -> Option<At>
+    where
+        K: Eq,
+    {
+        // The user's `Eq`, before any change.
+        let found = self
+            .entries
+            .find(hash, key.as_ref().expect("a key to find"));
 
-        if !found {
-            if let Touch::ReadFound = touch {
-                return None;
+        match (found, touch) {
+            (Some(at), Touch::Read | Touch::ReadFound) => {
+                self.entries.touch(at);
+                Some(at)
             }
+            (Some(at), Touch::Other) => Some(at),
+            (None, Touch::ReadFound) => None,
+            (None, Touch::Read | Touch::Other) => {
+                let key = Arc::new(key.take().expect("a key to store"));
+                let at = self.entries.insert(hash, key, Entry::new());
 
-            self.entries.put(key.clone(), Entry::new());
-            self.evict(key, capacity, dropped);
+                self.evict(at, capacity, dropped);
+                Some(at)
+            }
         }
+    }
 
-        self.entries.peek_mut(key)
+    pub(crate) fn get_mut(&mut self, at: At) -> &mut Entry<V> {
+        self.entries.get_mut(at)
     }
 
     /// Evicts the keys least recently read past `capacity`, but `new` and the keys whose load runs or is about to:
     /// their readers and a new read would get two loads. Past the bound while every older key loads, the table holds
     /// more keys until the next one comes.
-    fn evict(&mut self, new: &K, capacity: NonZeroUsize, dropped: &mut Vec<Entry<V>>) {
+    fn evict(&mut self, new: At, capacity: NonZeroUsize, dropped: &mut Vec<Removed<K, V>>) {
         while self.entries.len() > capacity.get() {
-            // The iterator goes from the key read last to the key read first. A load asked for with no worker waits for
-            // a runtime: evicted, it ends for whoever awaits it.
-            let oldest = self
-                .entries
-                .iter()
-                .rev()
-                .find(|(key, entry)| {
-                    *key != new
-                        && entry.loading.is_none()
-                        && !entry.orphan_runs
-                        && (entry.next.is_none() || entry.worker.is_none())
-                })
-                .map(|(key, _)| key.clone());
+            // A load asked for with no worker waits for a runtime: evicted, it ends for whoever awaits it.
+            let oldest = self.entries.oldest_first().find(|&at| {
+                let entry = self.entries.get(at);
+
+                at != new
+                    && entry.loading.is_none()
+                    && !entry.orphan_runs
+                    && (entry.next.is_none() || entry.worker.is_none())
+            });
             let Some(oldest) = oldest else { break };
 
-            dropped.extend(self.entries.pop(&oldest));
+            dropped.push(self.entries.remove(oldest));
         }
     }
 
-    /// Removes `key`, for an invalidation: its value, its window, its warm reloads and what follows its changes go to
-    /// `dropped`. Its running load becomes an orphan, which answers its readers and keeps nothing. A load asked for
-    /// still runs: it is the first load of the key's new entry, which keeps it. While the orphan runs, the key's new
-    /// entry keeps its worker, so that a load asked for after the invalidation starts once the orphan ends.
+    /// Removes the entry at `at`, for an invalidation: its value, its window, its warm reloads and what follows its
+    /// changes go to `dropped`. Its running load becomes an orphan, which answers its readers and keeps nothing. A
+    /// load asked for still runs: it is the first load of the key's new entry, which keeps it. While the orphan runs,
+    /// the key's new entry keeps its worker, so that a load asked for after the invalidation starts once the orphan
+    /// ends.
     pub(crate) fn remove(
         &mut self,
-        key: &K,
+        at: At,
         inner: &Arc<Inner<K, V>>,
-        dropped: &mut Vec<Entry<V>>,
+        dropped: &mut Vec<Removed<K, V>>,
         spawns: &mut Vec<Spawn<K, V>>,
     ) {
         // In place: the key keeps its place among the keys read, as an invalidation is not a read.
-        let Some(entry) = self.entries.peek_mut(key) else {
-            return;
-        };
+        let entry = self.entries.get_mut(at);
         let mut removed = std::mem::replace(entry, Entry::new());
-
-        // The orphan's readers hold their own receivers: the entry's is not one, so that a failure no reader waits
-        // for is still logged. An entry invalidated again before its worker's orphan ended still has it running.
         let runs = removed.loading.take().is_some() || removed.orphan_runs;
         let orphan_runs = runs && removed.worker.is_some();
+        let (_, key) = self.entries.key(at);
+        let key = Arc::clone(key);
 
         if removed.next.is_some() || orphan_runs {
-            // The key's worker goes with its running load and with the load asked for: it runs the next load once
-            // its orphan ends, on its runtime, whether or not this call has one. It removes the entry when it leaves
-            // it with nothing.
+            let entry = self.entries.get_mut(at);
+
             entry.next = removed.next.take();
             entry.worker = removed.worker.take();
             entry.orphan_runs = orphan_runs;
-
-            // The key's `Clone` is the user's code: when it panics, the entry goes, and the readers of its load get
-            // an error rather than wait for the key's next call.
-            match panic::catch_unwind(AssertUnwindSafe(|| self.settle(key, inner))) {
-                Ok(spawn) => spawns.extend(spawn),
-                Err(panic) => {
-                    dropped.push(removed);
-                    dropped.extend(self.entries.pop(key));
-                    panic::resume_unwind(panic);
-                }
-            }
+            spawns.extend(self.settle(at, inner));
         } else {
-            self.entries.pop(key);
+            dropped.push(self.entries.remove(at));
         }
 
-        dropped.push(removed);
+        dropped.push((key, removed));
     }
 
-    /// The keys, for an invalidation that chooses among them.
-    pub(crate) fn keys(&self) -> Vec<K> {
-        self.entries.iter().map(|(key, _)| key.clone()).collect()
+    /// Every key, for an invalidation of them all.
+    pub(crate) fn all(&self) -> Vec<At> {
+        self.entries.oldest_first().collect()
     }
 
-    /// Gives `key` a worker when it has something to do and none, or wakes its worker when it sleeps past what is now
-    /// due. The one place a worker is made: it is spawned once the lock is released.
-    pub(crate) fn settle(&mut self, key: &K, inner: &Arc<Inner<K, V>>) -> Option<Spawn<K, V>> {
+    /// The keys as they are stored, for an invalidation that chooses among them out of the lock.
+    pub(crate) fn keys(&self) -> Vec<(u64, Arc<K>)> {
+        self.entries
+            .oldest_first()
+            .map(|at| {
+                let (hash, key) = self.entries.key(at);
+
+                (hash, Arc::clone(key))
+            })
+            .collect()
+    }
+
+    /// The entry of `key`, the same `Arc`, found with no user code.
+    pub(crate) fn find_same(&self, hash: u64, key: &Arc<K>) -> Option<At> {
+        self.entries.find_same(hash, key)
+    }
+
+    /// Gives the key at `at` a worker when it has something to do and none, or wakes its worker when it sleeps past
+    /// what is now due. The one place a worker is made: it is spawned once the lock is released.
+    pub(crate) fn settle(&mut self, at: At, inner: &Arc<Inner<K, V>>) -> Option<Spawn<K, V>> {
         let now = Instant::now();
-        let entry = self.entries.peek_mut(key)?;
+        let id = self.ids;
+        let (hash, key) = self.entries.key(at);
+        let key = Arc::clone(key);
+        let entry = self.entries.get_mut(at);
         let due = entry.due(now)?;
 
         if let Some(worker) = &mut entry.worker {
@@ -458,32 +479,33 @@ where
 
         // With no runtime here, the work waits in the entry for the key's next call.
         let handle = Handle::try_current().ok()?;
-        // The key's `Clone` is the user's code: a panic in it leaves no worker record without its task.
-        let key = key.clone();
-        let id = self.ids;
         let wake = Arc::new(Notify::new());
 
-        self.ids += 1;
         entry.worker = Some(Worker {
             id,
             wake: Arc::clone(&wake),
             until: None,
         });
+        self.ids += 1;
 
-        Some(Spawn::new(handle, inner, key, id, wake))
+        Some(Spawn::new(handle, inner, key, hash, id, wake))
     }
 
     /// What the worker `worker` of `key` does next.
-    pub(crate) fn step(&mut self, key: &K, worker: u64) -> Step<V> {
+    pub(crate) fn step(
+        &mut self,
+        hash: u64,
+        key: &Arc<K>,
+        worker: u64,
+        dropped: &mut Vec<Removed<K, V>>,
+    ) -> Step<V> {
         let now = Instant::now();
-        let Some(entry) = self
-            .entries
-            .peek_mut(key)
-            .filter(|entry| entry.worker.as_ref().is_some_and(|own| own.id == worker))
-        else {
+        let Some(at) = self.own(hash, key, worker) else {
             // Invalidated or evicted: an orphan.
             return Step::Exit;
         };
+        let id = self.ids;
+        let entry = self.entries.get_mut(at);
 
         // The worker is free: the load it ran has ended.
         entry.orphan_runs = false;
@@ -505,8 +527,6 @@ where
         };
 
         if let Some(ends) = ends {
-            let id = self.ids;
-
             self.ids += 1;
             entry.loading = Some(Loading {
                 id,
@@ -526,18 +546,26 @@ where
             }
             None => {
                 entry.worker = None;
-                self.leave(key);
+                self.leave(at, dropped);
                 Step::Exit
             }
         }
     }
 
-    /// Removes the entry of `key` when its worker leaves it with nothing: no value, no load asked for, no window and
+    /// The entry of `key` while `worker` is its worker.
+    fn own(&self, hash: u64, key: &Arc<K>, worker: u64) -> Option<At> {
+        self.entries.find_same(hash, key).filter(|&at| {
+            let entry = self.entries.get(at);
+
+            entry.worker.as_ref().is_some_and(|own| own.id == worker)
+        })
+    }
+
+    /// Removes the entry at `at` when its worker leaves it with nothing: no value, no load asked for, no window and
     /// nothing that follows its changes. Kept, it would count toward the bound, and evict keys that hold values.
-    fn leave(&mut self, key: &K) {
-        if self.entries.peek(key).is_some_and(Entry::is_empty) {
-            // Nothing of the user's: it is dropped under the lock.
-            self.entries.pop(key);
+    fn leave(&mut self, at: At, dropped: &mut Vec<Removed<K, V>>) {
+        if self.entries.get(at).is_empty() {
+            dropped.push(self.entries.remove(at));
         }
     }
 
@@ -545,20 +573,23 @@ where
     /// ran, it keeps nothing.
     pub(crate) fn finish(
         &mut self,
-        key: &K,
+        hash: u64,
+        key: &Arc<K>,
         load: u64,
         kept: Option<Arc<Kept<V>>>,
         now: Instant,
     ) -> Finished<V> {
-        let entry = self.entries.peek_mut(key).filter(|entry| {
-            entry
+        let found = self.entries.find_same(hash, key).filter(|&at| {
+            self.entries
+                .get(at)
                 .loading
                 .as_ref()
                 .is_some_and(|loading| loading.id == load)
         });
-        let Some(entry) = entry else {
+        let Some(at) = found else {
             return Finished::orphan();
         };
+        let entry = self.entries.get_mut(at);
 
         entry.loading = None;
         entry.tried = Some(now);
@@ -602,11 +633,15 @@ where
     /// Clears the worker `worker` of `key`, dropped before its end: by its runtime, which stops, or by a panic. The key
     /// keeps its value, its window and its warm policy, and its next call starts a worker. The load it ran and the
     /// load asked for end with it: they are given back, to be dropped out of the lock.
-    pub(crate) fn forget(&mut self, key: &K, worker: u64) -> Option<Ends<V>> {
-        let entry = self
-            .entries
-            .peek_mut(key)
-            .filter(|entry| entry.worker.as_ref().is_some_and(|own| own.id == worker))?;
+    pub(crate) fn forget(
+        &mut self,
+        hash: u64,
+        key: &Arc<K>,
+        worker: u64,
+        dropped: &mut Vec<Removed<K, V>>,
+    ) -> Option<Ends<V>> {
+        let at = self.own(hash, key, worker)?;
+        let entry = self.entries.get_mut(at);
 
         entry.worker = None;
         entry.loading = None;
@@ -614,7 +649,17 @@ where
 
         let next = entry.next.take();
 
-        self.leave(key);
+        self.leave(at, dropped);
         next
+    }
+}
+
+impl<K, V> Drop for Table<K, V> {
+    fn drop(&mut self) {
+        // The last handle of the cache dropped, in a caller or a worker: each key and value dropped on its own, its
+        // `Drop` caught, so that one that panics leaves the others dropped and their readers answered.
+        for removed in self.entries.drain() {
+            crate::worker::dropped(removed);
+        }
     }
 }

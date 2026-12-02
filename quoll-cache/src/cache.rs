@@ -149,7 +149,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
     where
         V: PartialEq,
     {
-        self.family.changes(&())
+        self.family.changes(())
     }
 
     /// Drops the value and its warm reloads: the next read waits for a new load. A load running now still answers its
@@ -203,7 +203,7 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     where
         V: PartialEq,
     {
-        self.family.changes(&key)
+        self.family.changes(key)
     }
 
     /// Drops the value of `key` and its warm reloads: its next read waits for a new load. A load of it running now
