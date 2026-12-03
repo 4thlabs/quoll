@@ -11,18 +11,32 @@
 //! To read the values, the scan first finds the strings of the line, as a stack of open strings. A `"` after `r`
 //! backslashes has the level `r.trailing_ones()`: `"` is 0, `\"` is 1, `\\"` is 0, `\\\"` is 2. It closes the open
 //! strings above its level and the one at its level, or opens a string. A closing quote followed by a name's byte opens
-//! a string inside instead, `"password = "pw""`: no format writes a word right after a closing quote. The escapes of
-//! the level the scan is in are skipped, so `\npassword` is a name. The pairs are then read on those strings: a name by
-//! its grammar, `ident ( .ident | ::ident | [ident] | [digits] | [] )*`, whose last part decides, and a value quoted
-//! up to its own closing quote, or not quoted up to a byte that ends it or by the grammar of its name: RFC 9110's
-//! credentials after `authorization`, RFC 6265's cookie-string after `cookie`.
+//! a string inside instead, as naive quoting writes one, `url: "{"token":"x"}"`. The escapes of the level the scan is
+//! in are skipped, so `\npassword` is a name.
 //!
-//! A mask covers one of these, and never an ANSI code:
+//! The pairs are then read on those strings. A name is read by its grammar,
+//! `ident ( .ident | ::ident | [ident] | [digits] | [] )*`, and its last part decides. A quote right after a sensitive
+//! name's separator is read by a bounded rule: it opens the value when no string of its level is open, when the byte
+//! after it cannot follow a closing quote, `"!Secret1"`, or when the next quote of its level is followed by a byte that
+//! can. Else it closes the string the name is in, `Foo { hint: "bad password:", user: "ana" }`, and in a JSON line a
+//! quote of level 0 always does. Then:
+//!
+//! - a quoted value is masked up to its own closing quote, and a value in `'` or a backtick up to its closing quote,
+//!   the end of the string around it or a control byte; one value is open at a time, and a string inside it is masked
+//!   with it;
+//! - a value that opens a container, `[`, `{`, `(`, `Some(` or `Secret {`, masks every string in it but its keys, and
+//!   every word but its names, its types and the literals of a JSON line, until its brackets close;
+//! - any other value is masked at least up to a byte that ends it, and further by the grammar of its name: RFC 9110's
+//!   credentials after `authorization`, whose known scheme stays, and RFC 6265's cookie-string after `cookie`, joined
+//!   on `;` and blanks.
+//!
+//! A mask covers one of these, and never an ANSI code, at which it ends and goes on after it:
 //!
 //! - a run with no byte of [`is_quoting`], a quote, a backtick, a backslash or a control byte;
 //! - the content of one string, from after its opening quote to the backslashes of its closing one, its escapes and
 //!   the strings inside it included: `"ab\"cd"` shows as `"REDACTED"`;
-//! - the rest of an auth-param list that is not quoted, up to the end of the string it is in.
+//! - the rest of a field that is not quoted, an auth-param list or a cookie with a quote, up to the end of the string
+//!   it is in.
 //!
 //! The replacement holds no such byte. So the delimiters of the line are kept in order, but those inside a masked
 //! string: a JSON line still parses, and an ANSI line keeps its codes. Each pass is linear in the line.
@@ -163,18 +177,6 @@ fn ansi_before(bytes: &[u8], end: usize) -> usize {
     }
 }
 
-/// `at` past every ANSI sequence that begins there.
-fn skip_ansi(bytes: &[u8], mut at: usize) -> usize {
-    loop {
-        let length = ansi_at(bytes, at);
-
-        if length == 0 {
-            return at;
-        }
-        at += length;
-    }
-}
-
 /// The number of `byte` that begin `bytes`.
 fn run_of(bytes: &[u8], byte: u8) -> usize {
     bytes.iter().take_while(|&&each| each == byte).count()
@@ -279,8 +281,8 @@ fn may_hold_a_name(bytes: &[u8], keys: &[&str]) -> bool {
         .iter()
         .copied()
         .chain(keys.iter().map(|key| {
-            // `filter[token]` ends in `token`, as the grammar reads it.
-            let key = key.trim_end_matches(']');
+            // `filter[token]` ends in `token`, `ids[]` in `ids`, as the grammar reads it.
+            let key = without_indices(key).trim_end_matches(']');
 
             key.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
                 .map_or(key, |at| &key[at + 1..])
@@ -361,6 +363,19 @@ fn may_hold_a_name(bytes: &[u8], keys: &[&str]) -> bool {
     false
 }
 
+/// `key` without the indices of an array at its end, `ids[]` and `tokens[0]`, as the grammar reads a name.
+fn without_indices(mut key: &str) -> &str {
+    while let Some(inner) = key.strip_suffix(']') {
+        match inner.rfind('[') {
+            Some(open) if inner[open + 1..].bytes().all(|b| b.is_ascii_digit()) => {
+                key = &inner[..open]
+            }
+            _ => break,
+        }
+    }
+    key
+}
+
 /// The value grammar of a sensitive name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Grammar {
@@ -368,7 +383,7 @@ enum Grammar {
     Plain,
     /// RFC 9110's `credentials`: a scheme, blanks, then a token68 or auth-params.
     Credentials,
-    /// RFC 6265's `cookie-string`: pairs joined by `; `.
+    /// RFC 6265's `cookie-string`: pairs joined by `;`.
     Cookies,
 }
 
@@ -377,10 +392,24 @@ enum Grammar {
 struct Frame {
     /// The level of its quotes.
     level: u32,
-    /// Where its content begins.
+    /// Where its content, or the part of it still to mask, begins.
     content: usize,
-    /// The grammar of the sensitive value it is, if it is one: its content is masked when it ends.
-    value: Option<Grammar>,
+    /// Whether it is a sensitive value, whose content is masked when it ends.
+    value: bool,
+    /// Whether it is a string of a sensitive container, kept when it is a key: `{"a":"x"}`.
+    member: bool,
+}
+
+/// A sensitive value that is a container, `["x"]`, `{"a":"x"}`, `Some("x")`, `Secret { inner: "x" }`: every string in
+/// it is masked, and every word but a name or a type outside a JSON line.
+#[derive(Debug, Clone, Copy)]
+struct Container {
+    /// The depth of the stack it is at.
+    depth: usize,
+    /// The brackets open in it.
+    brackets: usize,
+    /// Whether its words are kept: a member of a JSON line, whose numbers, `true`, `false` and `null` stay.
+    literals: bool,
 }
 
 /// A name just read, waiting for its separator.
@@ -451,19 +480,73 @@ fn compound(bytes: &[u8], at: usize) -> Option<Name> {
     Some(name)
 }
 
+/// Whether the bytes at `at` may follow a closing quote of level `own`: a blank, a separator of a format, the end of a
+/// string around it, a control byte or the line's end. A word or a sign may not: `"pw"`, `"!Secret1"` open.
+fn follows_a_close(bytes: &[u8], at: usize, own: u32) -> bool {
+    let run = run_of(&bytes[at..], b'\\');
+
+    match bytes.get(at + run) {
+        None => true,
+        Some(b'"') => level(run) < own,
+        Some(_) if run > 0 => true,
+        Some(&byte) => {
+            is_control(byte)
+                || matches!(
+                    byte,
+                    b' ' | b'\t'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b')'
+                        | b']'
+                        | b'}'
+                        | b'>'
+                        | b'&'
+                        | b'|'
+                        | b'='
+                        | b'.'
+                        | b'!'
+                        | b'?'
+                )
+        }
+    }
+}
+
+/// Whether a Debug wrapper begins at `at`, `Some(`, `Secret {`: a type's name and its bracket. Returns the end.
+fn wrapper(bytes: &[u8], at: usize) -> Option<usize> {
+    if !bytes.get(at).is_some_and(u8::is_ascii_uppercase) {
+        return None;
+    }
+    let name = at
+        + bytes[at..]
+            .iter()
+            .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
+            .count();
+
+    if bytes.get(name) == Some(&b'(') {
+        Some(name + 1)
+    } else if bytes[name..].starts_with(b" {") {
+        Some(name + 2)
+    } else {
+        None
+    }
+}
+
 /// The scan of a line's strings, and of the pairs on them.
 struct Scan<'a> {
     bytes: &'a [u8],
     keys: &'a [&'a str],
-    /// Whether the line is a JSON object.
+    /// Whether the line is a JSON object: its quotes of level 0 are the format's own.
     json: bool,
     /// The strings open at the scan's place, the innermost last.
     stack: Vec<Frame>,
-    /// The frames that are values, by index: their masks end before an ANSI code.
-    open_values: Vec<usize>,
-    /// The rest of a field masked up to the end of the string it is in: where it begins, and the depth of the stack
-    /// below which it ends.
+    /// The index of the string open as a value. One at a time: a value inside it is masked with it.
+    open_value: Option<usize>,
+    /// The rest of a field masked up to the end of the string it is in: where its part still to mask begins, and the
+    /// depth of the stack below which it ends.
     rest: Option<(usize, usize)>,
+    /// The sensitive container the scan is in.
+    container: Option<Container>,
     masks: &'a mut Vec<Mask>,
 }
 
@@ -473,24 +556,36 @@ impl Scan<'_> {
         self.stack.last().map_or(0, |frame| frame.level + 1)
     }
 
-    /// Ends `frame` at `close`, the first backslash of its closing quote: a value's content is masked.
-    fn finish(&mut self, frame: Frame, close: usize) {
-        let Some(grammar) = frame.value else { return };
-        let mut start = frame.content;
+    /// Whether a value is being masked: a string, the rest of a field.
+    fn masking(&self) -> bool {
+        self.open_value.is_some() || self.rest.is_some()
+    }
 
-        if grammar == Grammar::Credentials {
-            start += known_scheme(&self.bytes[start..close]);
-        }
-
-        // No mask covers an ANSI code: the value ends before the first.
-        let end = start
-            + self.bytes[start..close]
-                .iter()
-                .take_while(|&&b| b != 0x1b)
-                .count();
-
+    /// Masks `start..end`, when it holds a byte.
+    fn mask(&mut self, start: usize, end: usize) {
         if end > start {
             self.masks.push(Mask::new(start, end));
+        }
+    }
+
+    /// Ends `frame` at `close`, the first backslash of its closing quote, `after` past it: a value's content is
+    /// masked, but a container's key.
+    fn finish(&mut self, frame: Frame, close: usize, after: usize) {
+        if !frame.value {
+            return;
+        }
+        self.open_value = None;
+        let key = frame.member && {
+            let next = after
+                + self.bytes[after..]
+                    .iter()
+                    .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                    .count();
+            self.bytes.get(next) == Some(&b':')
+        };
+
+        if !key {
+            self.mask(frame.content, close);
         }
     }
 
@@ -498,74 +593,138 @@ impl Scan<'_> {
     fn finish_all(&mut self, at: usize) {
         self.finish_rest(at);
         while let Some(frame) = self.stack.pop() {
-            self.finish(frame, at);
+            self.finish(frame, at, at);
         }
-        self.open_values.clear();
+        self.container = None;
     }
 
-    /// Ends the masks open at `at`, an ANSI code, which no mask covers.
-    fn finish_values(&mut self, at: usize) {
-        self.finish_rest(at);
-        while let Some(index) = self.open_values.pop() {
-            if let Some(&frame) = self.stack.get(index)
-                && frame.value.is_some()
-            {
-                self.finish(frame, at);
-                self.stack[index].value = None;
-            }
+    /// An ANSI code from `at` to `end`: the masks open go on past it, which no mask covers.
+    fn split(&mut self, at: usize, end: usize) {
+        if let Some(index) = self.open_value {
+            let start = self.stack[index].content;
+
+            self.mask(start, at);
+            self.stack[index].content = end;
+        }
+        if let Some((start, depth)) = self.rest {
+            self.mask(start, at);
+            self.rest = Some((end, depth));
         }
     }
 
     /// Ends the rest of a field at `at`.
     fn finish_rest(&mut self, at: usize) {
-        if let Some((start, _)) = self.rest.take()
-            && at > start
-        {
-            self.masks.push(Mask::new(start, at));
+        if let Some((start, _)) = self.rest.take() {
+            self.mask(start, at);
         }
     }
 
-    /// A `"` of level `level` at `at`, after the backslashes from `run`. It closes the strings of a higher level, then
-    /// the one of its own level unless a name's byte follows it, or opens a string. Returns whether it opened one, and
-    /// the string it closed.
-    fn quote(&mut self, run: usize, at: usize, level: u32) -> (bool, Option<Frame>) {
+    /// Ends the strings above `level` at `close`, the first backslash of a quote, `after` past it.
+    fn close_above(&mut self, level: u32, close: usize, after: usize) {
         while let Some(&frame) = self.stack.last()
             && frame.level > level
         {
             self.stack.pop();
-            self.finish(frame, run);
+            self.finish(frame, close, after);
         }
+    }
 
+    /// Opens a string of level `level` whose content begins at `content`: a value when `value` says so, or a string of
+    /// a sensitive container, which is masked but when it is a key. Inside a value, it is masked with the value.
+    fn open(&mut self, level: u32, content: usize, value: bool) {
+        let member = !value
+            && !self.masking()
+            && self
+                .container
+                .is_some_and(|container| container.depth == self.stack.len());
+        let value = (value || member) && !self.masking();
+
+        self.stack.push(Frame {
+            level,
+            content,
+            value,
+            member,
+        });
+        if value {
+            self.open_value = Some(self.stack.len() - 1);
+        }
+    }
+
+    /// A `"` of level `level` at `at`, after the backslashes from `run`: it closes the strings above its level and the
+    /// one of its level, or opens a string. Returns the string it closed.
+    fn quote(&mut self, run: usize, at: usize, level: u32) -> Option<Frame> {
+        self.close_above(level, run, at + 1);
+
+        // No format writes a word right after a closing quote: such a quote opens a string inside, as naive quoting
+        // writes one, `url: "{"token":"x"}"`.
         let glued = self.bytes.get(at + 1).copied().is_some_and(is_name);
-        let result = match self.stack.last() {
+        let closed = match self.stack.last() {
             Some(&frame) if frame.level == level && !glued => {
                 self.stack.pop();
-                self.finish(frame, run);
-                (false, Some(frame))
+                self.finish(frame, run, at + 1);
+                Some(frame)
             }
             _ => {
-                self.stack.push(Frame {
-                    level,
-                    content: at + 1,
-                    value: None,
-                });
-                (true, None)
+                self.open(level, at + 1, false);
+                None
             }
         };
 
-        // The rest of a field ends with the string it is in.
+        // The rest of a field and a container end with the string they are in.
         if self.rest.is_some_and(|(_, depth)| self.stack.len() < depth) {
             self.finish_rest(run);
         }
-        result
+        if self
+            .container
+            .is_some_and(|container| self.stack.len() < container.depth)
+        {
+            self.container = None;
+        }
+        closed
     }
 
-    /// Whether a `"` of level `level` at `at` closes the string the scan is in.
-    fn closes(&self, level: u32, at: usize) -> bool {
-        self.stack.last().is_some_and(|frame| {
-            frame.level > level
-                || frame.level == level && !self.bytes.get(at + 1).copied().is_some_and(is_name)
-        })
+    /// Whether a `"` of level `own` at `at`, right after a sensitive name's separator, opens the value. It does when
+    /// the role of the quote is a fact: no string of its level is open, or it is a quote of a JSON line's own. Else it
+    /// may close the string the name is in, `Foo { hint: "bad password:", user: "ana" }`, or open the value after an
+    /// odd quote, `he said "hi password="!Secret1" ok`: it opens when the byte after it cannot follow a closing quote,
+    /// or when the next quote of its level or lower, which would close the value, is followed by one that can.
+    fn opens_value(&self, at: usize, own: u32) -> bool {
+        let bytes = self.bytes;
+
+        // The string the quote meets once it has closed those above its level.
+        match self.stack.iter().rev().find(|frame| frame.level <= own) {
+            None => return true,
+            Some(frame) if frame.level < own => return true,
+            // A quote of level 0 in a JSON line is the format's own: it closes the string.
+            Some(_) if self.json && own == 0 => return false,
+            Some(_) => {}
+        }
+        if !follows_a_close(bytes, at + 1, own) {
+            return true;
+        }
+
+        let mut next = at + 1;
+
+        while next < bytes.len() {
+            let ansi = ansi_at(bytes, next);
+
+            if ansi > 0 {
+                next += ansi;
+                continue;
+            }
+            let run = run_of(&bytes[next..], b'\\');
+
+            match bytes.get(next + run) {
+                // The value's closer is a quote of its own level; a lower one closes the string around it.
+                Some(b'"') if level(run) <= own => {
+                    return level(run) == own && follows_a_close(bytes, next + run + 1, own);
+                }
+                Some(&byte) if is_control(byte) => return false,
+                Some(_) => next += run + 1,
+                None => return false,
+            }
+        }
+        false
     }
 
     /// The grammar of `name`'s value, before `separator`, when the name is sensitive.
@@ -573,18 +732,16 @@ impl Scan<'_> {
         let bytes = self.bytes;
         let whole = &bytes[name.start..name.whole];
         let last = &bytes[name.last.0..name.last.1];
-        let listed = |list: &[&str]| {
-            list.iter().any(|key| {
-                key.as_bytes().eq_ignore_ascii_case(whole)
-                    || key.as_bytes().eq_ignore_ascii_case(last)
-            })
+        let matches = |key: &str| {
+            key.as_bytes().eq_ignore_ascii_case(whole) || key.as_bytes().eq_ignore_ascii_case(last)
         };
+        let listed = |list: &[&str]| list.iter().any(|key| matches(key));
         let before = name.start.checked_sub(1).map(|at| bytes[at]);
         let in_query = matches!(before, Some(b'?' | b'&' | b'#' | b';'));
         let quoted = matches!(before, Some(b'"' | b'\''));
-        let anywhere = listed(SENSITIVE) && !listed(QUERY_ONLY) || listed(self.keys);
+        let anywhere = listed(SENSITIVE) && !listed(QUERY_ONLY)
+            || self.keys.iter().any(|key| matches(without_indices(key)));
 
-        // `key`, `auth` and `sig` are names in a query, or in quotes before an `=`.
         if !anywhere && !(listed(SENSITIVE) && (in_query || quoted && separator == b'=')) {
             return None;
         }
@@ -603,139 +760,278 @@ impl Scan<'_> {
         )
     }
 
+    /// `at` past the blanks and the ANSI codes that begin there; `None` for Debug's `None`, which is no value.
+    fn value_start(&mut self, mut at: usize) -> Option<usize> {
+        let bytes = self.bytes;
+
+        loop {
+            let ansi = ansi_at(bytes, at);
+
+            if ansi > 0 {
+                self.split(at, at + ansi);
+                at += ansi;
+            } else if matches!(bytes.get(at), Some(b' ' | b'\t')) {
+                at += 1;
+            } else {
+                break;
+            }
+        }
+
+        (!(bytes[at..].starts_with(b"None") && !bytes.get(at + 4).copied().is_some_and(is_name)))
+            .then_some(at)
+    }
+
     /// The value of a sensitive `name` after its separator at `separator`: returns where the scan goes on.
     fn value(&mut self, separator: usize, name: Name, grammar: Grammar) -> usize {
         let bytes = self.bytes;
-        let Some(at) = value_start(bytes, separator + 1) else {
+        let Some(at) = self.value_start(separator + 1) else {
             return separator + 1;
         };
         let run = run_of(&bytes[at..], b'\\');
+        let literals = self.json && name.quoted == Some(0);
+        let container = if matches!(bytes.get(at), Some(b'[' | b'{' | b'(')) {
+            Some(at + 1)
+        } else {
+            wrapper(bytes, at)
+        };
+
+        if let Some(inside) = container {
+            if self.container.is_none() && !self.masking() {
+                self.container = Some(Container {
+                    depth: self.stack.len(),
+                    brackets: 1,
+                    literals,
+                });
+            }
+            return inside;
+        }
 
         match bytes.get(at + run) {
-            Some(b'"') => {
-                let (opened, _) = self.quote(at, at + run, level(run));
+            Some(b'"') if self.opens_value(at + run, level(run)) => {
+                let level = level(run);
 
-                if opened {
-                    self.stack
-                        .last_mut()
-                        .expect("a frame was just pushed")
-                        .value = Some(grammar);
-                    self.open_values.push(self.stack.len() - 1);
-                }
+                // The quotes and backslashes before it close the strings above its level.
+                self.close_above(level, at, at + run + 1);
+                let content = at + run + 1;
+                let content = content
+                    + if grammar == Grammar::Credentials {
+                        known_scheme(&bytes[content..])
+                    } else {
+                        0
+                    };
+
+                self.open(level, content, true);
                 at + run + 1
             }
-            Some(b'\'') => self.single(at + run + 1),
+            // A quote that closes the string the name is in: no value. The scan reads it.
+            Some(b'"') => at,
+            Some(&quote @ (b'\'' | b'`')) => self.atom(at + run + 1, quote),
             // A JSON member's value that is no string, `"token":12345`, stays.
-            _ if self.json && name.quoted == Some(0) => at,
-            _ => {
-                let end = match grammar {
-                    Grammar::Plain => plain_end(bytes, at),
-                    Grammar::Credentials => return self.credentials(at),
-                    Grammar::Cookies => cookies_end(bytes, at),
-                };
+            _ if literals => at,
+            _ => match grammar {
+                Grammar::Plain => {
+                    let end = plain_end(bytes, at);
 
-                if end > at {
-                    self.masks.push(Mask::new(at, end));
+                    if !self.masking() {
+                        self.mask(at, end);
+                    }
+                    end
                 }
-                end
-            }
+                Grammar::Credentials => self.credentials(at),
+                Grammar::Cookies => self.cookies(at),
+            },
         }
     }
 
-    /// A value in `'` whose content begins at `from`, masked: up to the next `'` not escaped at the scan's level, or
-    /// the end of the string around it, a backtick or a control byte. Returns where the scan goes on.
-    fn single(&mut self, from: usize) -> usize {
+    /// A value in `'` or a backtick whose content begins at `from`, masked: up to the next one, a `'` not escaped at
+    /// the scan's level, or the end of the string around it, a control byte or the line's end; around its ANSI codes.
+    fn atom(&mut self, mut from: usize, quote: u8) -> usize {
         let bytes = self.bytes;
         let escaped_at = self.content_level();
+        let top = self.stack.last().map(|frame| frame.level);
         let mut at = from;
 
         while at < bytes.len() {
-            let run = run_of(&bytes[at..], b'\\');
-            let (end, next) = match bytes.get(at + run) {
-                Some(b'\'') if run.checked_shr(escaped_at).unwrap_or(0) & 1 == 0 => {
-                    (at, at + run + 1)
-                }
-                Some(b'"') if self.closes(level(run), at + run) => (at, at),
-                Some(&byte) if byte == b'`' || is_control(byte) => (at, at),
-                Some(_) => {
-                    at += run + 1;
-                    continue;
-                }
-                None => break,
-            };
+            let ansi = ansi_at(bytes, at);
 
-            self.masks.push(Mask::new(from, end));
-            return next;
+            if ansi > 0 {
+                self.mask(from, at);
+                self.split(at, at + ansi);
+                at += ansi;
+                from = at;
+                continue;
+            }
+            let run = run_of(&bytes[at..], b'\\');
+
+            match bytes.get(at + run) {
+                Some(&b)
+                    if b == quote
+                        && (quote == b'`' || run.checked_shr(escaped_at).unwrap_or(0) & 1 == 0) =>
+                {
+                    self.mask(from, at);
+                    return at + run + 1;
+                }
+                Some(b'"')
+                    if top.is_some_and(|top| {
+                        level(run) < top
+                            || level(run) == top
+                                && !bytes.get(at + run + 1).copied().is_some_and(is_name)
+                    }) =>
+                {
+                    break;
+                }
+                Some(&b) if is_control(b) => break,
+                Some(b'`') => break,
+                Some(_) => at += run + 1,
+                None => {
+                    at += run;
+                    break;
+                }
+            }
         }
-        self.masks.push(Mask::new(from, bytes.len()));
-        bytes.len()
+        self.mask(from, at);
+        at
     }
 
-    /// RFC 9110's `credentials` at `at`, not quoted: a known scheme stays, any other word is the credential's.
-    /// Returns where the scan goes on.
+    /// RFC 9110's `credentials` at `at`, not quoted. The value is at least its first run, up to a byte of
+    /// `ends_value`; a known scheme alone stays, and the grammar takes the mask further: the credential after a scheme,
+    /// an unknown scheme with it, auth-params up to the end of the field.
     fn credentials(&mut self, at: usize) -> usize {
         let bytes = self.bytes;
-        let scheme = at
-            + bytes[at..]
+        let first = plain_end(bytes, at);
+        let word = &bytes[at..first];
+        let tchar =
+            !word.is_empty() && word.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-');
+        let known = tchar
+            && SCHEMES
                 .iter()
-                .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'-')
-                .count();
-        let known = SCHEMES
-            .iter()
-            .any(|s| s.as_bytes().eq_ignore_ascii_case(&bytes[at..scheme]));
-        let blanks = scheme
-            + bytes[scheme..]
+                .any(|s| s.as_bytes().eq_ignore_ascii_case(word));
+        let blanks = first
+            + bytes[first..]
                 .iter()
                 .take_while(|&&b| matches!(b, b' ' | b'\t'))
                 .count();
-        let body = blanks
-            + bytes[blanks..]
-                .iter()
-                .take_while(|&&b| is_token(b) && b != b'=')
-                .count();
-        let token68 = body + run_of(&bytes[body..], b'=');
-        // `name=value` or `name="..."` after the scheme is an auth-param; `abc==` is a token68's padding.
-        let param = token68 > body
-            && bytes
-                .get(token68)
-                .copied()
-                .is_some_and(|b| is_token(b) || b == b'"' || b == b'\\');
+        let second = if blanks > first {
+            plain_end(bytes, blanks)
+        } else {
+            blanks
+        };
+        // `name=value` or `name="..."`: an auth-param; `abc==` is a token68's padding.
+        let param = bytes[blanks..second]
+            .iter()
+            .position(|&b| b == b'=')
+            .is_some_and(|equals| {
+                let padded = blanks + equals + run_of(&bytes[blanks + equals..], b'=');
 
-        if scheme == at {
-            // No scheme: the plain reading.
-            let end = plain_end(bytes, at);
+                equals > 0 && (padded < second || matches!(bytes.get(padded), Some(b'"' | b'\\')))
+            });
 
-            if end > at {
-                self.masks.push(Mask::new(at, end));
-            }
-            return end;
+        if self.masking() || word.is_empty() {
+            return first;
         }
-        if blanks == scheme || body == blanks {
-            // A word alone: a credential unless it is a known scheme.
-            if !known {
-                self.masks.push(Mask::new(at, scheme));
-            }
-            return scheme;
-        }
-        if param {
-            // Auth-params: the rest of the field, up to the end of the string it is in.
-            if self.rest.is_none() {
-                self.rest = Some((if known { blanks } else { at }, self.stack.len()));
-            }
+        if tchar && second > blanks && param {
+            self.rest = Some((if known { blanks } else { at }, self.stack.len()));
             return blanks;
         }
-
-        // An unknown scheme is the credential's: one mask over it and its spaces, two around a tab, which no mask
-        // covers.
         if known {
-            self.masks.push(Mask::new(blanks, token68));
-        } else if bytes[scheme..blanks].iter().all(|&b| b == b' ') {
-            self.masks.push(Mask::new(at, token68));
-        } else {
-            self.masks.push(Mask::new(at, scheme));
-            self.masks.push(Mask::new(blanks, token68));
+            self.mask(blanks, second);
+            return second;
         }
-        token68
+        if tchar && second > blanks {
+            // An unknown scheme and its credential: one mask over its spaces, two around a tab.
+            if bytes[first..blanks].iter().all(|&b| b == b' ') {
+                self.mask(at, second);
+            } else {
+                self.mask(at, first);
+                self.mask(blanks, second);
+            }
+            return second;
+        }
+        self.mask(at, first);
+        first
+    }
+
+    /// RFC 6265's `cookie-string` at `at`, not quoted: masked whole, its runs joined by `;` and blanks. A quote
+    /// in it takes the mask to the end of the field.
+    fn cookies(&mut self, at: usize) -> usize {
+        let bytes = self.bytes;
+        let mut end = plain_end(bytes, at);
+
+        while bytes.get(end) == Some(&b';') {
+            let next = end
+                + 1
+                + bytes[end + 1..]
+                    .iter()
+                    .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                    .count();
+            let run = plain_end(bytes, next);
+
+            if run == next {
+                break;
+            }
+            end = run;
+        }
+
+        if self.masking() {
+            return end;
+        }
+        if matches!(bytes.get(end), Some(b'"' | b'\\')) {
+            self.rest = Some((at, self.stack.len()));
+            return end;
+        }
+        // Blanks after a `;` hold a tab no mask covers: the runs are masked one by one then.
+        if bytes[at..end].contains(&b'\t') {
+            let mut start = at;
+            for (offset, &b) in bytes[at..end].iter().enumerate() {
+                if b == b'\t' {
+                    self.mask(start, at + offset);
+                    start = at + offset + 1;
+                }
+            }
+            self.mask(start, end);
+        } else {
+            self.mask(at, end);
+        }
+        end
+    }
+
+    /// A bracket, `byte`: at the container's depth, it opens or closes one of the container's.
+    fn bracket(&mut self, byte: u8) {
+        let depth = self.stack.len();
+
+        if let Some(container) = self.container.as_mut()
+            && container.depth == depth
+        {
+            if matches!(byte, b'[' | b'{' | b'(') {
+                container.brackets += 1;
+            } else {
+                container.brackets -= 1;
+                if container.brackets == 0 {
+                    self.container = None;
+                }
+            }
+        }
+    }
+
+    /// A word from `at` to `end` in a container, which is masked unless it is a name before its separator or a type
+    /// before its bracket, or a literal of a JSON line.
+    fn word(&mut self, at: usize, end: usize) {
+        let Some(container) = self.container else {
+            return;
+        };
+
+        if container.literals || container.depth != self.stack.len() || self.masking() {
+            return;
+        }
+        let next = end
+            + self.bytes[end..]
+                .iter()
+                .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                .count();
+
+        if !matches!(self.bytes.get(next), Some(b':' | b'=' | b'(' | b'{' | b'[')) {
+            self.mask(at, end);
+        }
     }
 }
 
@@ -761,59 +1057,9 @@ fn known_scheme(content: &[u8]) -> usize {
     }
 }
 
-/// `at` past the blanks, the ANSI sequences and Debug's `Some(` that begin there, at the value's first byte, its
-/// quote's backslashes included; `None` for Debug's `None`, which is no value.
-fn value_start(bytes: &[u8], mut at: usize) -> Option<usize> {
-    loop {
-        let next = skip_ansi(bytes, at);
-        let next = next
-            + bytes[next..]
-                .iter()
-                .take_while(|&&b| matches!(b, b' ' | b'\t'))
-                .count();
-
-        if next == at {
-            break;
-        }
-        at = next;
-    }
-
-    if bytes[at..].starts_with(b"Some(") {
-        Some(at + 5)
-    } else if bytes[at..].starts_with(b"None") && !bytes.get(at + 4).copied().is_some_and(is_name) {
-        None
-    } else {
-        Some(at)
-    }
-}
-
 /// The end of a value that is not quoted.
 fn plain_end(bytes: &[u8], at: usize) -> usize {
     at + bytes[at..].iter().take_while(|&&b| !ends_value(b)).count()
-}
-
-/// The end of an RFC 6265 `cookie-string` at `at`, or of a plain value when it is none.
-fn cookies_end(bytes: &[u8], at: usize) -> usize {
-    let octet = |b: u8| !is_delimiter(b) && !matches!(b, b',' | b';');
-    // The end of the last pair, and where the next one may begin.
-    let mut end = at;
-    let mut next = at;
-
-    loop {
-        let name = next + bytes[next..].iter().take_while(|&&b| is_name(b)).count();
-
-        if name == next || bytes.get(name) != Some(&b'=') {
-            break;
-        }
-        end = name + 1 + bytes[name + 1..].iter().take_while(|&&b| octet(b)).count();
-
-        if !(bytes[end..].starts_with(b"; ") && bytes.get(end + 2).copied().is_some_and(is_name)) {
-            break;
-        }
-        next = end + 2;
-    }
-
-    if end == at { plain_end(bytes, at) } else { end }
 }
 
 /// Each `name=value` or `name: value` whose name is sensitive, read on the strings of the line.
@@ -823,8 +1069,9 @@ fn scan_values(bytes: &[u8], keys: &[&str], masks: &mut Vec<Mask>) {
         keys,
         json: is_json(bytes),
         stack: Vec::new(),
-        open_values: Vec::new(),
+        open_value: None,
         rest: None,
+        container: None,
         masks,
     };
     let mut name: Option<Name> = None;
@@ -832,13 +1079,15 @@ fn scan_values(bytes: &[u8], keys: &[&str], masks: &mut Vec<Mask>) {
 
     while at < bytes.len() {
         let byte = bytes[at];
-        let ansi = ansi_at(bytes, at);
 
-        if ansi > 0 {
-            // A mask covers no ANSI code: a value open here ends before it.
-            scan.finish_values(at);
-            at += ansi;
-            continue;
+        if byte == 0x1b {
+            let ansi = ansi_at(bytes, at);
+
+            if ansi > 0 {
+                scan.split(at, at + ansi);
+                at += ansi;
+                continue;
+            }
         }
 
         match byte {
@@ -852,19 +1101,17 @@ fn scan_values(bytes: &[u8], keys: &[&str], masks: &mut Vec<Mask>) {
                 let run = run_of(&bytes[at..], b'\\');
 
                 if bytes.get(at + run) == Some(&b'"') {
-                    let (_, closed) = scan.quote(at, at + run, level(run));
+                    let closed = scan.quote(at, at + run, level(run));
 
                     // A string that held a name alone is a quoted name: `"token":`.
-                    name = closed
-                        .filter(|frame| frame.value.is_none())
-                        .and_then(|frame| {
-                            compound(bytes, frame.content)
-                                .filter(|found| found.end == at)
-                                .map(|found| Name {
-                                    quoted: Some(frame.level),
-                                    ..found
-                                })
-                        });
+                    name = closed.filter(|frame| !frame.value).and_then(|frame| {
+                        compound(bytes, frame.content)
+                            .filter(|found| found.end == at)
+                            .map(|found| Name {
+                                quoted: Some(frame.level),
+                                ..found
+                            })
+                    });
                     at += run + 1;
                 } else {
                     // An escape of the level the scan is in, `\n` in a JSON string: its letter is no name's.
@@ -912,21 +1159,40 @@ fn scan_values(bytes: &[u8], keys: &[&str], masks: &mut Vec<Mask>) {
                     None => at + 1,
                 };
             }
+            b'[' | b'{' | b'(' | b']' | b'}' | b')' => {
+                scan.bracket(byte);
+                name = None;
+                at += 1;
+            }
             _ if is_name(byte) => {
                 let found = compound(bytes, at).expect("a name's byte begins a name");
 
+                scan.word(at, found.end);
                 at = found.end;
                 name = Some(found);
             }
             _ => {
-                // The bytes that make nothing: no name, no quote, no separator, no blank and no control byte.
+                // The bytes that make nothing: no name, no quote, no separator, no bracket, no blank, no control byte.
                 name = None;
                 at += 1 + bytes[at + 1..]
                     .iter()
                     .take_while(|&&b| {
                         !is_name(b)
                             && !is_control(b)
-                            && !matches!(b, b'"' | b'\\' | b'\'' | b'=' | b':' | b' ')
+                            && !matches!(
+                                b,
+                                b'"' | b'\\'
+                                    | b'\''
+                                    | b'='
+                                    | b':'
+                                    | b' '
+                                    | b'['
+                                    | b'{'
+                                    | b'('
+                                    | b']'
+                                    | b'}'
+                                    | b')'
+                            )
                     })
                     .count();
             }
@@ -1123,9 +1389,6 @@ fn userinfo(bytes: &[u8], masks: &mut Vec<Mask>) {
         at = at.max(authority_end.min(url_end).max(start));
     }
 }
-
-#[cfg(test)]
-mod random;
 
 #[cfg(test)]
 mod tests {
@@ -1423,7 +1686,7 @@ mod tests {
             ),
             // A cookie not quoted is masked whole, and an auth-param list not quoted up to the end of its field.
             ("cookie: a=1; session=xyz", "cookie: REDACTED"),
-            ("cookie: a=1; b", "cookie: REDACTED; b"),
+            ("cookie: a=1; b", "cookie: REDACTED"),
             (
                 "authorization: Digest username=\"ana\", realm=\"api\", response=\"6629fae49393a05397450978507c4ef1\"",
                 "authorization: Digest REDACTED",
@@ -1524,6 +1787,15 @@ mod tests {
         assert_eq!(
             scrubbed("GET /a?a[pin]=1234&page=2", &["a[pin]"]),
             "GET /a?a[pin]=REDACTED&page=2"
+        );
+        // The indices of an array after a key, as after a name.
+        assert_eq!(
+            scrubbed("GET /a?ids[]=1&ids[]=2&page=3", &["ids[]"]),
+            "GET /a?ids[]=REDACTED&ids[]=REDACTED&page=3"
+        );
+        assert_eq!(
+            scrubbed("GET /a?tokens[0]=x&page=3", &["tokens[0]"]),
+            "GET /a?tokens[0]=REDACTED&page=3"
         );
     }
 
@@ -1692,9 +1964,9 @@ mod tests {
         ),
         // What reading the strings costs, by construction: the fail-closed masks, and what stays.
         (
-            "cost: a stray quote, then a blank, leaks",
+            "cost: a stray quote, then a blank, opens a value",
             "detail=say \"hi token=\" a b\" status=1",
-            "detail=say \"hi token=\" a b\" status=1",
+            "detail=say \"hi token=\"REDACTED\" status=1",
         ),
         (
             "cost: an apostrophe opens a value",
@@ -1720,6 +1992,97 @@ mod tests {
             "cost: an auth-param list masks the rest of its field",
             "authorization: Digest username=\"ana\", response=\"x\" status=500",
             "authorization: Digest REDACTED",
+        ),
+        // Round 4 of the review of A (e467138).
+        (
+            "r4-2 odd quote, sign first",
+            "he said \"hi password=\"!Secret1\" ok",
+            "he said \"hi password=\"REDACTED\" ok",
+        ),
+        (
+            "r4-2 inch mark",
+            "it's 5\" long, password=\"$ecret\" ok",
+            "it's 5\" long, password=\"REDACTED\" ok",
+        ),
+        (
+            "r4-2 in a JSON message",
+            "{\"fields\":{\"message\":\"he said \\\"hi password=\\\"!Secret1\\\" ok\"},\"target\":\"app\"}",
+            "{\"fields\":{\"message\":\"he said \\\"hi password=\\\"REDACTED\\\" ok\"},\"target\":\"app\"}",
+        ),
+        (
+            "r4-2 inch mark in JSON",
+            "{\"fields\":{\"message\":\"it's 5\\\" long, password=\\\"$ecret\\\" ok\"}}",
+            "{\"fields\":{\"message\":\"it's 5\\\" long, password=\\\"REDACTED\\\" ok\"}}",
+        ),
+        (
+            "r4-3 JWT, no scheme",
+            "authorization=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln status=500",
+            "authorization=REDACTED status=500",
+        ),
+        (
+            "r4-3 encoded blank",
+            "GET /a?authorization=Bearer%20secret&page=2",
+            "GET /a?authorization=REDACTED&page=2",
+        ),
+        (
+            "r4-3 dotted cookie",
+            "cookie: theme=dark; next-auth.session-token=eyJsecret",
+            "cookie: REDACTED",
+        ),
+        (
+            "r4-3 cookie no space",
+            "cookie: a=1;session=xyz status=500",
+            "cookie: REDACTED status=500",
+        ),
+        (
+            "r4-3 cookie quoted value",
+            "cookie: a=\"x\"; session=xyz",
+            "cookie: REDACTED",
+        ),
+        (
+            "r4-pre ANSI in value",
+            "password=\"ab\u{1b}[31mcd\" ok",
+            "password=\"REDACTED\u{1b}[31mREDACTED\" ok",
+        ),
+        (
+            "r4-pre JSON array",
+            "{\"password\":[\"p1\",\"p2\"],\"n\":1}",
+            "{\"password\":[\"REDACTED\",\"REDACTED\"],\"n\":1}",
+        ),
+        (
+            "r4-pre JSON object",
+            "{\"api_key\":{\"a\":\"x\",\"b\":2},\"n\":1}",
+            "{\"api_key\":{\"a\":\"REDACTED\",\"b\":2},\"n\":1}",
+        ),
+        (
+            "r4-pre Debug wrapper",
+            "Config { password: Secret { inner: \"x\" }, port: 1 }",
+            "Config { password: Secret { inner: \"REDACTED\" }, port: 1 }",
+        ),
+        (
+            "r4-pre Debug bytes",
+            "Config { key_bytes: 1, secret: [12, 34], port: 1 }",
+            "Config { key_bytes: 1, secret: [REDACTED, REDACTED], port: 1 }",
+        ),
+        (
+            "r4-pre Some unquoted",
+            "Config { token: Some(abc), port: 1 }",
+            "Config { token: Some(REDACTED), port: 1 }",
+        ),
+        (
+            "r4-pre backtick",
+            "login with password=`hunter2` ok",
+            "login with password=`REDACTED` ok",
+        ),
+        (
+            "cost: a blank after the quote, then a later blank string",
+            "Foo { a: \"token: \", b: 1, c: \" d\" }",
+            "Foo { a: \"token: \"REDACTED\" d\" }",
+        ),
+        (
+            "cost: an empty string later",
+            "Foo { message: \"expected token: \", hint: \"\" }",
+            "Foo { message: \"expected token: \", hint: \"\" }",
         ),
     ];
 
@@ -1772,6 +2135,30 @@ mod tests {
             "cookie: a=1; ".repeat(mebibyte / 13),
             "\\n".repeat(mebibyte / 2),
             format!("{{\"m\":\"{}", "\\u0041".repeat(mebibyte / 6)),
+            // Round 4: quotes right after a name, each opening a value inside the last, at each level.
+            "password=\"".repeat(mebibyte / 10),
+            "password=\\\"".repeat(mebibyte / 12),
+            format!("{{\"m\":\"{}", "password=\\\"".repeat(mebibyte / 12)),
+            (0..12)
+                .map(|k| format!("password={}\"", "\\".repeat((1 << k) - 1)))
+                .collect::<String>()
+                .repeat(mebibyte / 4200 + 1),
+            // The lookahead of a quote whose role is unclear, repeated, and nested over the levels.
+            format!("\"x {}", "token: \" ".repeat(mebibyte / 9)),
+            format!("\"x {}", "token: \", ".repeat(mebibyte / 10)),
+            (0..12)
+                .map(|k| {
+                    let escape = "\\".repeat((1 << k) - 1);
+
+                    format!("{escape}\"x token: {escape}\" ")
+                })
+                .collect::<String>()
+                .repeat(mebibyte / 8400 + 1),
+            // Containers, cookies, and ANSI codes inside a backtick value.
+            "password: [".repeat(mebibyte / 11),
+            "secret: Secret { ".repeat(mebibyte / 17),
+            "cookie: a=1;".repeat(mebibyte / 12),
+            "password=`a\u{1b}[0m".repeat(mebibyte / 14),
         ];
 
         for shape in shapes {
@@ -1785,6 +2172,623 @@ mod tests {
                     .is_ok_and(|length| length > 0),
                 "a mebibyte beginning {start:?} is still read after 10 s"
             );
+        }
+    }
+
+    // The checks of the scan on random lines, on a fixed seed that `SCAN_SEED` changes, `SCAN_CASES` lines each.
+    //
+    // - The generator's oracle: records whose secrets the generator knows, written in seven formats, nested in strings
+    //   up to three deep, with lists, objects and wrappers of secrets. The line expected is the same record written
+    //   with its secrets masked: the oracle never asks the scan.
+    // - The properties: on lines of random pieces, the delimiters of the scrubbed line are a subsequence of the line's,
+    //   its ANSI codes are kept, and a JSON line still parses.
+    // - The prefilter: where it finds no name, the full scan masks nothing.
+
+    /// A xorshift generator, so that a failing seed fails again.
+    struct Rng(u64);
+
+    impl Rng {
+        /// The generator of `SCAN_SEED`, or of `seed`.
+        fn seeded(seed: u64) -> Self {
+            Self(env("SCAN_SEED", seed))
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, count: usize) -> usize {
+            (self.next() % count as u64) as usize
+        }
+
+        fn pick<'a>(&mut self, list: &[&'a str]) -> &'a str {
+            list[self.below(list.len())]
+        }
+
+        fn chance(&mut self, percent: u64) -> bool {
+            self.next() % 100 < percent
+        }
+    }
+
+    /// The number in the variable `name`, or `default`.
+    fn env(name: &str, default: u64) -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    }
+
+    fn cases() -> u64 {
+        env("SCAN_CASES", 200_000)
+    }
+
+    /// The value of a field.
+    #[derive(Debug, Clone)]
+    enum Value {
+        /// A secret, and how it shows once masked.
+        Secret(String, String),
+        Plain(String),
+        Number(u64),
+        /// A secret once masked: how it shows, and the secret, whose bytes decide its quoting.
+        Shown(String, String),
+        /// Secrets in a container under a sensitive name, each masked.
+        Secrets(Vec<String>, Container),
+        /// A record written in a format of its own, as the text of a string.
+        Text(Box<Record>, Format),
+    }
+
+    /// How a container of secrets is written.
+    #[derive(Debug, Clone, Copy)]
+    enum Container {
+        /// `["a", "b"]`.
+        List,
+        /// `Some("a")`, or `{"a":"a"}` in JSON.
+        Some,
+        /// `Secret { inner: "a" }`, or `{"inner":"a","n":"b"}` in JSON.
+        Wrapper,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Record {
+        fields: Vec<(String, Value)>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Format {
+        /// tracing's fmt line.
+        Logfmt,
+        Debug,
+        Json,
+        /// The `Debug` of a `HeaderMap`.
+        Headers,
+        Query,
+        /// An `authorization` or a `cookie` header.
+        Header,
+        /// Prose with an odd quote before its fields, `he said "hi password="..." ok`, and backtick values.
+        Prose,
+    }
+
+    const FORMATS: [Format; 7] = [
+        Format::Logfmt,
+        Format::Debug,
+        Format::Json,
+        Format::Headers,
+        Format::Query,
+        Format::Header,
+        Format::Prose,
+    ];
+
+    const SENSITIVE_NAMES: &[&str] = &[
+        "password",
+        "token",
+        "secret",
+        "api_key",
+        "passwd",
+        "client_secret",
+        "x-api-key",
+        "db.password",
+        "user[password]",
+        "access_token",
+    ];
+    const QUERY_NAMES: &[&str] = &["token", "access_token", "password", "key", "sig"];
+    const PLAIN_NAMES: &[&str] = &[
+        "status", "user", "detail", "hint", "path", "code", "region", "message",
+    ];
+    /// Plain values that look like the start of a pair, a quote or an escape.
+    const TRICKY: &[&str] = &[
+        "expected token: ",
+        "bad password:",
+        "token:",
+        "password = ",
+        "the token expired",
+        "password reset",
+        "invalid secret : ",
+        "a, b",
+        "o'brien",
+        "say \"hi\"",
+        "C:\\temp\\new",
+        "ok",
+        "line\nnext",
+        "tab\there",
+        "é ☕",
+        "{\"password\":",
+        "[db]",
+        "a::b",
+        "not a token=",
+        "hint: \"x\"",
+    ];
+    const KNOWN_SCHEMES: &[&str] = &["Basic", "Bearer", "bearer", "Digest", "Negotiate"];
+    const UNKNOWN_SCHEMES: &[&str] = &["Token", "token", "Custom", "ApiKey", "permission"];
+
+    /// A secret that begins with `S<id>a` and ends with `S<id>z`, so that any part of it that shows is found. A bare
+    /// one holds only what a query or logfmt writes unquoted.
+    fn secret(rng: &mut Rng, id: usize, bare: bool) -> String {
+        const QUOTED: &[&str] = &[
+            "a", "Z", "7", " ", ",", ";", "#", "&", "'", "\"", "\\", ":", "=", "/", ".", "{", "}",
+            "(", ")", "[", "]", "é", "\t", "\n", "x y", "-", "_",
+        ];
+        const BARE: &[&str] = &["a", "Z", "7", "-", "_", ".", "~", "+", "/", "q"];
+
+        let parts = if bare { BARE } else { QUOTED };
+        let body: String = (0..rng.below(12)).map(|_| rng.pick(parts)).collect();
+
+        format!("S{id}a{body}S{id}z")
+    }
+
+    /// A secret as prose writes it in quotes, with no escape: it may begin with a sign or a blank.
+    fn raw_secret(rng: &mut Rng, id: usize) -> String {
+        const RAW: &[&str] = &[
+            "a", "Z", "7", " ", ",", ";", "#", "&", "'", ":", "=", "/", ".", "{", "}", "(", ")",
+            "!", "$", "é", "x y", "-", "_",
+        ];
+
+        let first = rng.pick(&["", "!", "$", " ", "#"]);
+        let body: String = (0..rng.below(12)).map(|_| rng.pick(RAW)).collect();
+
+        format!("{first}S{id}a{body}S{id}z")
+    }
+
+    fn record(rng: &mut Rng, ids: &mut usize, depth: usize, format: Format) -> Record {
+        let mut fields = Vec::new();
+
+        for _ in 0..1 + rng.below(4) {
+            *ids += 1;
+            let id = *ids;
+
+            if format == Format::Header && rng.chance(30) {
+                // A cookie-string, with a dotted name, and `;` with a blank or not.
+                let join = rng.pick(&["; ", ";"]);
+                let body = rng.pick(&["", ".eyJ", "-_~"]);
+
+                fields.push((
+                    "cookie".to_owned(),
+                    Value::Secret(
+                        format!(
+                            "theme=dark{join}next-auth.session-token=S{id}a{body}S{id}z{join}x=1"
+                        ),
+                        MASKED.to_owned(),
+                    ),
+                ));
+                break;
+            }
+            if format == Format::Header && rng.chance(25) {
+                // A credential with no scheme: a JWT.
+                fields.push((
+                    "authorization".to_owned(),
+                    Value::Secret(
+                        format!("S{id}aeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnS{id}z"),
+                        MASKED.to_owned(),
+                    ),
+                ));
+                break;
+            }
+            if format == Format::Header {
+                let known = rng.chance(50);
+                let scheme = rng.pick(if known {
+                    KNOWN_SCHEMES
+                } else {
+                    UNKNOWN_SCHEMES
+                });
+                let body = rng.pick(&["", "9944b0", "ghp_16C7e42F29", "dXNlcjpwYXNz=="]);
+                let shown = if known {
+                    format!("{scheme} {MASKED}")
+                } else {
+                    MASKED.to_owned()
+                };
+
+                fields.push((
+                    "authorization".to_owned(),
+                    Value::Secret(format!("{scheme} S{id}a{body}S{id}z"), shown),
+                ));
+                break;
+            }
+
+            let value = match rng.below(11) {
+                10 if !matches!(format, Format::Query | Format::Prose | Format::Logfmt) => {
+                    let name = rng.pick(SENSITIVE_NAMES);
+                    let items = (0..1 + rng.below(3))
+                        .map(|k| secret(rng, id * 10 + k, false))
+                        .collect();
+                    let container =
+                        [Container::List, Container::Some, Container::Wrapper][rng.below(3)];
+
+                    *ids = (*ids).max(id * 10 + 3);
+                    fields.push((name.to_owned(), Value::Secrets(items, container)));
+                    continue;
+                }
+                0..=3 => {
+                    let names = if format == Format::Query {
+                        QUERY_NAMES
+                    } else {
+                        SENSITIVE_NAMES
+                    };
+                    let name = rng.pick(names);
+                    let text = if format == Format::Prose {
+                        raw_secret(rng, id)
+                    } else {
+                        let bare =
+                            format == Format::Query || format == Format::Logfmt && rng.chance(50);
+
+                        secret(rng, id, bare)
+                    };
+
+                    fields.push((name.to_owned(), Value::Secret(text, MASKED.to_owned())));
+                    continue;
+                }
+                4 if depth < 3 && !matches!(format, Format::Query | Format::Prose) => {
+                    let inner = [
+                        Format::Logfmt,
+                        Format::Debug,
+                        Format::Json,
+                        Format::Headers,
+                        Format::Header,
+                        Format::Prose,
+                    ][rng.below(6)];
+
+                    Value::Text(Box::new(record(rng, ids, depth + 1, inner)), inner)
+                }
+                5 if format != Format::Prose => Value::Number(rng.next() % 100_000),
+                _ if matches!(format, Format::Query | Format::Prose) || !rng.chance(50) => {
+                    Value::Plain(format!("v{}", rng.below(1000)))
+                }
+                _ => Value::Plain(rng.pick(TRICKY).to_owned()),
+            };
+            let names = if format == Format::Query {
+                &["page", "city", "sort"]
+            } else {
+                PLAIN_NAMES
+            };
+
+            fields.push((rng.pick(names).to_owned(), value));
+        }
+
+        Record { fields }
+    }
+
+    /// The record with each secret as it shows once masked.
+    fn masked(record: &Record) -> Record {
+        let fields = record
+            .fields
+            .iter()
+            .map(|(name, value)| {
+                let value = match value {
+                    Value::Secret(secret, shown) => Value::Shown(shown.clone(), secret.clone()),
+                    Value::Text(inner, format) => Value::Text(Box::new(masked(inner)), *format),
+                    Value::Secrets(items, container) => {
+                        Value::Secrets(vec![MASKED.to_owned(); items.len()], *container)
+                    }
+                    other => other.clone(),
+                };
+
+                (name.clone(), value)
+            })
+            .collect();
+
+        Record { fields }
+    }
+
+    /// Whether tracing's fmt writes `text` unquoted: a `%` field with nothing that a `?` field would quote.
+    fn bare(text: &str) -> bool {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-~+/".contains(&byte))
+    }
+
+    fn json(text: &str) -> String {
+        serde_json::to_string(text).expect("a string is JSON")
+    }
+
+    /// `record` as `format` writes it.
+    fn render(record: &Record, format: Format) -> String {
+        let field = |(name, value): &(String, Value)| -> String {
+            let (text, quoting) = match value {
+                Value::Secrets(items, container) => {
+                    let in_json = format == Format::Json;
+                    let quote = |text: &String| {
+                        if in_json {
+                            json(text)
+                        } else {
+                            format!("{text:?}")
+                        }
+                    };
+                    let inner = match (container, in_json) {
+                        (Container::List, _) => {
+                            let items: Vec<String> = items.iter().map(quote).collect();
+
+                            format!("[{}]", items.join(if in_json { "," } else { ", " }))
+                        }
+                        (Container::Some, true) => format!("{{\"a\":{}}}", quote(&items[0])),
+                        (Container::Some, false) => format!("Some({})", quote(&items[0])),
+                        (Container::Wrapper, true) => format!(
+                            "{{\"inner\":{},\"n\":{}}}",
+                            quote(&items[0]),
+                            quote(&items[items.len() - 1])
+                        ),
+                        (Container::Wrapper, false) => {
+                            format!("Secret {{ inner: {} }}", quote(&items[0]))
+                        }
+                    };
+
+                    return match format {
+                        Format::Json => format!("{}:{inner}", json(name)),
+                        Format::Headers => format!("{name:?}: {inner}"),
+                        _ => format!("{name}: {inner}"),
+                    };
+                }
+                Value::Number(number) => {
+                    return match format {
+                        Format::Logfmt | Format::Query | Format::Prose => {
+                            format!("{name}={number}")
+                        }
+                        Format::Debug => format!("{name}: {number}"),
+                        Format::Json => format!("{}:{number}", json(name)),
+                        Format::Headers | Format::Header => format!("{}: {number}", json(name)),
+                    };
+                }
+                Value::Secret(text, _) | Value::Plain(text) => (text.clone(), text.clone()),
+                Value::Shown(shown, secret) => (shown.clone(), secret.clone()),
+                Value::Text(inner, inner_format) => {
+                    let text = render(inner, *inner_format);
+
+                    (text.clone(), text)
+                }
+            };
+
+            match format {
+                // A secret masked keeps the quoting of the secret it was.
+                Format::Logfmt if bare(&quoting) => format!("{name}={text}"),
+                Format::Logfmt => format!("{name}={text:?}"),
+                Format::Debug => format!("{name}: {text:?}"),
+                Format::Json => format!("{}:{}", json(name), json(&text)),
+                Format::Headers => format!("{name:?}: {text:?}"),
+                Format::Query => format!("{name}={text}"),
+                Format::Header => format!("{name}: {text}"),
+                // A backtick after a name of even length, a raw quote after the others.
+                Format::Prose if name.len() % 2 == 0 => format!("{name}=`{text}`"),
+                Format::Prose => format!("{name}=\"{text}\""),
+            }
+        };
+        let fields: Vec<String> = record.fields.iter().map(field).collect();
+
+        match format {
+            Format::Logfmt => format!("WARN app::sync: call failed {}", fields.join(" ")),
+            Format::Debug => format!("Call {{ {} }}", fields.join(", ")),
+            Format::Json => format!("{{{}}}", fields.join(",")),
+            Format::Headers => format!("{{{}}}", fields.join(", ")),
+            Format::Query => format!("GET https://h.example/p?{} failed", fields.join("&")),
+            Format::Header => fields.join(" "),
+            Format::Prose => {
+                let opener = ["he said \"hi", "it's 5\" long,", "say"][record.fields.len() % 3];
+
+                format!("{opener} {} ok", fields.join(" "))
+            }
+        }
+    }
+
+    /// A line of tracing's JSON formatter around `message`.
+    fn json_line(message: &str) -> String {
+        format!(
+            "{{\"level\":\"WARN\",\"fields\":{{\"message\":{},\"status\":500}},\"target\":\"app\"}}",
+            json(message)
+        )
+    }
+
+    /// A record in a random format, written as it is and masked, in a JSON line of tracing for half of them.
+    fn written(rng: &mut Rng) -> (String, String) {
+        let mut ids = 0;
+        let format = FORMATS[rng.below(FORMATS.len())];
+        let record = record(rng, &mut ids, 0, format);
+        let (raw, expected) = (render(&record, format), render(&masked(&record), format));
+
+        if format == Format::Json || rng.chance(50) {
+            (json_line(&raw), json_line(&expected))
+        } else {
+            (raw, expected)
+        }
+    }
+
+    #[test]
+    fn a_record_is_scrubbed_as_the_generator_masks_it() {
+        let mut rng = Rng::seeded(0x9e37_79b9_7f4a_7c15);
+
+        for _ in 0..cases() {
+            let (raw, expected) = written(&mut rng);
+
+            assert_eq!(scrubbed(&raw, &[]), expected, "{raw:?}");
+        }
+    }
+
+    /// A line made of the pieces the scan reads, and of the delimiters of every format.
+    fn pieces(rng: &mut Rng) -> String {
+        const PIECES: &[&str] = &[
+            "https://",
+            "http://",
+            "x://",
+            "ana:pw@",
+            "@",
+            ":",
+            "/",
+            "?",
+            "#",
+            "&",
+            "=",
+            "token",
+            "key",
+            "password",
+            "access_token",
+            "Bearer ",
+            "bearer ",
+            "\"",
+            "\\\"",
+            "\\",
+            "'",
+            " ",
+            "\t",
+            "\n",
+            "\u{1b}[3m",
+            "\u{1b}[0m",
+            "\u{1b}[2m",
+            "\u{1b}[1;31m",
+            ",",
+            ";",
+            "abc",
+            "eyJ.x-y_z",
+            "h.example",
+            ":8080",
+            "{",
+            "}",
+            "(",
+            ")",
+            "Some(",
+            "é",
+            "☕",
+            "\u{0}",
+            "REDACTED",
+            "%40",
+            "[::1]",
+            "[",
+            "]",
+            ".",
+            " = ",
+            "authorization",
+            "Basic ",
+            "cookie",
+            "\\\\\"",
+            "::",
+            "Token ",
+            "Digest ",
+            "a=1; ",
+            "pin",
+            "session",
+            "`",
+            "Secret { ",
+            "None",
+        ];
+
+        (0..rng.below(40)).map(|_| rng.pick(PIECES)).collect()
+    }
+
+    fn delimiters(text: &str) -> Vec<u8> {
+        text.bytes().filter(|&byte| is_quoting(byte)).collect()
+    }
+
+    /// Whether `small` is a subsequence of `big`.
+    fn subsequence(small: &[u8], big: &[u8]) -> bool {
+        let mut big = big.iter();
+
+        small.iter().all(|byte| big.any(|each| each == byte))
+    }
+
+    fn ansi(text: &str) -> Vec<&[u8]> {
+        let bytes = text.as_bytes();
+        let mut sequences = Vec::new();
+        let mut at = 0;
+
+        while at < bytes.len() {
+            let length = ansi_at(bytes, at);
+
+            if length > 0 {
+                sequences.push(&bytes[at..at + length]);
+                at += length;
+            } else {
+                at += 1;
+            }
+        }
+        sequences
+    }
+
+    /// `written` scrubbed parses as JSON.
+    fn still_parses(written: &str) {
+        let scrubbed = scrubbed(written, &[]);
+
+        serde_json::from_str::<serde_json::Value>(&scrubbed)
+            .unwrap_or_else(|error| panic!("{error}: {written} -> {scrubbed}"));
+    }
+
+    #[test]
+    fn a_scrubbed_line_keeps_its_delimiters_its_ansi_codes_and_parses_as_json() {
+        let mut rng = Rng::seeded(0x2545_f491_4f6c_dd1d);
+
+        for _ in 0..cases() {
+            let text = pieces(&mut rng);
+            let scrubbed = scrubbed(&text, &[]);
+
+            assert!(
+                subsequence(&delimiters(&scrubbed), &delimiters(&text)),
+                "{text:?} -> {scrubbed:?}"
+            );
+            assert_eq!(ansi(&scrubbed), ansi(&text), "{text:?} -> {scrubbed:?}");
+
+            // As a JSON formatter writes it: the text escaped in a string, twice escaped in a string of a string.
+            still_parses(
+                &serde_json::json!({ "message": text, "nested": serde_json::json!({ "url": text }).to_string() })
+                    .to_string(),
+            );
+
+            // The text as a key, after a sensitive one: `{"password":"x","<text>":1}`.
+            let mut map = serde_json::Map::new();
+
+            map.insert("password".into(), serde_json::json!(text));
+            map.insert(text.clone(), serde_json::json!(1));
+            map.insert("token".into(), serde_json::json!(text));
+            still_parses(&serde_json::Value::Object(map).to_string());
+
+            // As tracing's JSON writes fields: a sensitive name, and a value of each type.
+            let number = rng.next() % 100_000;
+
+            still_parses(
+                &serde_json::json!({
+                    "token": number, "password": null, "secret": true, "key": [number], "api_key": { "a": number },
+                    "access_token": text, "fields": { "message": text, "auth": -1.5 }
+                })
+                .to_string(),
+            );
+        }
+    }
+
+    #[test]
+    fn where_the_prefilter_finds_no_name_the_full_scan_masks_nothing() {
+        let mut rng = Rng::seeded(0x1234_5678_9abc_def1);
+        let app = ["a[pin]", "user.pin", "Session"];
+
+        for _ in 0..cases() {
+            let (raw, _) = written(&mut rng);
+            let lines = [pieces(&mut rng), json_line(&pieces(&mut rng)), raw];
+
+            for line in &lines {
+                for keys in [&[][..], &app[..]] {
+                    let mut masks = Vec::new();
+
+                    if !may_hold_a_name(line.as_bytes(), keys) {
+                        scan_values(line.as_bytes(), keys, &mut masks);
+                    }
+                    assert!(masks.is_empty(), "{line:?} with {keys:?}: {masks:?}");
+                }
+            }
         }
     }
 }

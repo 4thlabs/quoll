@@ -74,13 +74,26 @@ use crate::text::scrubbed_bytes;
 ///
 /// The scan reads the strings of a line first, at each level of escaping, so that a JSON line in a JSON string is read
 /// as one. A value in quotes is masked whole, up to its own closing quote, its blanks and its escapes with it:
-/// `password: "REDACTED"`, `{"password":"REDACTED"}` for `{"password":"ab\"cd"}`, and `password='REDACTED'` for
-/// `password='ab\'cd'`. A quote that closes the string the name is in opens no value:
-/// `detail="expected password: " user=ana` and `Foo { hint: "password:", user: "ana" }` stay. Any other value ends at
-/// a quote, a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the scan never eats what
-/// follows it.
+/// `password: "REDACTED"`, `{"password":"REDACTED"}` for `{"password":"ab\"cd"}`, `password='REDACTED'` for
+/// `password='ab\'cd'`, and ``password=`REDACTED` `` for a backtick. A quote that closes the string the name is in opens
+/// no value: `detail="expected password: " user=ana` and `Foo { hint: "password:", user: "ana" }` stay, while
+/// `he said "hi password="!Secret1"` shows as `he said "hi password="REDACTED"`.
 ///
-/// So the scan masks some text that is no secret:
+/// A value that is a list, an object or a wrapper has every string in it masked but its keys, and every word but its
+/// names and types: `{"password":["REDACTED","REDACTED"]}`, `secret: [REDACTED, REDACTED]`,
+/// `password: Secret { inner: "REDACTED" }`, `token: Some(REDACTED)`. Any other value is masked at least up to a quote,
+/// a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the scan never eats what follows
+/// it. A credential with no scheme is masked whole, `authorization=REDACTED` for a JWT, and so is a cookie, its pairs
+/// joined by `;`.
+///
+/// # Limits
+///
+/// In these cases, part of a secret reaches the log:
+///
+/// - A value that is not quoted shows its part after a byte that ends it: `password=ab,cd` as `password=REDACTED,cd`.
+/// - A member of a JSON line whose value is a number is kept: `"token":12345`.
+///
+/// In these, the scan masks text that is no secret:
 ///
 /// - prose with a blank before its `:`: `invalid token : expired` as `invalid token : REDACTED`;
 /// - a field whose last part is listed, `?filter[key]=REDACTED`, and a tracing target whose last part is listed, which
@@ -89,16 +102,9 @@ use crate::text::scrubbed_bytes;
 /// - after a name, an apostrophe that opens no value: `password: 'til tomorrow, status=500` as `password: 'REDACTED`;
 /// - the fields after parameters that are not quoted, in the same string: `authorization: Digest a="b" status=500` as
 ///   `authorization: Digest REDACTED`;
+/// - after a name, a quoted text that begins with a blank, when a later quote is followed by a blank:
+///   `Foo { a: "token: ", b: 1, c: " d" }` as `Foo { a: "token: "REDACTED" d" }`;
 /// - the attributes of a quoted `set-cookie`.
-///
-/// # Limits
-///
-/// In these cases, part of a secret reaches the log:
-///
-/// - A value that is not quoted shows its part after a byte that ends it: `password=ab,cd` as `password=REDACTED,cd`.
-/// - A value that begins with a blank, after a quote that closes the string its name is in, is not masked:
-///   `detail=say "hi token=" a b" status=1` stays.
-/// - A member of a JSON line whose value is a number is kept: `"token":12345`.
 ///
 /// The app keeps the headers it logs out of these cases when it marks them sensitive, so that their `Debug` shows
 /// `Sensitive`.
