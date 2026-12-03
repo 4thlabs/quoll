@@ -1,7 +1,8 @@
-//! A fan-out of calls whose arguments the contract borrows, a few at a time with `buffer_unordered`, in a future that
-//! must be `Send`: spawned on tokio, as a server's handler is. The calls are collected first, as the client guide
-//! writes them. Mapped on the stream instead, the closure that makes them stays in the future's type, which rustc then
-//! refuses as not `Send` for every lifetime: rust-lang/rust#64552. The guide's `compile_fail` block keeps that form.
+//! A fan-out of calls whose arguments the contract borrows, with `buffer_unordered`, in a future that must be `Send`:
+//! spawned on tokio, as a server's handler is. The calls are collected first, as the client guide writes them. Mapped
+//! on the stream instead, the closure that makes them stays in the future's type, which rustc then refuses as not
+//! `Send` for every lifetime: rust-lang/rust#64552. The guide's `compile_fail` block and
+//! `compile_fail_client/fan_out_mapped_on_the_stream` keep that form.
 
 #![cfg(all(feature = "server", feature = "client"))]
 
@@ -27,7 +28,7 @@ impl ReposServer for App {
 /// How many calls run at once.
 const CONCURRENT_CALLS: usize = 8;
 
-/// The repositories, by their full name, and the run each one answers.
+/// The full names of the repositories, `owner/name`.
 fn repositories() -> Vec<String> {
     (0..20).map(|index| format!("owner/repo-{index}")).collect()
 }
@@ -67,12 +68,13 @@ async fn every_run_of(repos: &impl Repos, repositories: &[String]) -> Vec<Result
         .await
 }
 
-/// The calls of a part, each an `async fn` that borrows its repository.
+/// The client of a group, as an app's own calls borrow it.
 struct Calls<'a, R> {
     repos: &'a R,
 }
 
 impl<R: Repos> Calls<'_, R> {
+    /// An app's own `async fn` around a group's call, which borrows its repository.
     async fn runs(&self, repository: &str) -> Result<Vec<String>> {
         let (owner, name) = repository.split_once('/').expect("an owner and a name");
 

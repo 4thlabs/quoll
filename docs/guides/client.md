@@ -131,12 +131,15 @@ answer with a success status that is not the route's result.
 ## Many calls at once
 
 To make a call per item a few at a time, collect the calls into a `Vec` first. Then `buffer_unordered` runs them,
-eight at a time here, and gives each result as it ends. Each call is written in the `Vec` and sent only once it is
-polled. `.into_future()` turns a call into the future that sends it, which `buffer_unordered` takes. The future of
-`every_run` is `Send`, so a server's handler can await it, and `tokio::spawn` can run it.
+eight at a time here, and `try_concat` joins the runs of each. The first error ends the fan-out, and `every_run`
+returns it. Each call is written in the `Vec` and sent only once it is polled. `.into_future()` turns a call into the
+future that sends it, which `buffer_unordered` takes. The future of `every_run` is `Send`, so a server's handler can
+await it, and `tokio::spawn` can run it.
 
 ```rust,no_run
-use futures::{StreamExt, stream};
+use std::future::IntoFuture;
+
+use futures::{StreamExt, TryStreamExt, stream};
 
 quoll::api! {
     pub api Forge = "/api/v1";
@@ -146,17 +149,17 @@ quoll::api! {
     }
 }
 
-async fn every_run(forge: &ForgeClient, repositories: &[(String, String)]) -> Vec<String> {
+async fn every_run(
+    forge: &ForgeClient,
+    repositories: &[(String, String)],
+) -> quoll::Result<Vec<String>> {
     let repos = forge.repos();
     let calls: Vec<_> = repositories
         .iter()
         .map(|(owner, name)| repos.runs(owner, name).into_future())
         .collect();
 
-    let results: Vec<quoll::Result<Vec<String>>> =
-        stream::iter(calls).buffer_unordered(8).collect().await;
-
-    results.into_iter().flat_map(|runs| runs.unwrap_or_default()).collect()
+    stream::iter(calls).buffer_unordered(8).try_concat().await
 }
 # fn spawned(forge: ForgeClient, repositories: Vec<(String, String)>) {
 #     tokio::spawn(async move { every_run(&forge, &repositories).await });
@@ -167,10 +170,12 @@ Do not make the calls in a `.map` of the stream. Then the closure that borrows e
 type. rustc cannot prove that future `Send` for every lifetime of the item
 ([rust-lang/rust#64552](https://github.com/rust-lang/rust/issues/64552)). It refuses it with "implementation of
 `FnOnce` is not general enough", or of `Send`. Any `async fn` that borrows its argument does the same, with or without
-quoll.
+quoll. rustc's help, a type on the closure's argument, does not make it compile.
 
 ```rust,compile_fail
-# use futures::{StreamExt, stream};
+# use std::future::IntoFuture;
+#
+# use futures::{StreamExt, TryStreamExt, stream};
 #
 # quoll::api! {
 #     pub api Forge = "/api/v1";
@@ -180,15 +185,17 @@ quoll.
 #     }
 # }
 #
-async fn every_run(forge: &ForgeClient, repositories: &[(String, String)]) -> usize {
+async fn every_run(
+    forge: &ForgeClient,
+    repositories: &[(String, String)],
+) -> quoll::Result<Vec<String>> {
     let repos = forge.repos();
-    let results: Vec<quoll::Result<Vec<String>>> = stream::iter(repositories)
+
+    stream::iter(repositories)
         .map(|(owner, name)| repos.runs(owner, name).into_future())
         .buffer_unordered(8)
-        .collect()
-        .await;
-
-    results.len()
+        .try_concat()
+        .await
 }
 
 fn spawned(forge: ForgeClient, repositories: Vec<(String, String)>) {
