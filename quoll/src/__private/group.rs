@@ -9,6 +9,7 @@ use std::marker::PhantomData;
 use http::Method;
 
 use crate::__private::auth::{Declared, Place};
+use crate::__private::const_eq::same;
 use crate::__private::fields::{Field, tell_apart};
 use crate::__private::headers::{Fixed, RouteHeaders, keeps_media_type};
 use crate::{Problem, Route};
@@ -899,24 +900,6 @@ const fn check_arguments(
     }
 
     None
-}
-
-/// Whether two strings are one.
-const fn same(first: &str, second: &str) -> bool {
-    let (first, second) = (first.as_bytes(), second.as_bytes());
-    if first.len() != second.len() {
-        return false;
-    }
-
-    let mut i = 0;
-    while i < first.len() {
-        if first[i] != second[i] {
-            return false;
-        }
-        i += 1;
-    }
-
-    true
 }
 
 /// Whether two names are one, their ASCII letters compared without their case, as a header's are.

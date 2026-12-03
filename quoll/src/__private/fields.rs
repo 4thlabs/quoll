@@ -11,6 +11,8 @@ use std::fmt;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::__private::const_eq::same;
+
 mod write;
 
 pub use write::With;
@@ -102,24 +104,6 @@ pub const fn tell_apart(first: &[Field], second: &[Field]) -> bool {
     }
 
     false
-}
-
-/// Whether two strings are one.
-const fn same(first: &str, second: &str) -> bool {
-    let (first, second) = (first.as_bytes(), second.as_bytes());
-    if first.len() != second.len() {
-        return false;
-    }
-
-    let mut i = 0;
-    while i < first.len() {
-        if first[i] != second[i] {
-            return false;
-        }
-        i += 1;
-    }
-
-    true
 }
 
 /// Whether the body `deserializer` reads is a struct or a map that holds each of `fields` once, of its value, read

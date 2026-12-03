@@ -15,6 +15,7 @@ pub use reqwest_middleware;
 pub use serde;
 
 pub mod auth;
+pub(crate) mod const_eq;
 pub(crate) mod content_type;
 pub mod fields;
 pub mod group;
