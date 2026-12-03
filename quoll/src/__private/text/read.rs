@@ -1,6 +1,6 @@
-//! A header's value, or a value of a joined list, read as a value of its type: the text a path parameter is read from,
-//! for every integer, a float, a `bool`, a `char`, a string or a unit variant, and a newtype around one of them. An
-//! `Option` is `None` when the header is missing, and any other type is then an error of its own.
+//! A path parameter, a header's value, or a value of a joined list, read as a value of its type: every integer, a
+//! float, a `bool`, a `char`, a string or a unit variant, and a newtype around one of them. An `Option` is `None` when
+//! the header is missing, and any other type is then an error of its own.
 
 use std::fmt;
 use std::str::FromStr;
@@ -15,13 +15,16 @@ pub(crate) enum TextError {
     Missing,
     /// The text is not a value of its type.
     Invalid(String),
+    /// The type is not read from one piece of text, whatever the text: a struct, a sequence, a variant that holds a
+    /// value. The contract's mistake, which the macro cannot see, rather than the request's.
+    NotText(String),
 }
 
 impl fmt::Display for TextError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing => f.write_str("the value is missing"),
-            Self::Invalid(message) => f.write_str(message),
+            Self::Invalid(message) | Self::NotText(message) => f.write_str(message),
         }
     }
 }
@@ -58,10 +61,13 @@ impl<'a> Text<'a> {
     fn not_text<T>(&self, what: &str) -> Result<T, TextError> {
         self.text()?;
 
-        Err(TextError::Invalid(format!(
-            "{what} is not read from one piece of text"
-        )))
+        Err(not_text(what))
     }
+}
+
+/// The error for a type that is not read from text, `what`.
+fn not_text(what: &str) -> TextError {
+    TextError::NotText(format!("{what} is not read from one piece of text"))
 }
 
 /// Reads each listed method's value with `FromStr`, then gives it to the visitor.
@@ -180,20 +186,66 @@ impl<'de> de::Deserializer<'de> for Text<'_> {
         self.not_text("a struct")
     }
 
-    /// A unit variant, named by the text: a variant that holds a value is refused by the enum's own `Deserialize`.
+    /// A unit variant, named by the text: a variant that holds a value is not read from text.
     fn deserialize_enum<V: Visitor<'de>>(
         self,
         _name: &'static str,
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, TextError> {
-        let variant: StrDeserializer<'_, TextError> = self.text()?.into_deserializer();
-
-        visitor.visit_enum(variant)
+        visitor.visit_enum(Variant(self.text()?))
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TextError> {
         visitor.visit_unit()
+    }
+}
+
+/// The variant a piece of text names, which holds no value.
+struct Variant<'a>(&'a str);
+
+impl<'de> de::EnumAccess<'de> for Variant<'_> {
+    type Error = TextError;
+    type Variant = Self;
+
+    fn variant_seed<V: de::DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self), TextError> {
+        let name: StrDeserializer<'_, TextError> = self.0.into_deserializer();
+
+        seed.deserialize(name).map(|value| (value, self))
+    }
+}
+
+impl<'de> de::VariantAccess<'de> for Variant<'_> {
+    type Error = TextError;
+
+    fn unit_variant(self) -> Result<(), TextError> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T: de::DeserializeSeed<'de>>(
+        self,
+        _seed: T,
+    ) -> Result<T::Value, TextError> {
+        Err(not_text("a variant that holds a value"))
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        _visitor: V,
+    ) -> Result<V::Value, TextError> {
+        Err(not_text("a variant that holds a value"))
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, TextError> {
+        Err(not_text("a variant that holds a value"))
     }
 }
 
@@ -287,31 +339,33 @@ mod tests {
             from_text::<Shelf>(Some("attic")),
             Err(TextError::Invalid(_))
         ));
-        assert!(matches!(
-            from_text::<Shape>(Some("Circle")),
-            Err(TextError::Invalid(_))
-        ));
     }
 
     #[test]
     fn what_is_not_one_piece_of_text_is_refused() {
         assert_eq!(
             from_text::<Point>(Some("x")),
-            Err(TextError::Invalid(
+            Err(TextError::NotText(
                 "a struct is not read from one piece of text".into()
+            ))
+        );
+        assert_eq!(
+            from_text::<Shape>(Some("Circle")),
+            Err(TextError::NotText(
+                "a variant that holds a value is not read from one piece of text".into()
             ))
         );
         assert!(matches!(
             from_text::<Vec<u32>>(Some("1")),
-            Err(TextError::Invalid(_))
+            Err(TextError::NotText(_))
         ));
         assert!(matches!(
             from_text::<(u32, u32)>(Some("1")),
-            Err(TextError::Invalid(_))
+            Err(TextError::NotText(_))
         ));
         assert!(matches!(
             from_text::<()>(Some("")),
-            Err(TextError::Invalid(_))
+            Err(TextError::NotText(_))
         ));
     }
 }

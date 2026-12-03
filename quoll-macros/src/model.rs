@@ -937,7 +937,8 @@ const SCALARS: &[&str] = &[
 ];
 
 /// Checks what the macro can see of a type read from text, `what`: a path, none of the types of [`not_text`]. A
-/// struct of the user's cannot be told from an enum of unit variants here: axum refuses it as the request is read.
+/// struct of the user's cannot be told from an enum of unit variants here: the server refuses it as the request is
+/// read.
 fn check_read_from_text(ty: &Type, what: &str) -> Result<()> {
     let readable = match peel(ty) {
         Type::Path(path) => path.qself.is_none() && !not_text(ty),

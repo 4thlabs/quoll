@@ -32,6 +32,8 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.13.0" }
   new key evicts the least recently read of its shard, row 19 ([#165](https://github.com/4thlabs/quoll/issues/165)).
 - **`client::request_id()`**: its id is made as the server's, which cannot fail, and `uuid` leaves quoll's
   dependencies ([#173](https://github.com/4thlabs/quoll/issues/173)).
+- **The 400 of a path value not of its type**: its detail is quoll's, as a header's is,
+  ``the path parameter `id` is not valid: expected an integer`` ([#173](https://github.com/4thlabs/quoll/issues/173)).
 
 ## [0.13.0] - 2026-12-03
 

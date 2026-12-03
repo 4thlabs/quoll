@@ -320,6 +320,43 @@ async fn path_and_query_are_read_by_name() {
         body,
         json!({ "shelf": "office", "name": "box", "contains": null, "page": 1, "tags": [] })
     );
+
+    // A segment is decoded once, as axum's router decodes it: an escaped `/` is part of the value.
+    let (status, _, body) =
+        answer(http.get(format!("{url}/shelves/office/a%2Fb%25c?page=1"))).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "a/b%c");
+}
+
+#[tokio::test]
+async fn a_path_value_not_of_its_type_says_which_parameter_and_what_it_expects() {
+    let url = serve().await;
+    let http = reqwest::Client::new();
+
+    let cases = [
+        (
+            "/notes/one",
+            "the path parameter `id` is not valid: expected an integer",
+        ),
+        (
+            "/notes/1.5/title",
+            "the path parameter `note` is not valid: expected an integer",
+        ),
+        (
+            "/shelves/garage/box?page=1",
+            "the path parameter `shelf` is not valid: unknown variant `garage`, expected `kitchen` or `office`",
+        ),
+    ];
+
+    for (path, expected) in cases {
+        let detail = problem(
+            answer(http.get(format!("{url}{path}"))).await,
+            StatusCode::BAD_REQUEST,
+        );
+
+        assert_eq!(detail.as_deref(), Some(expected), "{path}");
+    }
 }
 
 #[tokio::test]
