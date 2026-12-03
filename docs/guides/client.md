@@ -128,6 +128,74 @@ answer with a success status that is not the route's result.
   the headers of the `.response()`, with no [detail](errors.md#another-apis-errors), and `.into_value()` gives it.
   `.await` gives that error too.
 
+## Many calls at once
+
+To make a call per item a few at a time, collect the calls into a `Vec` first. Then `buffer_unordered` runs them,
+eight at a time here, and gives each result as it ends. Each call is written in the `Vec` and sent only once it is
+polled. `.into_future()` turns a call into the future that sends it, which `buffer_unordered` takes. The future of
+`every_run` is `Send`, so a server's handler can await it, and `tokio::spawn` can run it.
+
+```rust,no_run
+use futures::{StreamExt, stream};
+
+quoll::api! {
+    pub api Forge = "/api/v1";
+
+    pub group Repos {
+        GET "/repos/{owner}/{name}/runs" => runs(owner: &str, name: &str) -> Vec<String>;
+    }
+}
+
+async fn every_run(forge: &ForgeClient, repositories: &[(String, String)]) -> Vec<String> {
+    let repos = forge.repos();
+    let calls: Vec<_> = repositories
+        .iter()
+        .map(|(owner, name)| repos.runs(owner, name).into_future())
+        .collect();
+
+    let results: Vec<quoll::Result<Vec<String>>> =
+        stream::iter(calls).buffer_unordered(8).collect().await;
+
+    results.into_iter().flat_map(|runs| runs.unwrap_or_default()).collect()
+}
+# fn spawned(forge: ForgeClient, repositories: Vec<(String, String)>) {
+#     tokio::spawn(async move { every_run(&forge, &repositories).await });
+# }
+```
+
+Do not make the calls in a `.map` of the stream. Then the closure that borrows each item stays in the future's
+type. rustc cannot prove that future `Send` for every lifetime of the item
+([rust-lang/rust#64552](https://github.com/rust-lang/rust/issues/64552)). It refuses it with "implementation of
+`FnOnce` is not general enough", or of `Send`. Any `async fn` that borrows its argument does the same, with or without
+quoll.
+
+```rust,compile_fail
+# use futures::{StreamExt, stream};
+#
+# quoll::api! {
+#     pub api Forge = "/api/v1";
+#
+#     pub group Repos {
+#         GET "/repos/{owner}/{name}/runs" => runs(owner: &str, name: &str) -> Vec<String>;
+#     }
+# }
+#
+async fn every_run(forge: &ForgeClient, repositories: &[(String, String)]) -> usize {
+    let repos = forge.repos();
+    let results: Vec<quoll::Result<Vec<String>>> = stream::iter(repositories)
+        .map(|(owner, name)| repos.runs(owner, name).into_future())
+        .buffer_unordered(8)
+        .collect()
+        .await;
+
+    results.len()
+}
+
+fn spawned(forge: ForgeClient, repositories: Vec<(String, String)>) {
+    tokio::spawn(async move { every_run(&forge, &repositories).await });
+}
+```
+
 ## Building a client
 
 - `Api::client(url)` makes a client with no middleware.
