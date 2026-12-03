@@ -213,6 +213,12 @@ impl NotesServer for App {
             return Err(Error::bad_request("a note has a title"));
         }
 
+        if note.title == "crash" {
+            return Err(Error::internal(std::io::Error::other(
+                "the store failed after the change",
+            )));
+        }
+
         let version = self.version.fetch_add(1, Ordering::SeqCst) + 1;
 
         Ok(Response::new(Note {
@@ -998,4 +1004,27 @@ async fn the_readers_of_a_failed_load_log_it_once() {
         assert_eq!(failures(&text, "ERROR").len(), 1, "note {note}: {text}");
         assert!(failures(&text, "WARN").is_empty(), "note {note}: {text}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_that_answers_a_5xx_forgets_the_answers_of_its_group() {
+    let served = Served::start().await;
+    let ana = served.client("ana");
+
+    assert_eq!(ana.notes().get(1).await.unwrap().run, 1);
+
+    let failed = ana
+        .notes()
+        .create(NewNote {
+            title: "crash".into(),
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(failed.status(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+    assert_eq!(
+        ana.notes().get(1).await.unwrap().run,
+        2,
+        "it may have made its change"
+    );
 }

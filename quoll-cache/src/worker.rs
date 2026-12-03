@@ -162,7 +162,8 @@ where
     drop(inner);
 
     let key = &*guard.key;
-    // A read's own load is its caller's code, which has its failure in hand: the cache logs only its own loader's.
+    // A read's own load is its caller's code, and a `get_with` caller logs its own load's failures, a stale reload's
+    // included, which no reader waits for: the cache logs only its own loader's.
     let theirs = own.is_some();
     let attempt = AssertUnwindSafe(async {
         // The read's own load, when a read asked it: else the cache's, given the key the entry holds.

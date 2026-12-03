@@ -11,7 +11,7 @@
 //!   parameter or the `T` of a `Created<T>`, or on `HEAD`; and a `quoll::group!` listed without a side its api has,
 //!   its server, its client or its document, one error whatever the features, as the api reaches its groups by their
 //!   descriptors alone; a scheme of an api that calls that does not implement `ClientScheme`, and an `impl Scheme`
-//!   written as before the split, with a `read`; a `#[cache(...)]` on a write, a `HEAD`, a stream, a group or the api, twice, or
+//!   written as before the split, with a `read`; a `#[cache(...)]` on a write, a `HEAD`, an `OPTIONS`, a stream, a group or the api, twice, or
 //!   with a duration with no unit, no `fresh`, a setting twice, a capacity with a unit or of 0, or a `fresh` of zero
 //!   with no `stale`, in the files `cache_*`.
 //! - `tests/compile_fail_server/`, built with the feature `server`: what only the server's code checks, a route left

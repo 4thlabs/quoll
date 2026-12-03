@@ -445,15 +445,18 @@
 //!   each scheme of the route, implements `Clone`, `Eq`, `Hash`, `Send` and `Sync`.
 //! - The readers of one key share one run of the handler, in a task of its own: the request that cancels does not stop
 //!   it. The run has the caller, the arguments, the span and the [`RequestId`] of the request that asks it. It is
-//!   bounded from its own start by the shortest [`server::timeout`], or 60 s: past it, it answers 503. Each reader
-//!   keeps its own timeout while it waits, and the run goes on when a reader times out.
+//!   bounded from its own start by the shortest [`server::timeout`] of the request's layers, or by 60 s when no
+//!   `server::timeout` of quoll's is set: another timeout layer, such as tower-http's, is not seen. Past its bound, it
+//!   answers 503. Each reader keeps its own timeout while it waits, and the run goes on when a reader times out.
 //! - A run logs its failure once, at `ERROR`, in the span of the request that asked it.
 //! - A success, `2xx`, is kept with its status, its headers and its body. Any other answer goes to the readers of its
-//!   run, and is not kept. A `4xx` replaces a stale answer. A `5xx` is a failure: a stale answer is still served. An answer with a `Set-Cookie`, whatever its status, goes to its own request alone, is never
-//!   kept, and replaces a stale answer as a `4xx` does.
+//!   run, and is not kept. A `4xx` replaces a stale answer. A `5xx` is a failure: a stale answer is still served. An
+//!   answer with a `Set-Cookie`, whatever its status, goes to its own request alone, is never kept, and replaces a
+//!   stale answer as a `4xx` does.
 //! - A write of the group, a route of another method than `GET`, `HEAD` and `OPTIONS`, forgets every kept answer of
-//!   the group's cached routes once its handler succeeds, for every caller, or once it is dropped before it ends, cut
-//!   by [`server::timeout`] or by a client that hangs up. A write refused forgets nothing.
+//!   the group's cached routes as it ends, for every caller, unless it was refused with a `4xx`. A write that fails
+//!   with a `5xx`, or is cut by [`server::timeout`] or by a client that hangs up, may have made its change, and
+//!   forgets them too.
 //! - A `HEAD` reads the answer of its `GET`. Each router, which `Api::router` makes, has its own caches.
 //!
 //! # The types a contract names

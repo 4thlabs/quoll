@@ -468,9 +468,10 @@ impl Route {
             && method != Method::Get
         {
             let message = match method {
-                Method::Head | Method::Options => {
+                Method::Head => {
                     "`#[cache(...)]` goes on a `GET` route: a `HEAD` reads the answer its `GET` keeps"
                 }
+                Method::Options => "`#[cache(...)]` goes on a `GET` route",
                 _ => {
                     "only a `GET` route is cached: a write of the group forgets the group's cached answers"
                 }
