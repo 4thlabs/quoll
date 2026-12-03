@@ -208,3 +208,11 @@ pub(crate) async fn stopped() {
 pub(crate) fn code(status: &io::Result<ExitStatus>) -> Option<i32> {
     status.as_ref().ok().and_then(ExitStatus::code)
 }
+
+/// What a status says, as a message of `cargo quoll dev` shows it: the code or the signal, or the error of the wait.
+pub(crate) fn said(status: &io::Result<ExitStatus>) -> String {
+    match status {
+        Ok(status) => status.to_string(),
+        Err(error) => error.to_string(),
+    }
+}

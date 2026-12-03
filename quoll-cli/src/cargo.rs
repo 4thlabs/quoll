@@ -106,21 +106,39 @@ struct Metadata {
     metadata: Value,
 }
 
+/// What `cargo metadata --no-deps` says of the workspace of `manifest`, or of the one cargo finds from the current
+/// directory, its standard error sent to `stderr`.
+fn metadata(manifest: Option<&Path>, stderr: Stdio) -> Result<Metadata> {
+    let mut command = cargo();
+
+    command.args(["metadata", "--format-version", "1", "--no-deps"]);
+    if let Some(manifest) = manifest {
+        command.arg("--manifest-path").arg(manifest);
+    }
+
+    let output = command
+        .stderr(stderr)
+        .output()
+        .context("cannot run `cargo metadata`")?;
+
+    if !output.status.success() {
+        match manifest {
+            Some(manifest) => bail!(
+                "`cargo metadata` failed on {}, {}",
+                manifest.display(),
+                output.status
+            ),
+            None => bail!("`cargo metadata` failed, {}", output.status),
+        }
+    }
+
+    serde_json::from_slice(&output.stdout).context("cannot read the output of `cargo metadata`")
+}
+
 impl Workspace {
     /// Reads the workspace and its config through `cargo metadata`.
     pub(crate) fn load() -> Result<Self> {
-        let output = cargo()
-            .args(["metadata", "--format-version", "1", "--no-deps"])
-            .stderr(Stdio::inherit())
-            .output()
-            .context("cannot run `cargo metadata`")?;
-
-        if !output.status.success() {
-            bail!("`cargo metadata` failed, {}", output.status);
-        }
-
-        let metadata: Metadata = serde_json::from_slice(&output.stdout)
-            .context("cannot read the output of `cargo metadata`")?;
+        let metadata = metadata(None, Stdio::inherit())?;
         let config = Config::read(&metadata.metadata, &metadata.packages).with_context(|| {
             format!(
                 "cannot read the config in {}",
@@ -140,29 +158,7 @@ impl Workspace {
     /// metadata` on its own manifest: those of a package of the workspace are in its metadata already.
     pub(crate) fn path_dependencies_of(dir: &Path) -> Result<Vec<PathBuf>> {
         let manifest = dir.join("Cargo.toml");
-        let output = cargo()
-            .args([
-                "metadata",
-                "--format-version",
-                "1",
-                "--no-deps",
-                "--manifest-path",
-            ])
-            .arg(&manifest)
-            .stderr(Stdio::null())
-            .output()
-            .context("cannot run `cargo metadata`")?;
-
-        if !output.status.success() {
-            bail!(
-                "`cargo metadata` failed on {}, {}",
-                manifest.display(),
-                output.status
-            );
-        }
-
-        let metadata: Metadata = serde_json::from_slice(&output.stdout)
-            .context("cannot read the output of `cargo metadata`")?;
+        let metadata = metadata(Some(&manifest), Stdio::null())?;
         let canonical = fs::canonicalize(&manifest).unwrap_or(manifest);
         let package = metadata
             .packages
@@ -237,16 +233,22 @@ pub(crate) enum Lock {
     Locked,
 }
 
-/// A message of `cargo build --message-format=json`, one of its JSON lines, with what quoll reads of it.
-#[derive(Debug)]
+/// A message of `cargo build --message-format=json`, one of its JSON lines, with what quoll reads of it, told by its
+/// `reason`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "reason")]
 pub(crate) enum Message {
     /// A target built, or found fresh.
+    #[serde(rename = "compiler-artifact")]
     Artifact(Artifact),
     /// A message of the compiler: an error, a warning.
+    #[serde(rename = "compiler-message")]
     Diagnostic(CompilerMessage),
     /// A build script run, with the directories of the native libraries it links.
+    #[serde(rename = "build-script-executed")]
     BuildScript(BuildScript),
     /// Any other message.
+    #[serde(other)]
     Other,
 }
 
@@ -318,31 +320,12 @@ impl Diagnostic {
 impl Message {
     /// Reads a line of cargo's output: an error when it is not one of its JSON messages.
     pub(crate) fn parse(line: &[u8]) -> Result<Self> {
-        #[derive(Deserialize)]
-        struct Reason {
-            reason: String,
-        }
-
-        let read = || {
+        serde_json::from_slice(line).with_context(|| {
             format!(
                 "cannot read a message of cargo: {}",
                 String::from_utf8_lossy(line)
             )
-        };
-        let reason: Reason = serde_json::from_slice(line).with_context(read)?;
-
-        match reason.reason.as_str() {
-            "compiler-artifact" => Ok(Self::Artifact(
-                serde_json::from_slice(line).with_context(read)?,
-            )),
-            "compiler-message" => Ok(Self::Diagnostic(
-                serde_json::from_slice(line).with_context(read)?,
-            )),
-            "build-script-executed" => Ok(Self::BuildScript(
-                serde_json::from_slice(line).with_context(read)?,
-            )),
-            _ => Ok(Self::Other),
-        }
+        })
     }
 }
 
