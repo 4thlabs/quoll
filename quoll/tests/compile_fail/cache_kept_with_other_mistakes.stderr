@@ -1,0 +1,23 @@
+error: `#[cache(...)]` goes on a `GET` route
+ --> tests/compile_fail/cache_kept_with_other_mistakes.rs:4:5
+  |
+4 |     #[cache(fresh = 30s)]
+  |     ^^^^^^^^^^^^^^^^^^^^^
+
+error: `#[error(...)]` takes a type: write `#[error(GitHubError)]`, the type the body of an error answer reads as
+ --> tests/compile_fail/cache_kept_with_other_mistakes.rs:7:17
+  |
+7 |         #[error(1)]
+  |                 ^
+
+error: a duration is an integer and its unit: `500ms`, `30s`, `5min`, `1h` or `1d`
+ --> tests/compile_fail/cache_kept_with_other_mistakes.rs:6:25
+  |
+6 |         #[cache(fresh = 30)]
+  |                         ^^
+
+error: the `{id}` of the path has no argument named `id`: add `id: Type` to the arguments
+ --> tests/compile_fail/cache_kept_with_other_mistakes.rs:9:13
+  |
+9 |         GET "/notes/{id}" => get() -> String;
+  |             ^^^^^^^^^^^^^

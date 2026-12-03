@@ -582,7 +582,9 @@ fn main() {}
   - A route with no authentication shares its answers between all callers.
   - The key is a struct the macro derives `Clone`, `Eq` and `Hash` for: each argument, and the credential of each scheme of the route, implements them.
 - A success, `2xx`, is kept, with its status, its headers and its body. Any other answer is not kept: the readers of that load get it.
-- An answer with a `Set-Cookie` is never kept, and goes to its own request alone. The other readers of that load each run their own handler. The key is not marked: the next reader starts a load again.
+  - It is no failure of the load: quoll-cache keeps it for no time, by an `Expiry`, and logs nothing. The next reader runs the handler again.
+  - It replaces the answer kept: a stale reload that answers 404 or 503 leaves no stale answer to serve.
+- An answer with a `Set-Cookie` is never kept, and goes to its own request alone. The other readers of that load each run their own handler. The next reader starts a load again.
 - The readers of one key share one run of the handler. Each request gives the cache its own run, with its caller, its arguments, its span, its `RequestId` and its deadline, through quoll-cache's `get_with`: the run of the request that asks the load is the one that runs.
   - A request that finds no answer asks a load, which its readers share. A request that finds the answer stale gets it at once, and its run reloads it in the background. A request that finds the answer fresh, or joins a load, drops its run unpolled.
   - A cookie set by the run of a stale reload has no reader, and is not kept.
@@ -590,12 +592,14 @@ fn main() {}
   - in the span of the request that asks it, and with its `RequestId`;
   - not cancelled when that request is;
   - bounded by `server::timeout`, which leaves its deadline in the request's extensions, or by 60 s without it. Past the deadline it answers 503, and nothing is kept.
-- A route of the group with another method is a write. Once its handler returns a success, every kept answer of the group's cached routes is forgotten, for every caller. A write refused, with a 4xx or a 5xx, forgets nothing. There is no other way to forget a route's answers.
+- A route of the group with another method than `GET`, `HEAD` and `OPTIONS` is a write. Once its handler returns a success, every kept answer of the group's cached routes is forgotten, for every caller. A write refused, with a 4xx or a 5xx, forgets nothing. There is no other way to forget a route's answers.
+  - A write dropped before it ends forgets them too: it may have made its change, as a write cut by `server::timeout` or by a client that hangs up. Forgetting too much only costs a reload.
+  - A load running when a write forgets still answers its readers, and keeps nothing: a reader that comes after the write runs the handler again.
 - A route's answers are never warm, nor loaded before a request, nor refreshed.
 - A `HEAD` reads the answer of its `GET`.
 - Each router has its own caches, which `Api::router` makes empty.
 - The server's layers run before the cache. A request served from it is traced, has its id, its deadline and its limits. An answer a layer makes, a 413 or a 503, never reaches the cache.
-- What the macro calls lives in `quoll::__private`: the route's cache, the credential read apart from its caller, and `Credentials`, which names the credential of a route's schemes without the service.
+- What the macro calls lives in `quoll::__private`: the route's cache, which assembles each request's run, `write`, which forgets the group's answers as a write ends, the credential read apart from its caller, and `Credentials`, which names the credential of a route's schemes without the service.
 
 ## The client
 

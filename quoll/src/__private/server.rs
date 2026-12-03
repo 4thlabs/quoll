@@ -33,7 +33,7 @@ mod cached;
 mod stream;
 
 pub use axum::routing::MethodFilter;
-pub use cached::{Detached, RouteCache};
+pub use cached::{Detached, Forget, RouteCache, write};
 pub(crate) use stream::ended_on_stop;
 pub use stream::{Written, byte_stream, events, json_lines};
 

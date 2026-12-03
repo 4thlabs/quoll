@@ -76,7 +76,7 @@ fn read_group(input: ParseStream, errors: &mut ErrorList) -> Result<Api> {
             body,
             cache,
         } = parse_attrs(input)?;
-        refuse_cache(&cache)?;
+        refuse_cache(errors, cache.as_ref());
         refuse_body(errors, &body, "a group");
         let vis: Visibility = input.parse()?;
         let keyword = input.call(Ident::parse_any).map_err(|error| {
@@ -155,7 +155,7 @@ fn read_items(input: ParseStream, errors: &mut ErrorList) -> Result<Api> {
             body,
             cache,
         } = parse_attrs(input)?;
-        refuse_cache(&cache)?;
+        refuse_cache(errors, cache.as_ref());
         let vis: Visibility = input.parse()?;
         let keyword = input.call(Ident::parse_any).map_err(|error| {
             Error::new(
@@ -405,13 +405,12 @@ fn refuse_sides(errors: &mut ErrorList, attrs: [Option<&Attribute>; 3], what: &s
 }
 
 /// Refuses a `#[cache(...)]` on an item that is not a route.
-fn refuse_cache(cache: &Option<(Attribute, Result<CacheAttr>)>) -> Result<()> {
-    match cache {
-        Some((attr, _)) => Err(Error::new_spanned(
+fn refuse_cache(errors: &mut ErrorList, cache: Option<&(Attribute, Result<CacheAttr>)>) {
+    if let Some((attr, _)) = cache {
+        errors.push(Error::new_spanned(
             attr,
             "`#[cache(...)]` goes on a `GET` route",
-        )),
-        None => Ok(()),
+        ));
     }
 }
 
@@ -645,22 +644,13 @@ fn parse_route(input: ParseStream, group_auth: Option<&Auth>) -> Result<Result<R
         Err(error) => (None, Some(error)),
     };
     for attr in api_only(&openapi, &server, &client).into_iter().flatten() {
-        let refused = elsewhere(attr, "a route");
-
-        match &mut attr_error {
-            Some(error) => error.combine(refused),
-            None => attr_error = Some(refused),
-        }
+        gather(&mut attr_error, elsewhere(attr, "a route"));
     }
 
     let error = match error.map(|(_, error)| error).transpose() {
         Ok(error) => error,
         Err(refused) => {
-            match &mut attr_error {
-                Some(error) => error.combine(refused),
-                None => attr_error = Some(refused),
-            }
-
+            gather(&mut attr_error, refused);
             None
         }
     };
@@ -668,12 +658,16 @@ fn parse_route(input: ParseStream, group_auth: Option<&Auth>) -> Result<Result<R
     let headers = match headers {
         Ok(headers) => headers,
         Err(refused) => {
-            match &mut attr_error {
-                Some(error) => error.combine(refused),
-                None => attr_error = Some(refused),
-            }
-
+            gather(&mut attr_error, refused);
             Headers::default()
+        }
+    };
+
+    let cache = match cache.map(|(_, cache)| cache).transpose() {
+        Ok(cache) => cache,
+        Err(refused) => {
+            gather(&mut attr_error, refused);
+            None
         }
     };
 
@@ -689,11 +683,7 @@ fn parse_route(input: ParseStream, group_auth: Option<&Auth>) -> Result<Result<R
     let fields = match field_errors.finish().and_then(|()| fields::unique(fields)) {
         Ok(fields) => fields,
         Err(refused) => {
-            match &mut attr_error {
-                Some(error) => error.combine(refused),
-                None => attr_error = Some(refused),
-            }
-
+            gather(&mut attr_error, refused);
             Vec::new()
         }
     };
@@ -710,7 +700,7 @@ fn parse_route(input: ParseStream, group_auth: Option<&Auth>) -> Result<Result<R
             error,
             headers,
             fields,
-            cache: cache.map(|(_, cache)| cache).transpose()?,
+            cache,
         },
         group_auth,
     );
@@ -724,6 +714,14 @@ fn parse_route(input: ParseStream, group_auth: Option<&Auth>) -> Result<Result<R
     }
 
     Ok(Err(error))
+}
+
+/// Adds `refused` to the mistakes of a route's attributes.
+fn gather(attr_error: &mut Option<Error>, refused: Error) {
+    match attr_error {
+        Some(error) => error.combine(refused),
+        None => *attr_error = Some(refused),
+    }
 }
 
 fn parse_method(input: ParseStream) -> Result<Method> {
@@ -856,9 +854,9 @@ struct Attrs {
 }
 
 /// The attributes before an item. Any attribute other than a comment, `#[auth(...)]`, `#[openapi(...)]`,
-/// `#[server(...)]`, `#[client(...)]`, `#[error(...)]` or `#[header(...)]` is refused, which stops the reading; a second
-/// of any of them but `#[header(...)]`, which an item may have several of, is a mistake of the item's, gathered with
-/// the others.
+/// `#[server(...)]`, `#[client(...)]`, `#[error(...)]`, `#[header(...)]`, `#[body(...)]` or `#[cache(...)]` is refused,
+/// which stops the reading; a second of any of them but `#[header(...)]` and `#[body(...)]`, which an item may have
+/// several of, is a mistake of the item's, gathered with the others.
 fn parse_attrs(input: ParseStream) -> Result<Attrs> {
     let attrs = input.call(Attribute::parse_outer)?;
     let mut lines = Vec::with_capacity(attrs.len());
@@ -959,7 +957,7 @@ fn parse_attrs(input: ParseStream) -> Result<Attrs> {
         let Some(line) = line else {
             return Err(Error::new_spanned(
                 attr,
-                "an attribute is not supported here: only `///` comments are kept, `#[auth(...)]` on a group or a route, `#[error(...)]` and `#[header(...)]` on the api, a group or a route, `#[body(...)]` on a route, and `#[openapi(none)]`, `#[server(none)]` and `#[client(none)]` on the api",
+                "an attribute is not supported here: only `///` comments are kept, `#[auth(...)]` on a group or a route, `#[error(...)]` and `#[header(...)]` on the api, a group or a route, `#[body(...)]` on a route, `#[cache(...)]` on a `GET` route, and `#[openapi(none)]`, `#[server(none)]` and `#[client(none)]` on the api",
             ));
         };
 
