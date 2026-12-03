@@ -11,21 +11,22 @@
 //! To read the values, the scan first finds the strings of the line, as a stack of open strings. A `"` after `r`
 //! backslashes has the level `r.trailing_ones()`: `"` is 0, `\"` is 1, `\\"` is 0, `\\\"` is 2. It closes the open
 //! strings above its level and the one at its level, or opens a string. A closing quote followed by a name's byte opens
-//! a string inside instead, as naive quoting writes one, `url: "{"token":"x"}"`. The escapes of the level the scan is
-//! in are skipped, so `\npassword` is a name.
+//! a string inside instead, as naive quoting writes one, `url: "{"token":"x"}"`, but a value's own closes it,
+//! `"pw"x`. The escapes of the level the scan is in are skipped, so `\npassword` is a name.
 //!
 //! The pairs are then read on those strings. A name is read by its grammar,
 //! `ident ( .ident | ::ident | [ident] | [digits] | [] )*`, and its last part decides. A quote right after a sensitive
-//! name's separator is read by a bounded rule: it opens the value when no string of its level is open, when the byte
-//! after it cannot follow a closing quote, `"!Secret1"`, or when the next quote of its level is followed by a byte that
-//! can. Else it closes the string the name is in, `Foo { hint: "bad password:", user: "ana" }`, and in a JSON line a
-//! quote of level 0 always does. Then:
+//! name's separator, or after a letter, `b"pw"`, a raw string's `r#`, `r#"pw"#`, or a `&` there, is read by a bounded
+//! rule: it opens the value when no string of its level is open, when the byte after it cannot follow a closing quote,
+//! `"!Secret1"`, or when the next quote of its level is followed by a byte that can. Else it closes the string the
+//! name is in, `Foo { hint: "bad password:", user: "ana" }`, and in a JSON line a quote of level 0 always does. Then:
 //!
 //! - a quoted value is masked up to its own closing quote, and a value in `'` or a backtick up to its closing quote,
 //!   the end of the string around it or a control byte; one value is open at a time, and a string inside it is masked
 //!   with it;
-//! - a value that opens a container, `[`, `{`, `(`, `Some(` or `Secret {`, masks every string in it but its keys, and
-//!   every word but its names, its types and the literals of a JSON line, until its brackets close;
+//! - a value that opens a container, `[`, `{`, `(`, `<`, `Some(` or `Secret {`, is masked whole, up to the bracket
+//!   that closes its first. Only brackets of its first's kind count, and none in its strings, in `"`, `'` or a
+//!   backtick. No pair is read in it, and one that never closes is masked up to the end of the string it is in;
 //! - any other value is masked at least up to a byte that ends it, and further by the grammar of its name: RFC 9110's
 //!   credentials after `authorization`, whose known scheme stays, and RFC 6265's cookie-string after `cookie`, joined
 //!   on `;` and blanks.
@@ -35,11 +36,13 @@
 //! - a run with no byte of [`is_quoting`], a quote, a backtick, a backslash or a control byte;
 //! - the content of one string, from after its opening quote to the backslashes of its closing one, its escapes and
 //!   the strings inside it included: `"ab\"cd"` shows as `"REDACTED"`;
-//! - the rest of a field that is not quoted, an auth-param list or a cookie with a quote, up to the end of the string
-//!   it is in.
+//! - a container, up to its balanced close;
+//! - the rest of a field that is not quoted, an auth-param list or a cookie with a quote, or a container that never
+//!   closes, up to the end of the string it is in.
 //!
-//! The replacement holds no such byte. So the delimiters of the line are kept in order, but those inside a masked
-//! string: a JSON line still parses, and an ANSI line keeps its codes. Each pass is linear in the line.
+//! The replacement holds no such byte, but for a container that is a member of a JSON line, which shows as the string
+//! `"REDACTED"`. So the delimiters of the line are kept in order, but those inside a value masked whole: a JSON line
+//! still parses, and an ANSI line keeps its codes. Each pass is linear in the line.
 
 use std::borrow::Cow;
 
@@ -396,20 +399,32 @@ struct Frame {
     content: usize,
     /// Whether it is a sensitive value, whose content is masked when it ends.
     value: bool,
-    /// Whether it is a string of a sensitive container, kept when it is a key: `{"a":"x"}`.
-    member: bool,
 }
 
-/// A sensitive value that is a container, `["x"]`, `{"a":"x"}`, `Some("x")`, `Secret { inner: "x" }`: every string in
-/// it is masked, and every word but a name or a type outside a JSON line.
+/// A value masked whole, up to the end of the string it is in: the rest of a field, or a container, which ends first
+/// at its balanced close.
 #[derive(Debug, Clone, Copy)]
-struct Container {
-    /// The depth of the stack it is at.
+struct Rest {
+    /// Where its part still to mask begins.
+    start: usize,
+    /// The depth of the stack it is at: it ends with the string it is in, below.
     depth: usize,
-    /// The brackets open in it.
-    brackets: usize,
-    /// Whether its words are kept: a member of a JSON line, whose numbers, `true`, `false` and `null` stay.
-    literals: bool,
+    /// For a container: its opening and closing brackets, and how many of them are open.
+    brackets: Option<(u8, u8, usize)>,
+    /// What it shows as.
+    with: &'static str,
+}
+
+impl Rest {
+    /// The rest of a field from `start`, at the depth `depth`.
+    fn field(start: usize, depth: usize) -> Self {
+        Self {
+            start,
+            depth,
+            brackets: None,
+            with: MASKED,
+        }
+    }
 }
 
 /// A name just read, waiting for its separator.
@@ -512,11 +527,23 @@ fn follows_a_close(bytes: &[u8], at: usize, own: u32) -> bool {
     }
 }
 
-/// Whether a Debug wrapper begins at `at`, `Some(`, `Secret {`: a type's name and its bracket. Returns the end.
-fn wrapper(bytes: &[u8], at: usize) -> Option<usize> {
+/// Whether a container begins at `at`: a bracket, `[`, `{`, `(` or `<`, or a Debug wrapper, a type's name and its
+/// bracket, `Some(` or `Secret {`. Returns where its content begins, and its brackets.
+fn container(bytes: &[u8], at: usize) -> Option<(usize, u8, u8)> {
+    let closing = |open: u8| match open {
+        b'[' => b']',
+        b'{' => b'}',
+        b'(' => b')',
+        _ => b'>',
+    };
+
+    if let Some(&open @ (b'[' | b'{' | b'(' | b'<')) = bytes.get(at) {
+        return Some((at + 1, open, closing(open)));
+    }
     if !bytes.get(at).is_some_and(u8::is_ascii_uppercase) {
         return None;
     }
+
     let name = at
         + bytes[at..]
             .iter()
@@ -524,11 +551,32 @@ fn wrapper(bytes: &[u8], at: usize) -> Option<usize> {
             .count();
 
     if bytes.get(name) == Some(&b'(') {
-        Some(name + 1)
+        Some((name + 1, b'(', b')'))
     } else if bytes[name..].starts_with(b" {") {
-        Some(name + 2)
+        Some((name + 2, b'{', b'}'))
     } else {
         None
+    }
+}
+
+/// The length of a prefix glued to a quote at `at`: a letter, `b"pw"`, or a raw string's `r` and its `#`, `r#"pw"#`.
+/// 0 when there is none.
+fn prefix(bytes: &[u8], at: usize) -> usize {
+    if !bytes.get(at).is_some_and(u8::is_ascii_alphabetic) {
+        return 0;
+    }
+
+    let hashes = if bytes[at] == b'r' {
+        run_of(&bytes[at + 1..], b'#')
+    } else {
+        0
+    };
+    let quote = at + 1 + hashes;
+
+    if bytes.get(quote + run_of(&bytes[quote..], b'\\')) == Some(&b'"') {
+        1 + hashes
+    } else {
+        0
     }
 }
 
@@ -542,11 +590,8 @@ struct Scan<'a> {
     stack: Vec<Frame>,
     /// The index of the string open as a value. One at a time: a value inside it is masked with it.
     open_value: Option<usize>,
-    /// The rest of a field masked up to the end of the string it is in: where its part still to mask begins, and the
-    /// depth of the stack below which it ends.
-    rest: Option<(usize, usize)>,
-    /// The sensitive container the scan is in.
-    container: Option<Container>,
+    /// The value masked whole that the scan is in: the rest of a field, a container.
+    rest: Option<Rest>,
     masks: &'a mut Vec<Mask>,
 }
 
@@ -556,9 +601,15 @@ impl Scan<'_> {
         self.stack.last().map_or(0, |frame| frame.level + 1)
     }
 
-    /// Whether a value is being masked: a string, the rest of a field.
+    /// Whether a value is being masked: a string, the rest of a field, a container.
     fn masking(&self) -> bool {
         self.open_value.is_some() || self.rest.is_some()
+    }
+
+    /// Whether the scan is in a container, outside the strings in it: where its brackets count.
+    fn in_container(&self) -> bool {
+        self.rest
+            .is_some_and(|rest| rest.brackets.is_some() && rest.depth == self.stack.len())
     }
 
     /// Masks `start..end`, when it holds a byte.
@@ -568,23 +619,10 @@ impl Scan<'_> {
         }
     }
 
-    /// Ends `frame` at `close`, the first backslash of its closing quote, `after` past it: a value's content is
-    /// masked, but a container's key.
-    fn finish(&mut self, frame: Frame, close: usize, after: usize) {
-        if !frame.value {
-            return;
-        }
-        self.open_value = None;
-        let key = frame.member && {
-            let next = after
-                + self.bytes[after..]
-                    .iter()
-                    .take_while(|&&b| matches!(b, b' ' | b'\t'))
-                    .count();
-            self.bytes.get(next) == Some(&b':')
-        };
-
-        if !key {
+    /// Ends `frame` at `close`, the first backslash of its closing quote: a value's content is masked.
+    fn finish(&mut self, frame: Frame, close: usize) {
+        if frame.value {
+            self.open_value = None;
             self.mask(frame.content, close);
         }
     }
@@ -593,9 +631,8 @@ impl Scan<'_> {
     fn finish_all(&mut self, at: usize) {
         self.finish_rest(at);
         while let Some(frame) = self.stack.pop() {
-            self.finish(frame, at, at);
+            self.finish(frame, at);
         }
-        self.container = None;
     }
 
     /// An ANSI code from `at` to `end`: the masks open go on past it, which no mask covers.
@@ -606,44 +643,52 @@ impl Scan<'_> {
             self.mask(start, at);
             self.stack[index].content = end;
         }
-        if let Some((start, depth)) = self.rest {
-            self.mask(start, at);
-            self.rest = Some((end, depth));
+        if let Some(rest) = self.rest.as_mut() {
+            let start = rest.start;
+
+            rest.start = end;
+            if at > start {
+                self.masks.push(Mask {
+                    start,
+                    end: at,
+                    with: rest.with,
+                });
+            }
         }
     }
 
-    /// Ends the rest of a field at `at`.
+    /// Ends the value masked whole at `at`.
     fn finish_rest(&mut self, at: usize) {
-        if let Some((start, _)) = self.rest.take() {
-            self.mask(start, at);
+        if let Some(Rest { start, with, .. }) = self.rest.take()
+            && at > start
+        {
+            self.masks.push(Mask {
+                start,
+                end: at,
+                with,
+            });
         }
     }
 
-    /// Ends the strings above `level` at `close`, the first backslash of a quote, `after` past it.
-    fn close_above(&mut self, level: u32, close: usize, after: usize) {
+    /// Ends the strings above `level` at `close`, the first backslash of a quote.
+    fn close_above(&mut self, level: u32, close: usize) {
         while let Some(&frame) = self.stack.last()
             && frame.level > level
         {
             self.stack.pop();
-            self.finish(frame, close, after);
+            self.finish(frame, close);
         }
     }
 
-    /// Opens a string of level `level` whose content begins at `content`: a value when `value` says so, or a string of
-    /// a sensitive container, which is masked but when it is a key. Inside a value, it is masked with the value.
+    /// Opens a string of level `level` whose content begins at `content`: a value when `value` says so. Inside a value
+    /// masked, it is masked with that value.
     fn open(&mut self, level: u32, content: usize, value: bool) {
-        let member = !value
-            && !self.masking()
-            && self
-                .container
-                .is_some_and(|container| container.depth == self.stack.len());
-        let value = (value || member) && !self.masking();
+        let value = value && !self.masking();
 
         self.stack.push(Frame {
             level,
             content,
             value,
-            member,
         });
         if value {
             self.open_value = Some(self.stack.len() - 1);
@@ -653,15 +698,15 @@ impl Scan<'_> {
     /// A `"` of level `level` at `at`, after the backslashes from `run`: it closes the strings above its level and the
     /// one of its level, or opens a string. Returns the string it closed.
     fn quote(&mut self, run: usize, at: usize, level: u32) -> Option<Frame> {
-        self.close_above(level, run, at + 1);
+        self.close_above(level, run);
 
         // No format writes a word right after a closing quote: such a quote opens a string inside, as naive quoting
-        // writes one, `url: "{"token":"x"}"`.
+        // writes one, `url: "{"token":"x"}"`. A value's own closing quote closes it, `"pw"x`.
         let glued = self.bytes.get(at + 1).copied().is_some_and(is_name);
         let closed = match self.stack.last() {
-            Some(&frame) if frame.level == level && !glued => {
+            Some(&frame) if frame.level == level && (!glued || frame.value) => {
                 self.stack.pop();
-                self.finish(frame, run, at + 1);
+                self.finish(frame, run);
                 Some(frame)
             }
             _ => {
@@ -670,15 +715,9 @@ impl Scan<'_> {
             }
         };
 
-        // The rest of a field and a container end with the string they are in.
-        if self.rest.is_some_and(|(_, depth)| self.stack.len() < depth) {
+        // A value masked whole ends with the string it is in.
+        if self.rest.is_some_and(|rest| self.stack.len() < rest.depth) {
             self.finish_rest(run);
-        }
-        if self
-            .container
-            .is_some_and(|container| self.stack.len() < container.depth)
-        {
-            self.container = None;
         }
         closed
     }
@@ -699,6 +738,7 @@ impl Scan<'_> {
             Some(_) if self.json && own == 0 => return false,
             Some(_) => {}
         }
+
         if !follows_a_close(bytes, at + 1, own) {
             return true;
         }
@@ -712,6 +752,7 @@ impl Scan<'_> {
                 next += ansi;
                 continue;
             }
+
             let run = run_of(&bytes[next..], b'\\');
 
             match bytes.get(next + run) {
@@ -727,7 +768,8 @@ impl Scan<'_> {
         false
     }
 
-    /// The grammar of `name`'s value, before `separator`, when the name is sensitive.
+    /// The grammar of `name`'s value, before `separator`, when the name is sensitive. A key of the app also matches a
+    /// name that ends with it after a `.`, a `::` or a `[`: `user.pin` matches `a.user.pin`.
     fn sensitive(&self, name: &Name, separator: u8) -> Option<Grammar> {
         let bytes = self.bytes;
         let whole = &bytes[name.start..name.whole];
@@ -735,12 +777,23 @@ impl Scan<'_> {
         let matches = |key: &str| {
             key.as_bytes().eq_ignore_ascii_case(whole) || key.as_bytes().eq_ignore_ascii_case(last)
         };
+        let ends_with = |key: &str| {
+            let key = key.as_bytes();
+
+            whole.len() > key.len()
+                && whole[whole.len() - key.len()..].eq_ignore_ascii_case(key)
+                && matches!(whole[whole.len() - key.len() - 1], b'.' | b':' | b'[')
+        };
         let listed = |list: &[&str]| list.iter().any(|key| matches(key));
         let before = name.start.checked_sub(1).map(|at| bytes[at]);
         let in_query = matches!(before, Some(b'?' | b'&' | b'#' | b';'));
         let quoted = matches!(before, Some(b'"' | b'\''));
         let anywhere = listed(SENSITIVE) && !listed(QUERY_ONLY)
-            || self.keys.iter().any(|key| matches(without_indices(key)));
+            || self.keys.iter().any(|key| {
+                let key = without_indices(key);
+
+                matches(key) || ends_with(key)
+            });
 
         if !anywhere && !(listed(SENSITIVE) && (in_query || quoted && separator == b'=')) {
             return None;
@@ -760,7 +813,8 @@ impl Scan<'_> {
         )
     }
 
-    /// `at` past the blanks and the ANSI codes that begin there; `None` for Debug's `None`, which is no value.
+    /// `at` past the blanks, the ANSI codes and a reference's `&` that begin there; `None` for Debug's `None`, which is
+    /// no value.
     fn value_start(&mut self, mut at: usize) -> Option<usize> {
         let bytes = self.bytes;
 
@@ -770,7 +824,13 @@ impl Scan<'_> {
             if ansi > 0 {
                 self.split(at, at + ansi);
                 at += ansi;
-            } else if matches!(bytes.get(at), Some(b' ' | b'\t')) {
+            } else if matches!(bytes.get(at), Some(b' ' | b'\t'))
+                || bytes.get(at) == Some(&b'&')
+                    && matches!(
+                        bytes.get(at + 1),
+                        Some(b'"' | b'\\' | b'\'' | b'`' | b'[' | b'{' | b'(' | b'<')
+                    )
+            {
                 at += 1;
             } else {
                 break;
@@ -787,32 +847,33 @@ impl Scan<'_> {
         let Some(at) = self.value_start(separator + 1) else {
             return separator + 1;
         };
-        let run = run_of(&bytes[at..], b'\\');
+        // A member of a JSON line: its value that is no string, `"token":12345`, stays, and a container shows as a
+        // string, so that the line still parses.
         let literals = self.json && name.quoted == Some(0);
-        let container = if matches!(bytes.get(at), Some(b'[' | b'{' | b'(')) {
-            Some(at + 1)
-        } else {
-            wrapper(bytes, at)
-        };
 
-        if let Some(inside) = container {
-            if self.container.is_none() && !self.masking() {
-                self.container = Some(Container {
-                    depth: self.stack.len(),
-                    brackets: 1,
-                    literals,
-                });
+        if let Some((inside, open, close)) = container(bytes, at) {
+            if self.masking() {
+                return at;
             }
+            self.rest = Some(Rest {
+                start: at,
+                depth: self.stack.len(),
+                brackets: Some((open, close, 1)),
+                with: if literals { "\"REDACTED\"" } else { MASKED },
+            });
             return inside;
         }
 
-        match bytes.get(at + run) {
-            Some(b'"') if self.opens_value(at + run, level(run)) => {
+        let opening = at + prefix(bytes, at);
+        let run = run_of(&bytes[opening..], b'\\');
+
+        match bytes.get(opening + run) {
+            Some(b'"') if self.opens_value(opening + run, level(run)) => {
                 let level = level(run);
 
                 // The quotes and backslashes before it close the strings above its level.
-                self.close_above(level, at, at + run + 1);
-                let content = at + run + 1;
+                self.close_above(level, opening);
+                let content = opening + run + 1;
                 let content = content
                     + if grammar == Grammar::Credentials {
                         known_scheme(&bytes[content..])
@@ -821,11 +882,11 @@ impl Scan<'_> {
                     };
 
                 self.open(level, content, true);
-                at + run + 1
+                opening + run + 1
             }
             // A quote that closes the string the name is in: no value. The scan reads it.
             Some(b'"') => at,
-            Some(&quote @ (b'\'' | b'`')) => self.atom(at + run + 1, quote),
+            Some(&mark @ (b'\'' | b'`')) => self.atom(opening + run + 1, mark),
             // A JSON member's value that is no string, `"token":12345`, stays.
             _ if literals => at,
             _ => match grammar {
@@ -861,6 +922,7 @@ impl Scan<'_> {
                 from = at;
                 continue;
             }
+
             let run = run_of(&bytes[at..], b'\\');
 
             match bytes.get(at + run) {
@@ -930,7 +992,10 @@ impl Scan<'_> {
             return first;
         }
         if tchar && second > blanks && param {
-            self.rest = Some((if known { blanks } else { at }, self.stack.len()));
+            self.rest = Some(Rest::field(
+                if known { blanks } else { at },
+                self.stack.len(),
+            ));
             return blanks;
         }
         if known {
@@ -976,12 +1041,13 @@ impl Scan<'_> {
             return end;
         }
         if matches!(bytes.get(end), Some(b'"' | b'\\')) {
-            self.rest = Some((at, self.stack.len()));
+            self.rest = Some(Rest::field(at, self.stack.len()));
             return end;
         }
         // Blanks after a `;` hold a tab no mask covers: the runs are masked one by one then.
         if bytes[at..end].contains(&b'\t') {
             let mut start = at;
+
             for (offset, &b) in bytes[at..end].iter().enumerate() {
                 if b == b'\t' {
                     self.mask(start, at + offset);
@@ -995,42 +1061,28 @@ impl Scan<'_> {
         end
     }
 
-    /// A bracket, `byte`: at the container's depth, it opens or closes one of the container's.
-    fn bracket(&mut self, byte: u8) {
-        let depth = self.stack.len();
-
-        if let Some(container) = self.container.as_mut()
-            && container.depth == depth
-        {
-            if matches!(byte, b'[' | b'{' | b'(') {
-                container.brackets += 1;
-            } else {
-                container.brackets -= 1;
-                if container.brackets == 0 {
-                    self.container = None;
-                }
-            }
+    /// A bracket, `byte`, at `at`: in a container, outside its strings, one of its own opens or closes. The
+    /// container ends past the bracket that closes its first.
+    fn bracket(&mut self, byte: u8, at: usize) {
+        if !self.in_container() {
+            return;
         }
-    }
 
-    /// A word from `at` to `end` in a container, which is masked unless it is a name before its separator or a type
-    /// before its bracket, or a literal of a JSON line.
-    fn word(&mut self, at: usize, end: usize) {
-        let Some(container) = self.container else {
+        let Some(Rest {
+            brackets: Some((open, close, ref mut count)),
+            ..
+        }) = self.rest
+        else {
             return;
         };
 
-        if container.literals || container.depth != self.stack.len() || self.masking() {
-            return;
-        }
-        let next = end
-            + self.bytes[end..]
-                .iter()
-                .take_while(|&&b| matches!(b, b' ' | b'\t'))
-                .count();
-
-        if !matches!(self.bytes.get(next), Some(b':' | b'=' | b'(' | b'{' | b'[')) {
-            self.mask(at, end);
+        if byte == open {
+            *count += 1;
+        } else if byte == close {
+            *count -= 1;
+            if *count == 0 {
+                self.finish_rest(at + 1);
+            }
         }
     }
 }
@@ -1071,7 +1123,6 @@ fn scan_values(bytes: &[u8], keys: &[&str], masks: &mut Vec<Mask>) {
         stack: Vec::new(),
         open_value: None,
         rest: None,
-        container: None,
         masks,
     };
     let mut name: Option<Name> = None;
@@ -1138,6 +1189,11 @@ fn scan_values(bytes: &[u8], keys: &[&str], masks: &mut Vec<Mask>) {
                     }
                 }
             }
+            // A string in a container, `['a]']`: its brackets do not count.
+            b'\'' | b'`' if scan.in_container() => {
+                name = None;
+                at = scan.atom(at + 1, byte);
+            }
             b'\'' => {
                 // A name in single quotes: `'authorization':`.
                 let found =
@@ -1151,23 +1207,24 @@ fn scan_values(bytes: &[u8], keys: &[&str], masks: &mut Vec<Mask>) {
                 at += 2;
             }
             b'=' | b':' => {
+                // No pair is read in a value masked whole.
                 at = match name
                     .take()
+                    .filter(|_| scan.rest.is_none())
                     .and_then(|found| Some((found, scan.sensitive(&found, byte)?)))
                 {
                     Some((found, grammar)) => scan.value(at, found, grammar),
                     None => at + 1,
                 };
             }
-            b'[' | b'{' | b'(' | b']' | b'}' | b')' => {
-                scan.bracket(byte);
+            b'[' | b'{' | b'(' | b'<' | b']' | b'}' | b')' | b'>' => {
+                scan.bracket(byte, at);
                 name = None;
                 at += 1;
             }
             _ if is_name(byte) => {
                 let found = compound(bytes, at).expect("a name's byte begins a name");
 
-                scan.word(at, found.end);
                 at = found.end;
                 name = Some(found);
             }
@@ -1183,15 +1240,18 @@ fn scan_values(bytes: &[u8], keys: &[&str], masks: &mut Vec<Mask>) {
                                 b,
                                 b'"' | b'\\'
                                     | b'\''
+                                    | b'`'
                                     | b'='
                                     | b':'
                                     | b' '
                                     | b'['
                                     | b'{'
                                     | b'('
+                                    | b'<'
                                     | b']'
                                     | b'}'
                                     | b')'
+                                    | b'>'
                             )
                     })
                     .count();
@@ -1546,7 +1606,7 @@ mod tests {
             ),
             (
                 "Url { password: Some(\"pw\"), query: Some(\"key=s3cret&page=2\") }",
-                "Url { password: Some(\"REDACTED\"), query: Some(\"key=REDACTED&page=2\") }",
+                "Url { password: REDACTED, query: Some(\"key=REDACTED&page=2\") }",
             ),
             (
                 "\u{1b}[3mtoken\u{1b}[0m\u{1b}[2m=\u{1b}[0mabc \u{1b}[3mstatus\u{1b}[0m=500",
@@ -1612,7 +1672,7 @@ mod tests {
             ),
             (
                 "Config { password: Some(\"a \\\"b\\\" c\"), port: 1 }",
-                "Config { password: Some(\"REDACTED\"), port: 1 }",
+                "Config { password: REDACTED, port: 1 }",
             ),
             (
                 "{\"message\":\"password='a b'\"}",
@@ -1796,6 +1856,11 @@ mod tests {
         assert_eq!(
             scrubbed("GET /a?tokens[0]=x&page=3", &["tokens[0]"]),
             "GET /a?tokens[0]=REDACTED&page=3"
+        );
+        // A name that ends with a compound key after a part's boundary.
+        assert_eq!(
+            scrubbed("a.user.pin=1 x::user.pin=2 auser.pin=3", &keys),
+            "a.user.pin=REDACTED x::user.pin=REDACTED auser.pin=3"
         );
     }
 
@@ -2047,27 +2112,27 @@ mod tests {
         (
             "r4-pre JSON array",
             "{\"password\":[\"p1\",\"p2\"],\"n\":1}",
-            "{\"password\":[\"REDACTED\",\"REDACTED\"],\"n\":1}",
+            "{\"password\":\"REDACTED\",\"n\":1}",
         ),
         (
             "r4-pre JSON object",
             "{\"api_key\":{\"a\":\"x\",\"b\":2},\"n\":1}",
-            "{\"api_key\":{\"a\":\"REDACTED\",\"b\":2},\"n\":1}",
+            "{\"api_key\":\"REDACTED\",\"n\":1}",
         ),
         (
             "r4-pre Debug wrapper",
             "Config { password: Secret { inner: \"x\" }, port: 1 }",
-            "Config { password: Secret { inner: \"REDACTED\" }, port: 1 }",
+            "Config { password: REDACTED, port: 1 }",
         ),
         (
             "r4-pre Debug bytes",
             "Config { key_bytes: 1, secret: [12, 34], port: 1 }",
-            "Config { key_bytes: 1, secret: [REDACTED, REDACTED], port: 1 }",
+            "Config { key_bytes: 1, secret: REDACTED, port: 1 }",
         ),
         (
             "r4-pre Some unquoted",
             "Config { token: Some(abc), port: 1 }",
-            "Config { token: Some(REDACTED), port: 1 }",
+            "Config { token: REDACTED, port: 1 }",
         ),
         (
             "r4-pre backtick",
@@ -2083,6 +2148,144 @@ mod tests {
             "cost: an empty string later",
             "Foo { message: \"expected token: \", hint: \"\" }",
             "Foo { message: \"expected token: \", hint: \"\" }",
+        ),
+        // Round 5 of the review of A2 (9fa9dc1): a sensitive container is masked whole, up to its balanced close.
+        (
+            "r5-1 a sensitive member in a wrapper",
+            "Config { password: Wrapper { token: \"a\", inner: \"pw1\" }, port: 1 }",
+            "Config { password: REDACTED, port: 1 }",
+        ),
+        (
+            "r5-1 a name in a wrapper",
+            "password: Secret { inner: \"x\", n: 1 }",
+            "password: REDACTED",
+        ),
+        (
+            "r5-1 a tuple",
+            "Config { password: (\"pw2\", 7), port: 1 }",
+            "Config { password: REDACTED, port: 1 }",
+        ),
+        (
+            "r5-1 a sensitive container in a container",
+            "secret: Foo { password: Some([1, 2]), pin: \"pw3\" } ok",
+            "secret: REDACTED ok",
+        ),
+        (
+            "r5-2 a word before =",
+            "Config { token: Some(dGVzdA==), port: 1 }",
+            "Config { token: REDACTED, port: 1 }",
+        ),
+        (
+            "r5-2 a word before = in a list",
+            "password: [YWJj=, def] ok",
+            "password: REDACTED ok",
+        ),
+        (
+            "r5-2 a word before :",
+            "password: [ana:hunter2] ok",
+            "password: REDACTED ok",
+        ),
+        (
+            "r5-3 symbols",
+            "password: [$$$$] ok",
+            "password: REDACTED ok",
+        ),
+        (
+            "r5-3 a sign first",
+            "password: [!x9] ok",
+            "password: REDACTED ok",
+        ),
+        (
+            "r5-4 a single-quoted member",
+            "password: ['pw23'] ok",
+            "password: REDACTED ok",
+        ),
+        (
+            "r5-4 single and double quotes",
+            "password: [\"pw24\", 'pw25'] ok",
+            "password: REDACTED ok",
+        ),
+        (
+            "r5-4 a backtick member",
+            "password: [`pw26`] ok",
+            "password: REDACTED ok",
+        ),
+        (
+            "r5 a bracket in a string",
+            "password: [\"a]pw27\", ']', 'pw28'] ok",
+            "password: REDACTED ok",
+        ),
+        (
+            "r5 another bracket in it",
+            "password: [a :) pw29] ok",
+            "password: REDACTED ok",
+        ),
+        (
+            "r5 unbalanced, to the end of the line",
+            "password: [pw30, status=500",
+            "password: REDACTED",
+        ),
+        (
+            "r5 unbalanced, to the end of its string",
+            "detail=\"password: [pw31\" status=1",
+            "detail=\"password: REDACTED\" status=1",
+        ),
+        (
+            "r5 a container in a JSON string",
+            "{\"m\":\"{\\\"password\\\":[\\\"pw32\\\"]}\",\"n\":1}",
+            "{\"m\":\"{\\\"password\\\":REDACTED}\",\"n\":1}",
+        ),
+        (
+            "r5 an ANSI code in a container",
+            "password: [a\u{1b}[0mpw33] ok",
+            "password: REDACTED\u{1b}[0mREDACTED ok",
+        ),
+        (
+            "r5 Some(None)",
+            "token: Some(None), n: 1",
+            "token: REDACTED, n: 1",
+        ),
+        ("r5 None stays", "token: None, n: 1", "token: None, n: 1"),
+        (
+            "cost: an apostrophe in a container opens a string",
+            "password: [it's] status=500",
+            "password: REDACTED",
+        ),
+        (
+            "cost: a quote followed by a word closes a value",
+            "password: \"a\"b c\" status=500",
+            "password: \"REDACTED\"b c\" status=500",
+        ),
+        // Round 5: a quote glued to a value, and the prefixes of a quote.
+        (
+            "r5 a closing quote glued to a word",
+            "password: \"pw34\"x status=500",
+            "password: \"REDACTED\"x status=500",
+        ),
+        (
+            "r5-pre a raw string",
+            "password: r#\"pw36\"# ok",
+            "password: r#\"REDACTED\"# ok",
+        ),
+        (
+            "r5-pre a byte string",
+            "password: b\"pw37\" ok",
+            "password: b\"REDACTED\" ok",
+        ),
+        (
+            "r5-pre a reference",
+            "password: &\"pw38\" ok",
+            "password: &\"REDACTED\" ok",
+        ),
+        (
+            "r5-pre angle brackets",
+            "password: <pw42> ok",
+            "password: REDACTED ok",
+        ),
+        (
+            "r5-pre a byte string in a JSON string",
+            "{\"m\":\"password: b\\\"pw39\\\" ok\"}",
+            "{\"m\":\"password: b\\\"REDACTED\\\" ok\"}",
         ),
     ];
 
@@ -2159,6 +2362,12 @@ mod tests {
             "secret: Secret { ".repeat(mebibyte / 17),
             "cookie: a=1;".repeat(mebibyte / 12),
             "password=`a\u{1b}[0m".repeat(mebibyte / 14),
+            // Round 5: containers masked whole, the strings in them, and the prefixes of a quote.
+            "password: ['a".repeat(mebibyte / 13),
+            "password: <".repeat(mebibyte / 11),
+            "password: r#\"".repeat(mebibyte / 13),
+            format!("password: [{}", "Some(".repeat(mebibyte / 5)),
+            format!("password: [{}", "\"a]".repeat(mebibyte / 3)),
         ];
 
         for shape in shapes {
@@ -2234,8 +2443,10 @@ mod tests {
         Number(u64),
         /// A secret once masked: how it shows, and the secret, whose bytes decide its quoting.
         Shown(String, String),
-        /// Secrets in a container under a sensitive name, each masked.
+        /// Secrets in a container under a sensitive name, masked whole.
         Secrets(Vec<String>, Container),
+        /// A container once masked: `REDACTED`, or `"REDACTED"` as a member of a JSON line.
+        Hidden,
         /// A record written in a format of its own, as the text of a string.
         Text(Box<Record>, Format),
     }
@@ -2249,7 +2460,23 @@ mod tests {
         Some,
         /// `Secret { inner: "a" }`, or `{"inner":"a","n":"b"}` in JSON.
         Wrapper,
+        /// `("a", 7)`, or `["a",7]` in JSON.
+        Tuple,
+        /// Words not quoted, with signs, `[a, $b=]`, `Some(a)`, or a list of strings in JSON.
+        Bare,
+        /// A wrapper whose members hold a sensitive name, a container and a char,
+        /// `Secret { token: Some("a"), n: ["b"], c: ']' }`, or `{"token":{"a":"a"},"n":["b"]}` in JSON.
+        Nested,
     }
+
+    const CONTAINERS: [Container; 6] = [
+        Container::List,
+        Container::Some,
+        Container::Wrapper,
+        Container::Tuple,
+        Container::Bare,
+        Container::Nested,
+    ];
 
     #[derive(Debug, Clone)]
     struct Record {
@@ -2351,6 +2578,15 @@ mod tests {
         format!("{first}S{id}a{body}S{id}z")
     }
 
+    /// A secret of letters and signs that Debug writes as it is, in a container: `S1a$:=!S1z`.
+    fn signs_secret(rng: &mut Rng, id: usize) -> String {
+        const SIGNS: &[&str] = &["a", "Z", "7", "$", "!", ":", "=", "@", "%", "-", ".", "+"];
+
+        let body: String = (0..rng.below(8)).map(|_| rng.pick(SIGNS)).collect();
+
+        format!("S{id}a{body}S{id}z")
+    }
+
     fn record(rng: &mut Rng, ids: &mut usize, depth: usize, format: Format) -> Record {
         let mut fields = Vec::new();
 
@@ -2407,13 +2643,18 @@ mod tests {
             }
 
             let value = match rng.below(11) {
-                10 if !matches!(format, Format::Query | Format::Prose | Format::Logfmt) => {
+                10 if !matches!(format, Format::Query | Format::Prose) => {
                     let name = rng.pick(SENSITIVE_NAMES);
+                    let container = CONTAINERS[rng.below(CONTAINERS.len())];
                     let items = (0..1 + rng.below(3))
-                        .map(|k| secret(rng, id * 10 + k, false))
+                        .map(|k| {
+                            if matches!(container, Container::Bare) {
+                                signs_secret(rng, id * 10 + k)
+                            } else {
+                                secret(rng, id * 10 + k, false)
+                            }
+                        })
                         .collect();
-                    let container =
-                        [Container::List, Container::Some, Container::Wrapper][rng.below(3)];
 
                     *ids = (*ids).max(id * 10 + 3);
                     fields.push((name.to_owned(), Value::Secrets(items, container)));
@@ -2477,9 +2718,7 @@ mod tests {
                 let value = match value {
                     Value::Secret(secret, shown) => Value::Shown(shown.clone(), secret.clone()),
                     Value::Text(inner, format) => Value::Text(Box::new(masked(inner)), *format),
-                    Value::Secrets(items, container) => {
-                        Value::Secrets(vec![MASKED.to_owned(); items.len()], *container)
-                    }
+                    Value::Secrets(..) => Value::Hidden,
                     other => other.clone(),
                 };
 
@@ -2502,40 +2741,71 @@ mod tests {
         serde_json::to_string(text).expect("a string is JSON")
     }
 
-    /// `record` as `format` writes it.
-    fn render(record: &Record, format: Format) -> String {
+    /// A container of `items` as `format` writes it.
+    fn rendered(items: &[String], container: Container, format: Format) -> String {
+        let in_json = matches!(format, Format::Json | Format::Headers);
+        let quote = |text: &String| {
+            if in_json {
+                json(text)
+            } else {
+                format!("{text:?}")
+            }
+        };
+        let first = &items[0];
+        let last = &items[items.len() - 1];
+        let list = |items: &[String], quoted: bool| {
+            let items: Vec<String> = items
+                .iter()
+                .map(|item| if quoted { quote(item) } else { item.clone() })
+                .collect();
+
+            format!("[{}]", items.join(if in_json { "," } else { ", " }))
+        };
+
+        match (container, in_json) {
+            (Container::List, _) => list(items, true),
+            (Container::Bare, false) if items.len() > 1 => list(items, false),
+            (Container::Bare, false) => format!("Some({first})"),
+            (Container::Bare, true) => list(items, true),
+            (Container::Some, true) => format!("{{\"a\":{}}}", quote(first)),
+            (Container::Some, false) => format!("Some({})", quote(first)),
+            (Container::Wrapper, true) => {
+                format!("{{\"inner\":{},\"n\":{}}}", quote(first), quote(last))
+            }
+            (Container::Wrapper, false) => format!("Secret {{ inner: {} }}", quote(first)),
+            (Container::Tuple, true) => format!("[{},7]", quote(first)),
+            (Container::Tuple, false) => format!("({}, 7)", quote(first)),
+            (Container::Nested, true) => format!(
+                "{{\"token\":{{\"a\":{}}},\"n\":[{}]}}",
+                quote(first),
+                quote(last)
+            ),
+            (Container::Nested, false) => format!(
+                "Secret {{ token: Some({}), n: [{}], c: ']' }}",
+                quote(first),
+                quote(last)
+            ),
+        }
+    }
+
+    /// `record` as `format` writes it: `top` when the text is the line itself, and not a string in it.
+    fn render(record: &Record, format: Format, top: bool) -> String {
         let field = |(name, value): &(String, Value)| -> String {
             let (text, quoting) = match value {
-                Value::Secrets(items, container) => {
-                    let in_json = format == Format::Json;
-                    let quote = |text: &String| {
-                        if in_json {
-                            json(text)
-                        } else {
-                            format!("{text:?}")
+                Value::Secrets(..) | Value::Hidden => {
+                    let inner = match value {
+                        Value::Secrets(items, container) => rendered(items, *container, format),
+                        // A member of a JSON line shows as a string, so that the line still parses.
+                        _ if top && matches!(format, Format::Json | Format::Headers) => {
+                            format!("\"{MASKED}\"")
                         }
-                    };
-                    let inner = match (container, in_json) {
-                        (Container::List, _) => {
-                            let items: Vec<String> = items.iter().map(quote).collect();
-
-                            format!("[{}]", items.join(if in_json { "," } else { ", " }))
-                        }
-                        (Container::Some, true) => format!("{{\"a\":{}}}", quote(&items[0])),
-                        (Container::Some, false) => format!("Some({})", quote(&items[0])),
-                        (Container::Wrapper, true) => format!(
-                            "{{\"inner\":{},\"n\":{}}}",
-                            quote(&items[0]),
-                            quote(&items[items.len() - 1])
-                        ),
-                        (Container::Wrapper, false) => {
-                            format!("Secret {{ inner: {} }}", quote(&items[0]))
-                        }
+                        _ => MASKED.to_owned(),
                     };
 
                     return match format {
                         Format::Json => format!("{}:{inner}", json(name)),
                         Format::Headers => format!("{name:?}: {inner}"),
+                        Format::Logfmt => format!("{name}={inner}"),
                         _ => format!("{name}: {inner}"),
                     };
                 }
@@ -2552,7 +2822,7 @@ mod tests {
                 Value::Secret(text, _) | Value::Plain(text) => (text.clone(), text.clone()),
                 Value::Shown(shown, secret) => (shown.clone(), secret.clone()),
                 Value::Text(inner, inner_format) => {
-                    let text = render(inner, *inner_format);
+                    let text = render(inner, *inner_format, false);
 
                     (text.clone(), text)
                 }
@@ -2602,9 +2872,13 @@ mod tests {
         let mut ids = 0;
         let format = FORMATS[rng.below(FORMATS.len())];
         let record = record(rng, &mut ids, 0, format);
-        let (raw, expected) = (render(&record, format), render(&masked(&record), format));
+        let wrapped = format == Format::Json || rng.chance(50);
+        let (raw, expected) = (
+            render(&record, format, !wrapped),
+            render(&masked(&record), format, !wrapped),
+        );
 
-        if format == Format::Json || rng.chance(50) {
+        if wrapped {
             (json_line(&raw), json_line(&expected))
         } else {
             (raw, expected)
@@ -2687,6 +2961,12 @@ mod tests {
             "`",
             "Secret { ",
             "None",
+            "<",
+            ">",
+            "r#",
+            "b",
+            "&",
+            "':'",
         ];
 
         (0..rng.below(40)).map(|_| rng.pick(PIECES)).collect()
@@ -2736,9 +3016,15 @@ mod tests {
         for _ in 0..cases() {
             let text = pieces(&mut rng);
             let scrubbed = scrubbed(&text, &[]);
+            // A container that is a member of a JSON line shows as `"REDACTED"`: those quotes are the mask's.
+            let kept = if is_json(text.as_bytes()) {
+                scrubbed.replace("\"REDACTED\"", MASKED)
+            } else {
+                scrubbed.to_string()
+            };
 
             assert!(
-                subsequence(&delimiters(&scrubbed), &delimiters(&text)),
+                subsequence(&delimiters(&kept), &delimiters(&text)),
                 "{text:?} -> {scrubbed:?}"
             );
             assert_eq!(ansi(&scrubbed), ansi(&text), "{text:?} -> {scrubbed:?}");

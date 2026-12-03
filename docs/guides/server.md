@@ -663,14 +663,15 @@ tracing_subscriber::fmt()
 - The fmt layer writes each event in one write, and `Scrubbed` scrubs it whole: the event's fields, its message and
   the fields of its spans. That holds in every format: full, compact, pretty and JSON, with ANSI colours or not.
 - The writer replaces the bytes of each secret with `REDACTED` where they are, and writes every other byte as it is.
-  A mask never covers a quote, a backtick, a backslash or a control byte, ESC and the line's end included, except the
-  escapes inside a quoted value, which it masks whole. So a JSON line still parses, and an ANSI line keeps its codes.
+  A mask never covers a quote, a backtick, a backslash or a control byte, ESC and the line's end included, except
+  inside a value it masks whole: the escapes of a quoted value, a container. So a JSON line still parses, and an ANSI
+  line keeps its codes.
   Bytes that are not UTF-8 pass through.
 - The userinfo of each URL, of any scheme, is masked, and its host stays:
   `postgres://app:hunter2@db:5432/notes` shows as `postgres://REDACTED:REDACTED@db:5432/notes`.
 - The value of a sensitive name is masked wherever it is written: in a URL's query or fragment, a hash route
   included (`#/callback?access_token=REDACTED&state=s1`), in logfmt (`token=REDACTED`), in a JSON member
-  (`"password":"REDACTED"`) and in a `Debug` (`password: Some("REDACTED")`). Every other pair stays:
+  (`"password":"REDACTED"`) and in a `Debug` (`password: "REDACTED"`). Every other pair stays:
   `?city=paris&api_key=REDACTED`. The names are compared in any case. They are `access_token`, `api_key`,
   `api-key`, `apikey`, `auth`, `authorization`, `awsaccesskeyid`, `client_secret`, `cookie`, `id_token`, `key`,
   `passwd`, `password`, `proxy-authorization`, `pwd`, `refresh_token`, `secret`, `set-cookie`, `sig`, `signature`,
@@ -679,7 +680,8 @@ tracing_subscriber::fmt()
 - A name is parts of letters, digits, `_` and `-`, joined by `.` or `::` or in `[...]`, with blanks before its `=` or
   `:`. It is sensitive when it is listed, or when its last part is, the indices of an array aside:
   `db.password=REDACTED`, `?user[password][0]=REDACTED`, and `password = "REDACTED"` as TOML writes it. The app's own
-  keys may be compound too: `user.pin`, `filter[token]`.
+  keys may be compound too: `user.pin`, `filter[token]`. A key also matches a name that ends with it after a `.`, a
+  `::` or a `[`: `user.pin` masks `a.user.pin`.
 - `key`, `auth` and `sig` also name fields that are no secret, such as `key=user:42`. They are masked only in a query
   or a fragment. A member of a JSON line whose value is not a string, `"token":12345`, is kept.
 - After an `authorization` or a `proxy-authorization` name, a scheme of IANA's registry stays with its blanks, such as
@@ -696,12 +698,17 @@ tracing_subscriber::fmt()
   read as one. A value in quotes is masked whole, up to its own closing quote, its blanks and its escapes with it:
   `password: "correct horse battery staple"` shows as `password: "REDACTED"`, `{"password":"ab\"cd"}` as
   `{"password":"REDACTED"}`, `password='ab\'cd'` as `password='REDACTED'`, and a backtick value as
-  ``password=`REDACTED` ``. A quote that closes the string the name is in opens no value:
+  ``password=`REDACTED` ``. A quote after a letter, `b"REDACTED"`, after a raw string's `r#`, `r#"REDACTED"#`, or
+  after a `&`, `&"REDACTED"`, opens the value as it would alone. A quote that closes the string the name is in opens
+  no value:
   `detail="expected password: " user=ana` and `Foo { hint: "password:", user: "ana" }` stay as they are, while
   `he said "hi password="!Secret1"` shows as `he said "hi password="REDACTED"`.
-- A value that is a list, an object or a wrapper has every string in it masked but its keys, and every word but its
-  names and types: `{"password":["REDACTED","REDACTED"]}`, `secret: [REDACTED, REDACTED]`,
-  `password: Secret { inner: "REDACTED" }`, `token: Some(REDACTED)`.
+- A value that is a container is masked whole, up to the bracket that closes its first: a list, an object, a tuple,
+  `<...>`, or a wrapper such as `Some(...)` or `Secret { ... }`. `password: Secret { inner: "x", n: 1 }` shows as
+  `password: REDACTED`. A bracket in a string of the container, in `"`, `'` or a backtick, does not count, and a
+  container that never closes is masked up to the end of the string it is in. As a member of a JSON line, it shows
+  as a string, so that the line still parses: `{"password":["a","b"]}` shows as `{"password":"REDACTED"}`. Debug's
+  `None` stays.
 - Any other value is masked at least up to a quote, a backslash, a space, a control byte, or one of
   `' & # ; , < > ) ] } |`, so that the writer never eats the field after it. A credential with no scheme is masked
   whole, `authorization=REDACTED` for a JWT, and so is a cookie, its pairs joined by `;`.
@@ -715,6 +722,8 @@ In these cases, part of a secret reaches the log.
 - A value that is not quoted shows its part after a byte that ends it: `password=ab,cd` shows as
   `password=REDACTED,cd`.
 - A member of a JSON line whose value is a number is kept: `"token":12345`.
+- A quoted value ends at its first closing quote, a word after it or not: `password: "a"b c"` shows as
+  `password: "REDACTED"b c"`.
 
 In these, the writer masks text that is no secret:
 
@@ -728,7 +737,9 @@ In these, the writer masks text that is no secret:
   shows as `authorization: Digest REDACTED`;
 - after a name, a quoted text that begins with a blank, when a later quote is followed by a blank:
   `Foo { a: "token: ", b: 1, c: " d" }` shows as `Foo { a: "token: "REDACTED" d" }`;
-- the attributes of a quoted `set-cookie`.
+- the attributes of a quoted `set-cookie`;
+- a container that never closes, up to the end of the string it is in: an apostrophe in it, `password: [it's]`,
+  opens a string that its `]` is part of.
 
 The app keeps the headers it logs out of these cases when it marks them sensitive with `HeaderValue::set_sensitive`,
 so that their `Debug` shows `Sensitive`. quoll's client marks the ones it adds.

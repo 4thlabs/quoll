@@ -47,8 +47,8 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.13.0" }
   `with_keys` takes `user.pin` ([#162](https://github.com/4thlabs/quoll/issues/162)).
 - **`Scrubbed` masks credential headers**: `authorization: Basic REDACTED`, `authorization: REDACTED` for an unknown
   scheme, `x-api-key`, `cookie`, `set-cookie` ([#162](https://github.com/4thlabs/quoll/issues/162)).
-- **`Scrubbed` masks the secrets in a list, an object or a wrapper**: `{"password":["REDACTED"]}`,
-  `Secret { inner: "REDACTED" }`, `Some(REDACTED)`, and backtick values ([#162](https://github.com/4thlabs/quoll/issues/162)).
+- **`Scrubbed` masks a sensitive list, object or wrapper whole**: `password: REDACTED` for `Some(..)`, `[..]` or
+  `Secret { .. }`, `"REDACTED"` in a JSON line, and backtick values ([#162](https://github.com/4thlabs/quoll/issues/162)).
 
 ## [0.13.0] - 2026-12-03
 
