@@ -63,7 +63,9 @@ cargo quoll dev                                                    # the notes s
 - `quoll-macros/`: the proc macro behind `quoll::api!`. `quoll` re-exports it, and users never name it.
 - `quoll-cache/`: values kept in memory, `Cache` and its builder, with no dependency on `quoll`. Users depend on it
   from git, at the same tag as `quoll`. `quoll`'s feature `server` depends on it, for `From<quoll_cache::Error>`. Its
-  spec is `docs/cache.md`, whose Rust blocks the guides' crate runs.
+  spec is `docs/cache.md`, whose Rust blocks the guides' crate runs. Its section "The model" gives a key's state, one
+  table of rows and what always holds, and `tests/model.rs` checks the cache against a reference model of it, on
+  random sequences: a change of behaviour is a row of the table and an arm of that model, and each test names its row.
 - `quoll-redact/`: `Scrubbed`, an `io::Write` wrapper that scrubs each write. It masks URL userinfo, the values of
   sensitive names and `Bearer` tokens as `REDACTED` in place, and keeps every other byte. `quoll` re-exports it as
   `quoll::log::Scrubbed`, which the guides and the examples give their `tracing` subscriber. It has no feature and no

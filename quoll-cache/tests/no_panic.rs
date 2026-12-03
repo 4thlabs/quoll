@@ -97,6 +97,7 @@ fn counting(policy: impl Expiry<u32> + Send + Sync + 'static) -> (Arc<AtomicU32>
     (loads, cache)
 }
 
+// Model: row 19, `max_capacity(0)`.
 #[test]
 fn a_cache_of_no_key_keeps_nothing_and_shares_the_load_in_flight() {
     let loads = Arc::new(AtomicU32::new(0));
@@ -120,6 +121,7 @@ fn a_cache_of_no_key_keeps_nothing_and_shares_the_load_in_flight() {
     assert_eq!(panics_here(), [] as [String; 0]);
 }
 
+// Model: Warm.
 #[test]
 fn warm_on_a_fresh_of_zero_read_from_config_is_not_warm() {
     let seconds = std::hint::black_box(0);
@@ -144,6 +146,7 @@ impl Expiry<u32> for FromConfig {
     }
 }
 
+// Model: Warm, row 4.
 #[test]
 fn an_expiry_that_gives_a_warm_fresh_of_zero_loads_at_each_read() {
     let (loads, value) = counting(FromConfig(0));
@@ -157,6 +160,7 @@ fn an_expiry_that_gives_a_warm_fresh_of_zero_loads_at_each_read() {
     assert_eq!(panics_here(), [] as [String; 0]);
 }
 
+// Model: Never, row 8.
 #[test]
 fn a_window_that_ends_at_the_end_of_the_clock_never_loads() {
     let (loads, value) = counting(Policy::fresh(Duration::MAX));
@@ -179,6 +183,7 @@ impl Expiry<u32> for Warm {
     }
 }
 
+// Model: Never, Reload time.
 #[test]
 fn a_warm_reload_due_at_the_end_of_the_clock_never_starts() {
     let runtime = paused();
@@ -208,6 +213,7 @@ async fn pass(years: u32) {
     }
 }
 
+// Model: Never, rows 7 and 8.
 #[test]
 fn a_window_of_a_hundred_years_never_ends_and_one_of_ninety_nine_does() {
     let (loads, value) = counting(Policy::fresh(Duration::MAX));
@@ -250,6 +256,7 @@ fn around_a_century() -> (Duration, Duration) {
     (Duration::from_nanos(low), Duration::from_nanos(high))
 }
 
+// Model: Never, Reload time.
 #[test]
 fn a_warm_reload_that_waits_just_under_a_century_starts_and_one_that_waits_a_century_never_does() {
     let (under, at) = around_a_century();
@@ -295,6 +302,7 @@ fn ready(policy: Policy, fails: bool) -> (Arc<AtomicU32>, Cache<u32>) {
     (loads, cache)
 }
 
+// Model: Reload time.
 #[test]
 fn a_warm_reload_of_a_tiny_fresh_comes_ten_times_a_second_after_a_success_and_after_a_failure() {
     let tiny = Policy::fresh(Duration::from_nanos(1)).warm();
@@ -315,6 +323,7 @@ fn a_warm_reload_of_a_tiny_fresh_comes_ten_times_a_second_after_a_success_and_af
     }
 }
 
+// Model: Reload time.
 #[test]
 fn a_warm_reload_of_a_tiny_fresh_leaves_a_runtime_of_one_thread_running() {
     let fired = alone(|| {
@@ -335,6 +344,7 @@ fn a_warm_reload_of_a_tiny_fresh_leaves_a_runtime_of_one_thread_running() {
     );
 }
 
+// Model: Reload time.
 #[test]
 fn a_warm_reload_of_a_fresh_of_a_second_still_comes_at_nine_tenths() {
     let (loads, value) = ready(Policy::fresh(SECOND).warm(), false);
@@ -349,6 +359,7 @@ fn a_warm_reload_of_a_fresh_of_a_second_still_comes_at_nine_tenths() {
     });
 }
 
+// Model: row 19, holds 2.
 #[test]
 fn a_cache_of_no_key_answers_a_burst_of_new_keys_that_all_load() {
     let loads = Arc::new(AtomicU32::new(0));

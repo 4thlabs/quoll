@@ -9,6 +9,7 @@ use quoll_cache::Cache;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
+// Model: rule F, holds 3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_values_told_follow_the_loads_and_end_on_the_value_kept() {
     let version = Arc::new(AtomicU64::new(0));

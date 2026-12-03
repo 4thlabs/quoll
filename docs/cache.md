@@ -1,7 +1,7 @@
 # Caching
 
 > [!NOTE]
-> **Validated** by the maintainer on 2026-12-02.
+> **Validated** by the maintainer on 2026-12-03.
 
 **`quoll-cache`** keeps values on the server: any async call of the app, kept in a `Cache` field of its state. A value
 is loaded once, read by many, and kept by time, by event, or by both. It is a crate of its own, in this repository,
@@ -99,37 +99,136 @@ async fn main() -> Result<(), quoll_cache::Error> {
 }
 ```
 
+## The model
+
+A cache is a set of keys. A key's state is in five parts, and one table says what each call and each event does to
+them. The sections after this one give examples of that table, and name its rows. quoll-cache's test
+`tests/model.rs` checks the cache against this model after each step of random sequences of calls and events.
+
+### A key's state
+
+| Part | What it holds |
+| --- | --- |
+| **Value** | none, or the value **kept**: the value, when its load ended, and its policy. It may be **failing**: the last load after it failed. The key then holds that load's error, and the **wait** before a load with no reader. |
+| **Load** | **idle**, **running**, or **asked**. An asked load starts as soon as the key is idle. Each running or asked load has its readers. An **orphan** is the load of a value that was invalidated while it ran. It still counts as the key's load. |
+| **Window** | none, or the end of a `refresh_after` window. |
+| **Followers** | the `Changes` alive, each with what it gave last. |
+| **Worker** | none, or the one task that runs the key's loads, on the runtime of the call that started it. |
+
+A key with nothing in any part is **absent**: the cache holds no entry for it.
+
+### Defined once
+
+- **Age**: the time since the value's load ended. The value is **fresh** while its age is under `fresh`. It is
+  **stale** while its age is under `fresh + stale`, and **expired** after that. With a `fresh` of zero and no
+  `stale`, the value is expired at once. With `Duration::MAX`, it never expires. Without `expire_after`, the policy
+  is `fresh(Duration::MAX)`.
+- **Usable**: fresh or stale. A reader gets a usable value at once.
+- **Kept**: a load that succeeds keeps its value, and the value before it goes. A value expired at once is kept as any
+  expired value is.
+- **Wait**: the first failure in a row waits `retry`. Each failure after it doubles the wait, up to `fresh` or up to
+  `retry`, whichever is longer.
+- **Warm**: a value whose policy is `warm()`, or whose key has a follower, unless its `fresh` is zero.
+- **Reload time**: a warm value reloads when its last load ended, plus a delay. That delay is 9/10 of `fresh`, or the
+  wait when the value is failing. It is never under 100 ms.
+- **Due**: when the key's work starts with no reader. An asked load is due now. Otherwise the key is due at the end of
+  its window or at its reload time, whichever comes first. With neither, it has no due time.
+- **Never**: a time 100 years away or more is no time at all. Such a window, reload or wait never comes.
+- **Evictable**: the key has no running load, no orphan, and no asked load whose worker exists.
+- **A call of the key**: every method of the cache that names the key, and each `next()` of its `Changes`. A call
+  made from a runtime gives the key a worker there, when the key is due and has none. A call made off a runtime
+  leaves the work in the key until its next call.
+
+### What each call and each event does
+
+| # | Call or event | From | The key becomes | Who is told | What loads |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `get` | fresh | as it was | the reader: the value | nothing |
+| 2 | `get` | stale | as it was | the reader: the value | an asked load, if none runs and the value is not failing or its wait is over |
+| 3 | `get` | no usable value, a load running | the reader joins that load | the reader, when it ends | nothing more |
+| 4 | `get` | no usable value, idle, on a runtime or with a worker | a load asked, with the reader | the reader, when it ends | the asked load |
+| 5 | `get` | no usable value, idle, off a runtime, no worker | as it was, with no entry made | the reader: an `Error`, "no runtime" | nothing |
+| 6 | `refresh` | any | a load asked, with the awaiter | the awaiter, when that load ends | one load, once the running one ends |
+| 7 | `refresh_after(w)` | any, `w` under 100 years | the window ends at its current end, or at `now + w` if there is none | nobody | one load, at the window's end |
+| 8 | `refresh_after(w)` | `w` of 100 years or more | as it was, with no entry made | nobody | nothing |
+| 9 | `changes` | any | one more follower | its first `next()`: the error if the value is failing, else the value kept, else nothing yet | while followed, warm reloads (see Warm) |
+| 10 | `next()` | any | as it was: a call of the key | the follower: the next state it did not give (rule F) | nothing more |
+| 11 | a `Changes` dropped | the last follower | no followers, and absent if nothing is left | nobody | the reloads its following made stop |
+| 12 | `invalidate`, a tag, a predicate | any | absent, but the asked load and the worker stay, with the running load as an orphan | the followers: `None`; the readers of the orphan: its outcome | the asked load, once the orphan ends |
+| 13 | the last `Cache` dropped | any | absent | the followers: `None`; the readers of an asked load: an `Error`, "dropped" | the running loads end, for their readers |
+| 14 | the key is due | a worker, idle | the load runs: the asked one, else the window's, else the warm reload; a window that has ended joins the asked load | nobody | that load |
+| 15 | a load ends with a value | its key's load | the value kept (see Kept), not failing, its last load ended now; then row 19 | its readers: the value; the followers: rule F | what is due next |
+| 16 | a load fails or panics | its key's load, a value kept | failing, with its error and the next wait; its last load ended now; then row 19 | its readers: the error; with no reader, a `WARN` whose `retry_in` is the time until due; the followers: rule F | what is due next |
+| 17 | a load fails or panics | its key's load, no value | as it was, with no wait; its last load ended now; then row 19 | its readers: the error; with no reader, the same `WARN` | what is due next |
+| 18 | a load ends | an orphan | as it was; then row 19 | its readers: its outcome | the asked load |
+| 19 | a new key, or the end of a load, past the capacity | the oldest evictable key, but the key just made | absent | its followers: `None`; the readers of its asked load: an `Error`, "dropped" | nothing |
+| 20 | the worker's runtime stops | a worker | no worker, and no load running or asked; the value, the window, the wait and the followers stay; then row 19 | the readers of those loads: an `Error`, "dropped" | the key's next call, or a follower waiting in `next()`, starts a worker |
+| 21 | the key is not due | a worker, idle | no worker, and absent if nothing is left | nobody | nothing |
+
+**Rule F** says what a follower is told. The state a follower sees is the value kept, and whether it is failing. A
+follower that waits in `next()` is told the state as soon as it changes, and only the latest state:
+
+- if the value is failing and the follower did not give that failure, it gets `Err` with the error;
+- otherwise, if a value is kept, the follower gets `Ok` with it when it gave nothing yet, gave a failure, or gave
+  another value that differs by `PartialEq`;
+- once its key is absent, it gets `None`, even if it never read the state before.
+
+### What always holds
+
+1. **One load per key.** A key runs one load at a time, its orphan included.
+2. **A reader gets an answer.** A reader waits for one load, the running one or the asked one. It gets that load's
+   outcome, or an `Error`, "dropped", when the load ends before it starts. A reader waits longer only for a load that
+   stalls, or for one asked with no runtime to run it.
+3. **A follower is told the latest state.** Once it waits, a follower has been told the latest state.
+4. **No user code under the lock**, but a key's `Eq`, which runs before any change. The cache catches a panic in the
+   user's code it calls, and the panic changes nothing but the answer of the call that ran it. It never catches a
+   `Drop` (see [Errors and panics](#errors-and-panics)).
+5. **A key has a task only while it has work.** A key has a worker exactly while a load runs or something is due,
+   and a call from a runtime started that worker.
+6. **A key has an entry only while it holds something.**
+7. **The capacity.** A cache holds no more keys than its capacity, but for the keys whose load runs or is about to
+   start, and the key just made.
+8. **No load comes from elsewhere.** Every load comes from a row: a read with no usable value, a stale read, a
+   refresh, a window, or a warm reload.
+
+### Odd inputs
+
+| Input | Where the model takes it |
+| --- | --- |
+| a `fresh` of zero, no `stale` | expired at once (Age), and kept as any value is (Kept): a read loads again (row 4), and the readers of one load share it (row 3) |
+| a `fresh` of zero with `warm()` | not warm (Warm): `Policy::fresh(Duration::ZERO).warm()` is `Policy::fresh(Duration::ZERO)` |
+| a tiny `fresh` with `warm()` | the reload time is never under 100 ms after the last load (Reload time): a value fresh for less than about 112 ms is expired for a while before its reload, and a read then waits for a load |
+| `stale(Duration::MAX)`, or no `expire_after` | never expired (Age) |
+| a window, a reload or a wait of 100 years or more | Never: row 8, and no due time |
+| `retry(Duration::ZERO)` | a wait of zero: a stale read reloads at once (row 2), and a warm reload waits the 100 ms of Reload time |
+| a `retry` above `fresh` | the wait is never under `retry` (Wait) |
+| `max_capacity(0)` | each key is evicted as its load ends (row 19): its readers share that load, and its followers get `None`; each `build` logs it at `WARN` |
+| a call off a runtime | A call of the key: rows 4 to 7 |
+| an undriven `current_thread` runtime | its worker does not run: the key's loads stall (holds 2) |
+| a runtime that stops | row 20 |
+| a load, an `Expiry` or a key's `Clone` that panics | rows 16 and 17: the `Error`'s `is_panic()` is true |
+| a key's `Hash` or `Eq` that panics | the call panics before any change (holds 4) |
+| a `PartialEq` or a `Display` that panics | caught and logged at `WARN`; a `PartialEq` that panics counts as a change |
+| a value's `Clone` that panics | the reader that clones it panics, alone |
+| a `Drop` that panics | not caught: it panics where the last handle of what it drops goes |
+
+Outside the model, and documented as limits: a runtime without timers panics the worker of a key that sleeps, and a
+key's `Eq` that calls its own cache takes the cache's lock again.
+
 ## The policy
 
-A `Policy` says how long a value is used once it is loaded.
+A `Policy` says how long a value is used once it is loaded, and whether it is reloaded with no reader. Its Age,
+Reload time and Wait are defined in [the model](#the-model).
 
 - **`fresh(d)`**: for `d` after its load ends, a read gets the value as it is.
-- **`.stale(s)`**: for `s` after that, a read still gets it at once, and starts a reload in the background, unless
-  the last load failed less than its wait ago (see [Errors and panics](#errors-and-panics)). Past both, the value is
-  expired: a read waits for a new load. `stale` is zero by default. `Duration::MAX` keeps the value for ever.
+- **`.stale(s)`**: for `s` after that, a read still gets it at once, and starts a reload in the background (row 2).
+  Past both, the value is expired: a read waits for a new load. `stale` is zero by default.
 - **`.warm()`**: the value is reloaded with no reader at 9/10 of `fresh` after each load ends, from its first load on.
   The last tenth of `fresh` is the reload's budget: a reload that ends within it leaves no reader waiting, with or
   without a `stale`. A value fresh for a minute, whose load takes a second, starts its reload 54 s after each load
-  ends, and no read waits. A reload never starts sooner than 100 ms after the load before it ends, after a success
-  as after a failure, so that a tiny `fresh` does not reload in a loop: 10 times a second at most. A value fresh for
-  less than about 112 ms is then expired for a while before its reload, and a read in that time waits for a load.
-  A value that is not warm is reloaded so too while a `Changes` follows it (see [Changes](#changes)).
-- **`.retry(first)`**: after a failed load, the next load with no reader waits `first`, doubled at each failure in a
-  row, up to `fresh`, or `first` when `fresh` is shorter. A warm reload also waits 100 ms at least. 2 s by default (see
-  [Errors and panics](#errors-and-panics)).
-  Changed on 2026-12-02: the wait stopped at `fresh` even below `first`, which made a `fresh` of zero load at every
-  read and cut a `first` above `fresh`.
-- A `fresh` of zero keeps nothing: only the readers that come during a load share it. A value usable for no time,
-  `fresh` of zero and no `stale`, is not kept, and replaces the value kept before it. While a `Changes` follows its
-  key, it is kept for its followers until the last one is dropped, and a read still waits for a load (see
-  [Changes](#changes)). With a `stale`, it
-  is kept for its `stale`.
-- `warm()` on a `fresh` of zero changes nothing: such a value has no time to be reloaded ahead in.
-  `Policy::fresh(Duration::ZERO).warm()` is `Policy::fresh(Duration::ZERO)`, from a `const`, from config or from an
-  `Expiry`. Changed on 2026-12-02: it panicked, and did not compile in a `const`.
-- A wait of 100 years or more never ends: a `fresh` whose warm reload would come that late, a `refresh_after` window
-  or a wait after a failure. tokio's timer cannot hold a deadline near the end of its clock, and a century is past
-  any wait an app means.
+  ends, and no read waits. A value that is not warm is reloaded so too while a `Changes` follows it.
+- **`.retry(first)`**: after a failed load, the next load with no reader waits `first`, 2 s by default, then twice as
+  long at each failure in a row (see [Errors and panics](#errors-and-panics)).
 
 `expire_after` takes one `Policy` for every value of the cache. A builder without it keeps its values until they are
 invalidated or evicted.
@@ -195,31 +294,25 @@ fn main() {
 
 ## Reads
 
-- `get` gives the value: at once while it is fresh or stale, else once a load ends.
+- `get` gives the value: at once while it is usable, else once a load ends (rows 1 to 5).
 - A value has at most one load running. The readers that come during it wait for it, and share what it gives.
 - A load runs in a task of its own. A reader that leaves stops nothing: the load ends, and what it loads is kept.
 
 ### Runtimes
 
-- A key's work runs on the Tokio runtime of the call that gives it, or on the one its worker already runs on. In an
-  app with one runtime, every load runs on it. The cache keeps no runtime of its own.
-- From a thread with no runtime, enter one with `handle.enter()`, or the load waits in the cache for the key's next
-  call from a runtime.
-- There, a `get` that must start a load returns an `Error` that is not a panic: "a cached value must load within a
-  Tokio runtime, and none runs here". A `get` that joins a running load gets its value. Changed on 2026-12-02: it
-  panicked, as `tokio::spawn` does.
-- There, `refresh`, `refresh_after` and the invalidations never panic. Their load waits for the key's next call. A key
-  evicted meanwhile ends it, with an `Error` that is not a panic.
+- A key's work runs on the Tokio runtime of the call that gives it, or on the one its worker already runs on (a call
+  of the key, in [the model](#the-model)). In an app with one runtime, every load runs on it. The cache keeps no
+  runtime of its own.
+- From a thread with no runtime, enter one with `handle.enter()`. Otherwise a `get` that must start a load returns an
+  `Error` that is not a panic, "a cached value must load within a Tokio runtime, and none runs here" (row 5). The
+  other calls never panic there: their work waits for the key's next call.
+- A runtime that stops ends the loads of its workers (row 20). Their readers get an `Error` that is not a panic: "the
+  load of a cached value was dropped before it ended".
 - The runtime needs its timers: `enable_time` or `enable_all` on its builder, which `#[tokio::main]` and
   `#[tokio::test]` turn on. On a runtime without them, the worker of a warm key or of a window panics in tokio as it
   goes to sleep, and the read itself still returns. tokio gives no way to check it beforehand.
 - On a `current_thread` runtime, a load runs only while that runtime is driven, inside its `block_on`. A reader on
   another runtime waits for it. The cache cannot detect it, as tokio cannot.
-- A runtime that stops ends the load running on it and the refresh queued after it. Their readers get an `Error`
-  that is not a panic: "the load of a cached value was dropped before it ended". The value kept stays, and the window
-  and the warm reloads go on from the key's next call.
-- A `Changes`' `next()` is a call of its key. A `Changes` made on a thread with no runtime, or left on a runtime that
-  stopped, starts the key's warm reloads at its next `next()`, on the runtime that polls it.
 
 ```rust
 use quoll_cache::Cache;
@@ -246,15 +339,13 @@ fn main() {
 
 ## Events
 
-- **`refresh()`** says "this changed". A load starts now, or once the running one ends, as that one may have read
-  before the change. Readers get the kept value meanwhile.
+- **`refresh()`** says "this changed" (row 6). A load starts now, or once the running one ends, as that one may have
+  read before the change. Readers get the kept value meanwhile.
 - **Awaited**, the `Refresh` gives the value of a load that started after the call, or that load's error. Dropped,
   the load runs all the same.
 - The refreshes that come while a load runs share one load after it: a burst of events is one more load.
-- `refresh` of a key that is not kept loads it.
-- **`refresh_after(window)`** starts a load once `window` has passed. The `refresh_after` calls that come meanwhile
-  join it, so the events of a burst give one load. A `refresh` is not delayed by a window. A key invalidated during
-  the window is not loaded.
+- **`refresh_after(window)`** starts a load once `window` has passed (rows 7 and 14). The `refresh_after` calls that
+  come meanwhile join it, so the events of a burst give one load. A `refresh` is not delayed by a window.
 
 ```rust
 use std::sync::Arc;
@@ -305,28 +396,16 @@ async fn main() -> Result<(), quoll_cache::Error> {
 
 ## Changes
 
-- `changes()` follows a value. Its `next()` gives `Ok` with a value, or `Err` with the error of a load.
-- The first `next()` gives the state as it is: the value kept, or the error of the last load when it failed after it.
-  A key with no value kept tells nothing until a load keeps one.
-- Then `next()` gives each value a load keeps that differs from the one before it, by `PartialEq`, the first failure
-  of a row of failures, and the first success after it, even when its value is equal. The source down for 2 h gives
-  one `Err`, whatever the number of failed loads, and one `Ok` when it is back.
-- A failed load with no value kept tells nothing: its readers get its error.
-- It gives the latest state. A value or a failure that came and went while nothing waited is not seen: a failure
-  that ended before the next `next()` tells nothing.
-- A value past `fresh + stale` is still the value kept: a follower is told it first, then its reload.
-- `next()` gives `None` once the value is gone: the cache dropped, or the value invalidated or evicted. A followed key
-  is evicted as any other key is, and its followers end.
-- Each follower compares, in its own task, the value it is told with the one it gave last, by `PartialEq`: one
-  comparison per follower and per change, out of every lock. `PartialEq` is needed for `changes()` alone, and one
-  that panics counts as a change.
-- A value usable for no time, `fresh` of zero and no `stale`, is kept while a `Changes` follows its key, for its
-  followers: they are told it, and a read still waits for a load. It goes with the last of them.
-- A followed value is warm. While a `Changes` of a key lives, the key is reloaded as a warm value is, at 9/10 of
-  `fresh` after each load ends, and after a failure as `retry` says. Its followers share each load. Once the last one
-  is dropped, the key goes back to its policy at once, and a value that is not warm is no longer reloaded with no
-  reader. A warm value loads as it does with no follower. A `fresh` of zero is never reloaded so. Changed on
-  2026-12-02: a follower reloaded nothing, and `next()` gave `Option<V>`, with no state first and no failure.
+- `changes()` follows a value (row 9). Its `next()` gives `Ok` with a value, or `Err` with the error of a load, as
+  rule F says: the state as it is first, then each value that differs by `PartialEq`, the first failure of a row of
+  failures, and the first success after it, even when its value is equal. The source down for 2 h gives one `Err`,
+  whatever the number of failed loads, and one `Ok` when it is back.
+- It gives the latest state. A value or a failure that came and went while nothing waited is not seen.
+- `next()` gives `None` once the key is absent: the cache dropped, or the value invalidated or evicted.
+- A followed value is warm: while a `Changes` of a key lives, the key is reloaded as a warm value is, and its
+  followers share each load. Once the last one is dropped, the key goes back to its policy (row 11).
+- Each follower compares, in its own task, the value it is told with the one it gave last: one comparison per
+  follower and per change, out of every lock. `PartialEq` is needed for `changes()` alone.
 
 ```rust
 use quoll_cache::Cache;
@@ -351,11 +430,9 @@ fn main() {
 
 ## Invalidation
 
-- `invalidate()`, or `invalidate(&key)`, drops a value and its warm reloads. The next read waits for a new load.
-- A load running at an invalidation still answers its readers, and keeps nothing.
-- A refresh queued after that load still loads, as the first load of the key once invalidated, and its value is kept.
-  It starts once the running load ends, on the same runtime, even when the invalidation comes from a thread with no
-  runtime: a key has one load at a time, across an invalidation too.
+- `invalidate()`, or `invalidate(&key)`, makes the key absent (row 12). The next read waits for a new load.
+- A load running then still answers its readers, and keeps nothing (row 18). A refresh asked before the invalidation
+  still loads once that load ends, and its value is kept: a key has one load at a time.
 - `invalidate_entries_if(predicate)` invalidates each key for which `predicate` is true. `invalidate_all()`
   invalidates every key.
 
@@ -397,29 +474,19 @@ fn main() {
 
 ## Errors and panics
 
-- A load that fails gives its error to the readers that wait for it, as a `quoll_cache::Error`. Every reader of that
-  load gets a clone of it.
+- A load that fails gives its error to the readers that wait for it, as a `quoll_cache::Error` (rows 16 and 17).
+  Every reader of that load gets a clone of it.
 - The `Error` shows as the loader's error, keeps its `source()`, and gives it back by `downcast_ref::<E>()`.
-- Nothing is kept of a failed load. A read with no usable value loads again, and gets the error of its own load.
-- A reload that fails leaves the value it would have replaced, while that value is stale.
-- After a failed load, a load with no reader waits: 2 s, doubled at each failure in a row, up to `fresh`, or 2 s when
-  `fresh` is shorter. A stale read meanwhile gets the stale value and starts nothing. A warm reload starts at the end
-  of the wait, and never sooner than 100 ms after the failed load, as after a success. Against a source that fails at
-  once, a value read a thousand times a second is loaded 5 times in the first minute, then once per `fresh`. Fresh for
-  no time and stale for an hour, it is loaded 30 times a minute.
-- A read with no usable value, a `refresh`, awaited or not, and the end of a `refresh_after` window load at once,
-  whatever the wait. A success ends the wait, and so does an invalidation or an eviction. `changes()` tells the
-  first failure of a row, and the first success after it (see [Changes](#changes)).
-- `Policy::retry(first)` sets the first wait. A `first` above `fresh` is kept. `Duration::ZERO` tries again at the
-  next read, and a warm reload still waits 9/10 of `fresh`, and 100 ms at least, so that it never loops on a source
-  that fails.
-- A failure that no reader waits for is logged at `WARN`, through `tracing`, with its sources: a stale reload, a warm
-  one, or a refresh nobody awaits. The field `retry_in` gives when the cache loads the value again on its own: its
-  warm reload, the end of a `refresh_after` window, or a refresh asked while the load ran, which loads at once
-  (`retry_in=0ns`). A read with no usable value or a `refresh` may load it sooner. A value that is neither warm nor
-  followed is loaded again only by a read, and the field is left out: a stale read once the wait is over, any read
-  once the value is expired. Changed on 2026-12-02: the field gave the earliest stale read that could reload, which
-  no load followed when nothing read the value.
+- Nothing is kept of a failed load. A reload that fails leaves the value it would have replaced.
+- After a failed load, a load with no reader waits (the Wait of [the model](#the-model)). A stale read meanwhile gets
+  the stale value and starts nothing. A read with no usable value, a `refresh` and the end of a `refresh_after` window
+  load at once, whatever the wait. Against a source that fails at once, a value read a thousand times a second is
+  loaded 5 times in the first minute, then once per `fresh`. Fresh for no time and stale for an hour, it is loaded 30
+  times a minute.
+- A failure that no reader waits for is logged at `WARN`, through `tracing`, with its sources. The field `retry_in`
+  gives when the cache loads the value again on its own: its warm reload, the end of a `refresh_after` window, or a
+  refresh asked while the load ran, which loads at once (`retry_in=0ns`). It is left out when only a read loads the
+  value again.
 - The error each reader gets is the load's error, as the load returned it: its text, its sources and its `Debug`.
   `downcast_ref` gives it back by its type.
 - A secret written in it, a password in a DSN, a token in a URL's query, is kept out of the logs by the writer of the
@@ -427,20 +494,18 @@ fn main() {
   of each URL and the value of each sensitive name show as `REDACTED`
   ([Logs](guides/server.md#logs)). A key that quoll's `client::key` adds to a call's query is not in the error,
   unless a middleware after `key` wraps the error in a type of its own.
-- A load, or an `Expiry`, that panics gives each reader that waits for it an `Error` whose `is_panic()` is true. The
-  kept value stays, and the next read loads again.
-- A key's `Clone` runs only for its load: a panic in it is the load's, an `Error` whose `is_panic()` is true.
-- A key's `Hash` or `Eq` that panics reaches the call that runs it, and leaves the cache as it was. The cache hashes
-  a key once per call, and keeps its hash: its worker, an eviction and a table that grows never run them.
-- A key's `Eq` must not call the cache that holds it. It runs under the cache's lock, which such a call takes again:
-  std's `Mutex` may then deadlock or panic.
-- A panic in the `PartialEq` of a value, in the `Drop` of a key or of a value the cache replaces, invalidates or
-  evicts, including when its last handle is dropped, or in the `Display` of an error the cache logs, is caught and
-  logged at `WARN`. The key goes on loading, and the call that invalidated or evicted it returns.
-- The payload of each panic the cache catches is dropped, its `Drop` caught too. When that `Drop` panics, the second
-  payload is leaked, never dropped, so that nothing panics out of the catch. Only such a payload leaks.
-- Two panics at once abort the process, as everywhere in Rust: a value's `Clone` that panics in a read, then its
-  `Drop` as the read unwinds.
+- The cache catches the panics of the user's code it calls, each at one place it chooses:
+  - the load, the `Expiry` and the key's `Clone` for its load: the readers of that load get an `Error` whose
+    `is_panic()` is true, and the value kept stays;
+  - the value's `PartialEq` in a follower: logged at `WARN`, and counted as a change;
+  - the `Display` of an error the cache logs: logged at `WARN`.
+- The key's `Hash` and `Eq`, and the value's `Clone` in a read, panic in the call that runs them, and leave the cache
+  as it was. The cache hashes a key once per call, and keeps its hash: its worker, an eviction and a table that grows
+  never run them. A key's `Eq` must not call the cache that holds it. It runs under the cache's lock, which such a
+  call takes again: std's `Mutex` may then deadlock or panic.
+- The cache never catches a `Drop`: of a value, of a key, of a load's error, of the load, the `Expiry` and the source
+  it holds, or of a caught panic's payload. A `Drop` runs wherever the last handle of what it drops goes, out of the
+  cache's lock. A `Drop` that panics is the app's bug, as everywhere in Rust.
 - In a quoll handler, `?` turns an `Error` into a `quoll::Error`. The one the load gave, when it was one, keeps its
   status, its headers and its text.
 - Any other error, or a panic, is answered 502 with the status alone, as an internal error is:
@@ -469,19 +534,17 @@ async fn main() {
 ## Capacity
 
 - A cache holds 10 000 keys at most. `max_capacity(n)` sets another bound.
-- `max_capacity(0)` keeps no value for its reads: only the readers that come during a load share it, as with a
-  `fresh` of zero. Its followers are told each value all the same, as a value usable for no time is kept for them
-  (see [Changes](#changes)), until another key comes: that key evicts the followed one, and its followers end with
-  `None`. The `refresh_after` window of a key ends when another key comes too, as that key evicts it. Each `build`
-  of such a cache logs it at `WARN`: "max_capacity(0): this cache keeps nothing". Changed on 2026-12-02: it
-  panicked.
-- A new key past the bound evicts the key least recently read, with its value and its warm reloads.
+- A new key past the bound, and the end of each load past it, evict the key least recently read, with its value and
+  its warm reloads (row 19). A key whose load runs or is about to start is not evicted: the keys that load together
+  stay past the bound until their loads end.
+- `max_capacity(0)` keeps nothing: each key is evicted as its load ends. Its readers share that load, and its
+  followers end with `None`. Each `build` of such a cache logs it at `WARN`: "max_capacity(0): this cache keeps
+  nothing".
 - `changes(key)` and `refresh_after(key, window)` on a key with no entry yet make one, which counts toward the bound
-  as a read key does. Many such keys that are never read evict the values that are. An entry that `changes(key)`
-  made goes when its last `Changes` is dropped, if nothing else holds it.
+  as a read key does. Many such keys that are never read evict the values that are.
 - The bound counts keys, not bytes.
 - A key costs no task while it has nothing to do. A warm key, a followed one, or one that waits for its window, costs
-  one task, which sleeps. Once its last follower is dropped, a key that is neither warm nor waiting costs none.
+  one task, which sleeps.
 
 ## Tests
 

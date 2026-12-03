@@ -66,13 +66,12 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
         }
     }
 
-    /// Each cache holds `keys` keys at most. A new key past the bound evicts the key least recently read, with its
-    /// value and its warm reloads. The bound counts keys, not bytes.
+    /// Each cache holds `keys` keys at most, but for the keys whose load runs or is about to start. A new key past the
+    /// bound, and the end of each load past it, evict the keys least recently read, with their values and their warm
+    /// reloads (row 19 of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model)). The bound
+    /// counts keys, not bytes.
     ///
-    /// Zero keeps no value for the reads: only the readers that come during a load share it, as with a `fresh` of
-    /// zero. The followers of [`changes`](Cache::changes) are told each value all the same, as a value usable for no
-    /// time is kept for them, until another key comes: that key evicts the followed one, and its followers end. The
-    /// [`refresh_after`](Cache::refresh_after) window of a key ends when another key comes too, as that key evicts it.
+    /// Zero keeps nothing: each key is evicted as its load ends. Its readers share that load, and its followers end.
     /// Each [`build`](CacheBuilder::build) of such a cache logs it at `WARN`.
     #[must_use]
     pub fn max_capacity(&self, keys: usize) -> Self {
@@ -120,13 +119,13 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
             Box::pin(async move { loading.await.map_err(|error| Error::failed(error.into())) })
         });
         let expiry = Arc::clone(&self.expiry);
-        // A cache that holds no key keeps no value: the path of a value usable for no time.
-        let chooser: Chooser<K::Inner, V> = if self.capacity == 0 {
+        let chooser: Chooser<K::Inner, V> =
+            Arc::new(move |key, value| expiry.policy(K::as_outer(key), value));
+
+        // The bound evicts each key as its load ends.
+        if self.capacity == 0 {
             tracing::warn!("max_capacity(0): this cache keeps nothing");
-            Arc::new(|_, _| Policy::fresh(Duration::ZERO))
-        } else {
-            Arc::new(move |key, value| expiry.policy(K::as_outer(key), value))
-        };
+        }
         let cache = Cache {
             family: Family::new(chooser, loader, self.capacity),
         };

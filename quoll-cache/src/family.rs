@@ -20,7 +20,6 @@ use tokio::time::Instant;
 use crate::changes::Followed;
 use crate::keys::At;
 use crate::table::{Done, Entry, Found, Table, Touch, outcome};
-use crate::worker;
 use crate::{Changes, Error, Policy};
 
 /// The keys a cache holds when its builder gives no other bound.
@@ -45,7 +44,6 @@ pub(crate) struct WeakFamily<K, V> {
 pub(crate) struct Inner<K, V> {
     pub(crate) chooser: Chooser<K, V>,
     pub(crate) loader: Loader<K, V>,
-    capacity: usize,
     /// The hasher of the keys, run out of the lock: the table keeps each key's hash.
     hasher: RandomState,
     table: Mutex<Table<K, V>>,
@@ -61,9 +59,8 @@ where
             inner: Arc::new(Inner {
                 chooser,
                 loader,
-                capacity,
                 hasher: RandomState::new(),
-                table: Mutex::new(Table::new()),
+                table: Mutex::new(Table::new(capacity)),
             }),
         }
     }
@@ -114,7 +111,7 @@ where
         let follower = Follower {
             inner: Arc::downgrade(&self.inner),
             hash,
-            key: Some(key),
+            key,
         };
 
         Changes::new(told, Box::new(follower), V::eq)
@@ -144,8 +141,8 @@ where
                 .filter_map(|(hash, key)| table.find_same(*hash, key))
                 .collect()
         });
-        // The last `Arc` of a key removed meanwhile may be one of these.
-        worker::dropped((chosen, others));
+        // The last `Arc` of a key removed meanwhile may be one of these: dropped out of the lock.
+        drop((chosen, others));
     }
 
     pub(crate) fn downgrade(&self) -> WeakFamily<K, V> {
@@ -158,7 +155,7 @@ where
     /// key changes from outside its worker. `None` when the key has no entry and `touch` makes none.
     ///
     /// The user's code runs at the edges: the key's `Hash` before the lock, its `Eq` under it before any change, and
-    /// the `Drop` of what the change removed, and of the key when the table did not take it, after it.
+    /// the `Drop` of what the change removed, and of the key when the table did not take it, after it, uncaught.
     fn with_entry<R>(
         &self,
         key: K,
@@ -182,12 +179,12 @@ where
             let mut table = self.inner.lock();
 
             table
-                .entry(hash, &mut key, touch, self.inner.capacity, &mut dropped)
+                .entry(hash, &mut key, touch, &mut dropped)
                 .map(|at| (change(&mut table, at), table.settle(at, &self.inner)))
         };
 
-        // The key, when the table did not take it, with what the change removed.
-        worker::dropped((dropped, key));
+        // The key, when the table did not take it, with what the change removed, out of the lock.
+        drop((dropped, key));
 
         let (result, spawn) = settled?;
 
@@ -218,8 +215,8 @@ where
             }
         }
 
-        // What follows the changes of each key removed ends with its entry.
-        worker::dropped(dropped);
+        // What follows the changes of each key removed ends with its entry, out of the lock.
+        drop(dropped);
 
         for spawn in spawns {
             spawn.spawn();
@@ -232,8 +229,7 @@ where
 struct Follower<K, V> {
     inner: Weak<Inner<K, V>>,
     hash: u64,
-    /// Taken as the follower drops, where its `Drop`, the user's, is caught.
-    key: Option<Arc<K>>,
+    key: Arc<K>,
 }
 
 impl<K, V> Followed for Follower<K, V>
@@ -242,51 +238,33 @@ where
     V: Clone + Send + Sync + 'static,
 {
     fn call(&self) {
-        let (Some(inner), Some(key)) = (self.inner.upgrade(), &self.key) else {
+        let Some(inner) = self.inner.upgrade() else {
             return;
         };
         let spawn = {
             let mut table = inner.lock();
 
             table
-                .find_same(self.hash, key)
+                .find_same(self.hash, &self.key)
                 .and_then(|at| table.settle(at, &inner))
         };
 
         if let Some(spawn) = spawn {
             spawn.spawn();
         }
-
-        // The last cache dropped meanwhile leaves this `Arc` the last one: the user's loader, expiry and values are
-        // dropped with it, their `Drop` caught.
-        worker::dropped(inner);
     }
 }
 
 impl<K, V> Drop for Follower<K, V> {
     fn drop(&mut self) {
-        let Some(key) = self.key.take() else {
+        let Some(inner) = self.inner.upgrade() else {
             return;
         };
+        let mut removed = Vec::new();
+        let told = inner.lock().unfollow(self.hash, &self.key, &mut removed);
 
-        if let Some(inner) = self.inner.upgrade() {
-            let mut removed = Vec::new();
-            let taken = inner.lock().unfollow(self.hash, &key, &mut removed);
-
-            // Each part on its own, as two panics at once would abort. The last cache dropped meanwhile leaves this
-            // `Arc` the last one, dropped with its `Drop` caught.
-            if let Some((told, (kept, failure))) = taken {
-                worker::dropped(told);
-                worker::dropped(kept);
-                worker::dropped(failure);
-            }
-
-            worker::dropped(removed);
-            worker::dropped(inner);
-        }
-
-        // The last `Arc` of a key removed from its table may be this one.
-        worker::dropped(key);
+        // What the last follower took out of the entry, out of the lock.
+        drop((told, removed));
     }
 }
 

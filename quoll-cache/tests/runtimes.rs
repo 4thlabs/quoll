@@ -81,6 +81,7 @@ fn counting(policy: Policy, delay: Duration) -> (Arc<Loads>, Cache<u32>) {
     (loads, cache)
 }
 
+// Model: row 20.
 #[test]
 fn a_window_dropped_with_its_runtime_loads_at_the_next_call() {
     let (loads, value) = counting(Policy::fresh(600 * SECOND), Duration::ZERO);
@@ -99,6 +100,7 @@ fn a_window_dropped_with_its_runtime_loads_at_the_next_call() {
     assert_eq!(loads.ended(), 2);
 }
 
+// Model: row 20.
 #[test]
 fn a_warm_value_dropped_with_its_runtime_is_warm_again_from_its_next_call() {
     let (loads, value) = counting(Policy::fresh(10 * SECOND).warm(), Duration::ZERO);
@@ -117,6 +119,7 @@ fn a_warm_value_dropped_with_its_runtime_is_warm_again_from_its_next_call() {
     assert_eq!(loads.ended(), 4);
 }
 
+// Model: a call of the key, row 20.
 #[test]
 fn a_refresh_from_a_runtime_that_stops_leaves_the_warm_reloads_running() {
     let (loads, value) = counting(Policy::fresh(200 * MILLISECOND).warm(), 100 * MILLISECOND);
@@ -142,6 +145,7 @@ fn a_refresh_from_a_runtime_that_stops_leaves_the_warm_reloads_running() {
     assert!(reloaded.is_ok(), "warm still");
 }
 
+// Model: row 20.
 #[test]
 fn a_refresh_queued_on_a_sleeping_worker_ends_when_its_runtime_stops() {
     let (_, value) = counting(Policy::fresh(10 * SECOND).warm(), Duration::ZERO);
@@ -166,6 +170,7 @@ fn a_refresh_queued_on_a_sleeping_worker_ends_when_its_runtime_stops() {
     );
 }
 
+// Model: a call of the key, row 6.
 #[test]
 fn a_refresh_from_a_thread_with_no_runtime_runs_at_the_next_call_not_on_the_runtime_before() {
     let (loads, value) = counting(Policy::fresh(600 * SECOND), Duration::ZERO);
@@ -189,6 +194,7 @@ fn a_refresh_from_a_thread_with_no_runtime_runs_at_the_next_call_not_on_the_runt
     drop(before);
 }
 
+// Model: a call of the key, rows 4 and 6.
 #[test]
 fn a_read_on_a_driven_runtime_runs_the_load_a_thread_with_no_runtime_asked_for() {
     // Nothing is kept: each read loads.
@@ -220,6 +226,7 @@ impl fmt::Display for Garbled {
 
 impl std::error::Error for Garbled {}
 
+// Model: row 16, holds 4.
 #[test]
 fn a_display_that_panics_in_the_log_of_a_failure_leaves_the_worker_running() {
     let loads = Arc::new(Loads::default());
@@ -255,6 +262,7 @@ fn a_display_that_panics_in_the_log_of_a_failure_leaves_the_worker_running() {
     assert_eq!(queued.expect("it does not hang").ok(), Some(3));
 }
 
+// Model: row 12.
 #[test]
 fn an_invalidation_from_a_thread_with_no_runtime_keeps_the_queued_refresh() {
     let (loads, value) = counting(Policy::fresh(600 * SECOND), SECOND);
@@ -275,6 +283,7 @@ fn an_invalidation_from_a_thread_with_no_runtime_keeps_the_queued_refresh() {
     assert_eq!(loads.ended(), 2);
 }
 
+// Model: a call of the key, row 6.
 #[test]
 fn a_refresh_from_a_thread_that_enters_a_runtime_runs_on_it() {
     let (loads, value) = counting(Policy::fresh(600 * SECOND), Duration::ZERO);
@@ -296,6 +305,7 @@ fn a_refresh_from_a_thread_that_enters_a_runtime_runs_on_it() {
     assert_eq!(loads.ended(), 2);
 }
 
+// Model: a call of the key, row 6, holds 2.
 #[test]
 fn with_no_runtime_ever_a_refresh_waits_for_the_next_call() {
     let (loads, value) = counting(Policy::fresh(600 * SECOND), Duration::ZERO);
@@ -323,6 +333,7 @@ fn first_poll<T>(read: impl Future<Output = T>) -> Poll<T> {
 /// The message of a read that must load with no runtime.
 const NO_RUNTIME: &str = "a cached value must load within a Tokio runtime, and none runs here";
 
+// Model: row 5.
 #[test]
 fn a_read_that_must_load_with_no_runtime_ever_returns_an_error() {
     let (loads, value) = counting(Policy::fresh(600 * SECOND), Duration::ZERO);
@@ -340,6 +351,7 @@ fn a_read_that_must_load_with_no_runtime_ever_returns_an_error() {
     assert_eq!(loads.ended(), 1);
 }
 
+// Model: rows 6 and 20.
 #[test]
 fn a_refresh_from_a_thread_with_no_runtime_once_the_last_one_stopped_waits_for_the_next_call() {
     let (loads, value) = counting(Policy::fresh(600 * SECOND), Duration::ZERO);
@@ -364,6 +376,7 @@ fn a_refresh_from_a_thread_with_no_runtime_once_the_last_one_stopped_waits_for_t
     assert_eq!(loads.ended(), 2);
 }
 
+// Model: rows 5 and 20.
 #[test]
 fn a_read_that_must_load_from_a_thread_with_no_runtime_once_the_last_one_stopped_returns_an_error()
 {
@@ -379,6 +392,7 @@ fn a_read_that_must_load_from_a_thread_with_no_runtime_once_the_last_one_stopped
     assert_eq!(read.unwrap_err().to_string(), NO_RUNTIME);
 }
 
+// Model: row 5.
 #[test]
 fn a_read_that_must_load_from_a_thread_with_no_runtime_evicts_no_key() {
     let loads = Arc::new(AtomicUsize::new(0));
@@ -405,6 +419,7 @@ fn a_read_that_must_load_from_a_thread_with_no_runtime_evicts_no_key() {
     assert_eq!(loads.load(Ordering::SeqCst), 1, "1 is still kept");
 }
 
+// Model: row 19, holds 7.
 #[test]
 fn refreshes_that_wait_for_a_runtime_keep_the_cache_to_its_bound() {
     let keys: Cache<u32, u32> = Cache::builder()
@@ -427,6 +442,7 @@ fn refreshes_that_wait_for_a_runtime_keep_the_cache_to_its_bound() {
     });
 }
 
+// Model: row 20.
 #[test]
 fn a_runtime_that_stops_ends_its_loads_and_leaves_the_value_kept() {
     let (loads, value) = counting(Policy::fresh(SECOND).stale(Duration::MAX), 60 * SECOND);
@@ -450,6 +466,7 @@ fn a_runtime_that_stops_ends_its_loads_and_leaves_the_value_kept() {
     assert_eq!(loads.ended(), 1, "the loads that stopped gave nothing");
 }
 
+// Model: row 19, holds 1.
 #[test]
 fn no_two_loads_of_one_key_run_at_once_under_evictions() {
     let running: Arc<[AtomicUsize; 2]> = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
@@ -489,6 +506,7 @@ fn no_two_loads_of_one_key_run_at_once_under_evictions() {
     assert_eq!(most.load(Ordering::SeqCst), 1);
 }
 
+// Model: holds 5.
 #[tokio::test(start_paused = true)]
 async fn an_idle_key_has_no_task_and_a_warm_key_one() {
     let keyed = |policy: Policy| -> Cache<u32, u32> {

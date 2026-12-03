@@ -150,19 +150,6 @@ impl<K, T> Keys<K, T> {
         })
     }
 
-    /// Takes every key out, for the caller to drop one by one.
-    pub(crate) fn drain(&mut self) -> impl Iterator<Item = (Arc<K>, T)> + '_ {
-        self.index.clear();
-        self.free.clear();
-        self.newest = NONE;
-        self.oldest = NONE;
-        self.slots.drain(..).flatten().map(|slot| {
-            let slot = *slot;
-
-            (slot.key, slot.value)
-        })
-    }
-
     fn slot(&self, at: At) -> &Slot<K, T> {
         self.slots[at].as_ref().expect("a stored key")
     }
@@ -226,6 +213,7 @@ mod tests {
         keys.find(u64::from(id % 4), &Unhashed(id))
     }
 
+    // Model: row 19.
     #[test]
     fn a_touched_key_is_the_one_read_last() {
         let mut keys = keys(&[1, 2, 3]);
@@ -238,6 +226,7 @@ mod tests {
         assert_eq!(order(&keys), [2, 1, 3]);
     }
 
+    // Model: rows 12 and 19.
     #[test]
     fn a_key_removed_in_the_middle_leaves_its_room_to_the_next() {
         let mut keys = keys(&[1, 2, 3]);
@@ -255,19 +244,7 @@ mod tests {
         assert_eq!(keys.len(), 3);
     }
 
-    #[test]
-    fn a_drained_map_is_empty_and_takes_new_keys() {
-        let mut keys = keys(&[1, 2, 3]);
-        let mut drained: Vec<u32> = keys.drain().map(|(key, _)| key.0).collect();
-
-        drained.sort_unstable();
-        assert_eq!(drained, [1, 2, 3]);
-        assert_eq!(keys.len(), 0);
-        assert!(order(&keys).is_empty());
-        keys.insert(1, Arc::new(Unhashed(5)), 50);
-        assert_eq!(order(&keys), [5]);
-    }
-
+    // Model: holds 4.
     #[test]
     fn a_map_that_grows_finds_each_key_by_its_stored_hash() {
         let ids: Vec<u32> = (0..1000).collect();
@@ -283,6 +260,7 @@ mod tests {
         }
     }
 
+    // Model: holds 4.
     #[test]
     fn a_worker_finds_its_key_as_the_same_arc() {
         let mut keys = Keys::new();
@@ -300,6 +278,7 @@ mod tests {
 
     /// A map checked against a `HashMap` and a `VecDeque` of the keys, oldest first, over a seeded run of reads,
     /// writes, touches, removals and evictions.
+    // Model: row 19.
     #[test]
     fn a_map_does_what_a_map_and_a_queue_do() {
         let mut keys = Keys::new();
@@ -376,12 +355,14 @@ mod tests {
             assert_eq!(order, Vec::from(queue.clone()), "step {step}");
         }
 
-        let mut drained: Vec<(u32, u32)> =
-            keys.drain().map(|(key, value)| (key.0, value)).collect();
+        let mut held: Vec<(u32, u32)> = keys
+            .oldest_first()
+            .map(|at| (keys.key(at).1.0, *keys.get(at)))
+            .collect();
         let mut expected: Vec<(u32, u32)> = values.into_iter().collect();
 
-        drained.sort_unstable();
+        held.sort_unstable();
         expected.sort_unstable();
-        assert_eq!(drained, expected);
+        assert_eq!(held, expected);
     }
 }
