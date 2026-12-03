@@ -569,7 +569,7 @@ fn check_credentials<'a>(
 #[cfg(test)]
 mod tests {
     use super::keeps_media_type;
-    use crate::model::is_token;
+    use crate::model::{RESERVED_HEADERS, is_token};
 
     /// What quoll's grammar answers, a line per input, which `quoll::grammar`'s own test checks: the mirror gives the
     /// same answers.
@@ -635,8 +635,9 @@ mod tests {
     fn the_mirror_answers_as_quolls_grammar() {
         let media_types = answers("keeps_media_type");
         let tokens = answers("is_token");
+        let error_headers = answers("error header");
 
-        assert!(!media_types.is_empty() && !tokens.is_empty());
+        assert!(!media_types.is_empty() && !tokens.is_empty() && !error_headers.is_empty());
 
         for (strings, words) in media_types {
             let expected = words == ["true"];
@@ -649,6 +650,23 @@ mod tests {
         }
         for (strings, words) in tokens {
             assert_eq!(is_token(&strings[0]), words[0] == "true", "{strings:?}");
+        }
+
+        // A header that an error refuses, a hop-by-hop one or quoll's own, is one no argument takes: a refusal is
+        // its reason, the second string of its line, and a name that is no token is refused for that alone.
+        for (strings, _) in error_headers {
+            let [name, _reason] = &strings[..] else {
+                continue;
+            };
+
+            if is_token(name) {
+                assert!(
+                    RESERVED_HEADERS
+                        .iter()
+                        .any(|reserved| reserved.eq_ignore_ascii_case(name)),
+                    "{name}"
+                );
+            }
         }
     }
 

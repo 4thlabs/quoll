@@ -379,6 +379,24 @@ async fn a_router_nested_under_a_parameter_reads_its_own_parameters() {
 }
 
 #[tokio::test]
+async fn a_router_nested_under_a_parameter_of_the_same_name_reads_its_own() {
+    let nested = axum::Router::new().nest("/tenants/{id}", router());
+    let url = serve_router(nested).await.replace("/api", "/tenants/7/api");
+    let http = reqwest::Client::new();
+
+    let create = http
+        .post(format!("{url}/notes"))
+        .json(&json!({ "title": "Milk" }));
+    let (status, _, _) = answer(create).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // The note is the route's own `{id}`, 1, not the tenant's, 7, which comes first in the request's captures.
+    let (status, _, body) = answer(http.get(format!("{url}/notes/1"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["title"], "Milk");
+}
+
+#[tokio::test]
 async fn paths_that_part_after_a_parameter_may_name_it_otherwise() {
     let url = serve().await;
     let http = reqwest::Client::new();

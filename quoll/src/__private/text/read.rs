@@ -3,6 +3,7 @@
 //! the header is missing, and any other type is then an error of its own.
 
 use std::fmt;
+use std::num::{IntErrorKind, ParseIntError};
 use std::str::FromStr;
 
 use serde::de::value::StrDeserializer;
@@ -57,6 +58,25 @@ impl<'a> Text<'a> {
             .map_err(|_| TextError::Invalid(format!("expected {what}")))
     }
 
+    /// The text parsed as the integer `T`, named `what` in the error, or by its range, `min` to `max`, when the text is
+    /// an integer out of it.
+    fn parse_int<T: FromStr<Err = ParseIntError>>(
+        &self,
+        what: &str,
+        [min, max]: [&dyn fmt::Display; 2],
+    ) -> Result<T, TextError> {
+        self.text()?.parse().map_err(|error: ParseIntError| {
+            let expected = match error.kind() {
+                IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => {
+                    format!("an integer from {min} to {max}")
+                }
+                _ => what.to_owned(),
+            };
+
+            TextError::Invalid(format!("expected {expected}"))
+        })
+    }
+
     /// The error for a type that is not read from text: `Missing` when there is no text, as for any type.
     fn not_text<T>(&self, what: &str) -> Result<T, TextError> {
         self.text()?;
@@ -81,6 +101,17 @@ macro_rules! parse {
     };
 }
 
+/// Reads each listed method's integer with `FromStr`, then gives it to the visitor.
+macro_rules! parse_int {
+    ($($method:ident => $visit:ident: $ty:ty, $what:literal;)*) => {
+        $(
+            fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TextError> {
+                visitor.$visit(self.parse_int::<$ty>($what, [&<$ty>::MIN, &<$ty>::MAX])?)
+            }
+        )*
+    };
+}
+
 impl<'de> de::Deserializer<'de> for Text<'_> {
     type Error = TextError;
 
@@ -90,6 +121,12 @@ impl<'de> de::Deserializer<'de> for Text<'_> {
 
     parse! {
         deserialize_bool => visit_bool: bool, "`true` or `false`";
+        deserialize_f32 => visit_f32: f32, "a number";
+        deserialize_f64 => visit_f64: f64, "a number";
+        deserialize_char => visit_char: char, "one character";
+    }
+
+    parse_int! {
         deserialize_i8 => visit_i8: i8, "an integer";
         deserialize_i16 => visit_i16: i16, "an integer";
         deserialize_i32 => visit_i32: i32, "an integer";
@@ -100,9 +137,6 @@ impl<'de> de::Deserializer<'de> for Text<'_> {
         deserialize_u32 => visit_u32: u32, "an integer that is not negative";
         deserialize_u64 => visit_u64: u64, "an integer that is not negative";
         deserialize_u128 => visit_u128: u128, "an integer that is not negative";
-        deserialize_f32 => visit_f32: f32, "a number";
-        deserialize_f64 => visit_f64: f64, "a number";
-        deserialize_char => visit_char: char, "one character";
     }
 
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TextError> {
@@ -328,7 +362,19 @@ mod tests {
         assert_eq!(
             from_text::<u8>(Some("256")),
             Err(TextError::Invalid(
+                "expected an integer from 0 to 255".into()
+            ))
+        );
+        assert_eq!(
+            from_text::<u8>(Some("-1")),
+            Err(TextError::Invalid(
                 "expected an integer that is not negative".into()
+            ))
+        );
+        assert_eq!(
+            from_text::<i8>(Some("-129")),
+            Err(TextError::Invalid(
+                "expected an integer from -128 to 127".into()
             ))
         );
         assert_eq!(

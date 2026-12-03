@@ -128,9 +128,9 @@ pub(crate) struct BodyKind {
     pub(crate) schema: bool,
     /// Its media type, which a fixed `Content-Type` keeps: none for `Bytes`, which carry their own.
     pub(crate) media_type: Option<&'static str>,
-    /// The variant of `quoll::__private::server::Format` it is read in, when it may hold fixed fields,
-    /// `#[body(...)]`: its JSON and a form, which serde writes as a struct or a map; not text or bytes.
-    pub(crate) format: Option<&'static str>,
+    /// Whether it may hold fixed fields, `#[body(...)]`: its JSON and a form, which serde writes as a struct or a
+    /// map, but not text or bytes. The server tells its format from the route's `BodyInfo`.
+    pub(crate) holds_fields: bool,
 }
 
 impl BodyKind {
@@ -140,7 +140,7 @@ impl BodyKind {
         "Json",
         true,
         Some("application/json"),
-        Some("Json"),
+        true,
     );
     /// `Form<T>`: `application/x-www-form-urlencoded`.
     pub(crate) const FORM: Self = Self::fallible(
@@ -148,7 +148,7 @@ impl BodyKind {
         "Form",
         true,
         Some("application/x-www-form-urlencoded"),
-        Some("Form"),
+        true,
     );
     /// `Text`: `text/plain`, UTF-8, which is always written.
     pub(crate) const TEXT: Self = Self {
@@ -158,11 +158,11 @@ impl BodyKind {
         document: "Text",
         schema: false,
         media_type: Some("text/plain"),
-        format: None,
+        holds_fields: false,
     };
     /// `Bytes`: any content type but the three a browser sends to another site without asking.
     pub(crate) const BYTES: Self =
-        Self::fallible(["bytes", "bytes_ref"], "Bytes", false, None, None);
+        Self::fallible(["bytes", "bytes_ref"], "Bytes", false, None, false);
 
     /// A body whose writing may fail, written by the client's methods, from its value then from a borrow, as
     /// [`method`](Self::method) and [`borrowed`](Self::borrowed) say.
@@ -171,7 +171,7 @@ impl BodyKind {
         document: &'static str,
         schema: bool,
         media_type: Option<&'static str>,
-        format: Option<&'static str>,
+        holds_fields: bool,
     ) -> Self {
         Self {
             method,
@@ -180,7 +180,7 @@ impl BodyKind {
             document,
             schema,
             media_type,
-            format,
+            holds_fields,
         }
     }
 }

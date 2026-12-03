@@ -119,7 +119,7 @@ pub(crate) fn check_body(fields: &[BodyField], body: Option<BodyKind>) -> Result
             first.name.span(),
             "the route sends no body, to which `#[body(...)]` adds its field: give the route a body, or remove this attribute",
         )),
-        Some(kind) if kind.format.is_none() => Err(Error::new(
+        Some(kind) if !kind.holds_fields => Err(Error::new(
             first.name.span(),
             format!(
                 "a `{}` body is no struct or map, to which `#[body(...)]` adds its field: send a type of the application, as JSON or a `Form<T>`",
