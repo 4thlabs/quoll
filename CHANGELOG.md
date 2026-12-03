@@ -17,6 +17,11 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.13.0" }
 
 ## [Unreleased]
 
+### Added
+
+- **Many calls at once, in the client guide**: a `buffer_unordered` fan-out of calls that borrow their arguments,
+  `Send`, with the calls collected first ([#150](https://github.com/4thlabs/quoll/issues/150)).
+
 ## [0.13.0] - 2026-12-03
 
 ### Added

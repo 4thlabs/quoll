@@ -1,0 +1,12 @@
+error: implementation of `FnOnce` is not general enough
+  --> tests/compile_fail_client/fan_out_mapped_on_the_stream.rs:33:5
+   |
+33 |     tokio::spawn(async move { every_run(&api, &repositories).await });
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ implementation of `FnOnce` is not general enough
+   |
+   = note: closure with signature `fn(&'0 (String, String)) -> <impl Call<Vec<String>> as std::future::IntoFuture>::IntoFuture` must implement `FnOnce<(&'1 (String, String),)>`, for any two lifetimes `'0` and `'1`...
+   = note: ...but it actually implements `FnOnce<(&(String, String),)>`
+help: consider adding an explicit type annotation to the closure's argument
+   |
+26 |         .map(|(owner, name): &(String, String)| repos.runs(owner, name).into_future())
+   |                            +++++++++++++++++++
