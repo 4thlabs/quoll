@@ -136,8 +136,8 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
   expired value is, until the key is evicted. A cache of capacity zero keeps the values of the followed keys alone:
   its other loads answer their readers alone.
 - **Wait**: the first failure in a row waits `retry`. Each failure after it doubles the wait, up to `fresh` or up to
-  `retry`, whichever is longer. The policy is the value's, or with no value the one that the `Expiry` gives for
-  `None`.
+  `retry`, whichever is longer. The policy is the value's, or for a followed key with no value the one that the
+  `Expiry` gives for `None`. A key that nobody follows has no wait with no value: only a read loads it.
 - **Warm**: a value whose policy is `warm()`, or whose key has a follower, unless its `fresh` is zero. A followed key
   with no value is warm too.
 - **Reload time**: a warm value reloads when its last load ended, plus a delay. That delay is 9/10 of `fresh`, or the
@@ -165,15 +165,15 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | 6 | `refresh` | any | a load asked, with the awaiter | the awaiter, when that load ends | one load, once the running one ends |
 | 7 | `refresh_after(w)` | any, `w` under 100 years | the window ends at its current end, or at `now + w` if there is none | nobody | one load, at the window's end |
 | 8 | `refresh_after(w)` | `w` of 100 years or more | as it was, with no entry made | nobody | nothing |
-| 9 | `changes` | any | one more follower | its first `next()`: the error if the key is failing, else the value kept, else nothing yet | while followed, warm reloads (see Warm): with no value, a load at once |
+| 9 | `changes` | any, absent included | one more follower; a key made evicts nothing | its first `next()`: the error if the key is failing, else the value kept, else nothing yet | while followed, warm reloads (see Warm): with no value, a load at once |
 | 10 | `next()` | any | as it was: a call of the key | the follower: the next state it did not give (rule F) | nothing more |
-| 11 | a `Changes` dropped | the last follower | no followers, and absent if nothing is left; then row 19 | nobody | the reloads its following made stop |
-| 12 | `invalidate`, a tag, a predicate | any | no value, not failing, none of its loads ended, and no window; the asked load, the worker and the followers stay, with the running load as an orphan; absent if none of them is left | the followers: no value, which tells them nothing (rule F); the readers of the orphan: its outcome | once the orphan ends, the asked load, else the reload of a followed key (Reload time) |
+| 11 | a `Changes` dropped | the last follower | no followers, the key read last, with no value in a cache of capacity zero, and absent if nothing is left; then row 19; while the follower's thread unwinds, neither the value goes nor row 19 runs | nobody | the reloads its following made stop |
+| 12 | `invalidate`, a tag, a predicate | any | no value, not failing, none of its loads ended, and no window, but a followed key that is failing stays failing, with its wait and its last load ended; the asked load, the worker and the followers stay, with the running load as an orphan; absent if none of them is left | the followers: no value, which tells them nothing (rule F); the readers of the orphan: its outcome | once the orphan ends, the asked load, else the reload of a followed key (Reload time) |
 | 13 | the last `Cache` dropped | any | absent | the followers: `None`; the readers of an asked load: an `Error`, "dropped" | the running loads end, for their readers |
 | 14 | the key is due | a worker, idle | the load runs: the asked one, else the window's, else the warm reload; a window that has ended joins the asked load | nobody | that load: the asked load's own load if it has one, else the cache's, given the key as the entry stores it |
 | 15 | a load ends with a value | its key's load | the value kept (see Kept), not failing, its last load ended now; then row 19 | its readers: the value; the followers: rule F | what is due next |
 | 16 | a load fails or panics | its key's load, a value kept | failing, with its error and the next wait; its last load ended now; then row 19 | its readers: the error; with no reader, a `WARN` whose `retry_in` is the time until due, unless a `get_with` gave the load; the followers: rule F | what is due next |
-| 17 | a load fails or panics | its key's load, no value | failing, with its error and the next wait, from the policy that the `Expiry` gives for `None`; its last load ended now; then row 19 | its readers: the error; with no reader, the same `WARN`, unless a `get_with` gave the load; the followers: rule F | what is due next |
+| 17 | a load fails or panics | its key's load, no value | failing, with its error; for a followed key, the next wait, from the policy that the `Expiry` gives for `None`, which is not asked for a key that nobody follows; its last load ended now; then row 19 | its readers: the error; with no reader, the same `WARN`, unless a `get_with` gave the load; the followers: rule F | what is due next |
 | 18 | a load ends | an orphan | as it was; then row 19 | its readers: its outcome | the asked load |
 | 19 | a new key, the end of a load, or a key's last follower dropped, past its shard's part of the capacity | the oldest evictable key of that shard, but the key just made | absent | the readers of its asked load: an `Error`, "dropped" | nothing |
 | 20 | the worker's runtime stops | a worker | no worker, and no load running or asked; the value, the window, the wait and the followers stay; then row 19 | the readers of those loads: an `Error`, "dropped" | the key's next call, or a follower waiting in `next()`, starts a worker |
@@ -222,7 +222,8 @@ A follower that waits in `next()` is told the state as soon as it changes, and o
 | a call off a runtime | A call of the key: rows 4 to 7 |
 | an undriven `current_thread` runtime | its worker does not run: the key's loads stall (holds 2) |
 | a runtime that stops | row 20 |
-| a load, an `Expiry` or a key's `Clone` that panics | rows 16 and 17: the `Error`'s `is_panic()` is true; an `Expiry` that panics for `None` gives the wait of `Policy::fresh(Duration::MAX)`, the policy with no `expire_after` (row 17) |
+| a load, an `Expiry` or a key's `Clone` that panics | rows 16 and 17: the `Error`'s `is_panic()` is true; an `Expiry` that panics for `None`, for a followed key, gives the wait of `Policy::fresh(Duration::MAX)`, the policy with no `expire_after` (row 17) |
+| a `Changes` dropped while its thread unwinds | row 11 drops no value and evicts nothing, as the `Drop` of a value that panics there aborts; the next new key or end of a load evicts (row 19), and the key's next load drops its value in a cache of capacity zero |
 | a key's `Hash` or `Eq` that panics | the call panics before any change (holds 4) |
 | a `PartialEq` or a `Display` that panics | caught and logged at `WARN`; a `PartialEq` that panics counts as a change |
 | a value's `Clone` that panics | the reader that clones it panics, alone |
@@ -431,11 +432,11 @@ async fn main() -> Result<(), quoll_cache::Error> {
   the key is reloaded as a warm value is, and its followers share each load. Once the last one is dropped, the key
   goes back to its policy (row 11).
 - A followed key with no value loads at once, whether it was never loaded, its first load failed, or it was
-  invalidated (rows 9 and 12). After a failure, it loads again at the end of its wait, from the policy that the
+  invalidated (rows 9 and 12). A failing key keeps its wait through an invalidation. After a failure, it loads again at the end of its wait, from the policy that the
   `Expiry` gives for `None`: 2 s, 4 s, 8 s, up to `fresh` with a plain `Policy` (row 17). Its followers are told the
   first failure, then the first success, with no read.
-- A followed key is never evicted: it stays past the capacity (row 19). The memory of a cache grows with the keys
-  that it follows, which the app bounds.
+- A followed key is never evicted: it stays past the capacity, which counts the keys that nobody follows (row 19).
+  The memory of a cache grows with the keys that it follows, which the app bounds.
 - Each follower compares, in its own task, the value it is told with the one it gave last: one comparison per
   follower and per change, out of every lock. `PartialEq` is needed for `changes()` alone.
 
@@ -464,6 +465,7 @@ fn main() {
 
 - `invalidate()`, or `invalidate(&key)`, drops the key's value, and makes it absent unless a load is asked or a
   follower stays (row 12). The next read waits for a new load. A followed key reloads at once, and its followers stay.
+  A followed key that is failing reloads at the end of its wait, as its retry would.
 - A load running then still answers its readers, and keeps nothing (row 18). A refresh asked before the invalidation
   still loads once that load ends, and its value is kept: a key has one load at a time.
 - `invalidate_entries_if(predicate)` invalidates each key for which `predicate` is true. `invalidate_all()`
@@ -513,7 +515,8 @@ fn main() {
 - The `Error` shows as the loader's error, keeps its `source()`, and gives it back by `downcast_ref::<E>()`.
 - Nothing is kept of a failed load. A reload that fails leaves the value it would have replaced.
 - After a failed load, a load with no reader waits (the Wait of [the model](#the-model)), with or without a value: a
-  key with no value waits as the policy that the `Expiry` gives for `None` says. A stale read meanwhile gets
+  followed key with no value waits as the policy that the `Expiry` gives for `None` says. The `Expiry` is not asked for
+  a key that nobody follows: its load's error stays the loader's. A stale read meanwhile gets
   the stale value and starts nothing. A read with no usable value, a `refresh` and the end of a `refresh_after` window
   load at once, whatever the wait. Against a source that fails at once, a value read a thousand times a second is
   loaded 5 times in the first minute, then once per `fresh`. Fresh for no time and stale for an hour, it is loaded 30
@@ -532,8 +535,8 @@ fn main() {
   unless a middleware after `key` wraps the error in a type of its own.
 - The cache catches the panics of the user's code it calls, each at one place it chooses:
   - the load, the `Expiry` and the key's `Clone` for its load: the readers of that load get an `Error` whose
-    `is_panic()` is true, and the value kept stays. An `Expiry` that panics for `None`, after a failed load with no
-    value, makes that load's error a panic too, and the key waits as with no `expire_after`;
+    `is_panic()` is true, and the value kept stays. An `Expiry` that panics for `None`, after a failed load of a
+    followed key with no value, makes that load's error a panic too, and the key waits as with no `expire_after`;
   - the value's `PartialEq` in a follower: logged at `WARN`, and counted as a change;
   - the `Display` of an error the cache logs: logged at `WARN`.
 - The key's `Hash` and `Eq`, and the value's `Clone` in a read, panic in the call that runs them, and leave the cache
@@ -579,7 +582,8 @@ async fn main() {
   it, evict the key of that shard least recently read, with its value and its warm reloads (row 19). A key whose load
   runs or is about to start is not evicted, nor one whose load still runs after an invalidation, nor the key just
   made: the keys that load together stay past the bound until their loads end. A followed key is not evicted either:
-  the bound counts the keys that nobody follows.
+  the bound counts the keys that nobody follows, and a key with a follower leaves room for one more key. An eviction
+  looks only at the keys that nobody follows, whatever the number of followed keys.
 - A cache of 128 keys or more has several shards (Shard, in the model). The hash of a key picks its shard, so a shard
   may get more keys than its part and evict while the cache holds fewer keys than its bound. After reads of as many
   distinct keys as its bound, a cache holds fewer on average: 3.2 % fewer at 128 keys, 4.8 % at 1 000, 2.2 % at
@@ -595,7 +599,8 @@ async fn main() {
   running, each read of another key loads it.
 - `max_capacity(0)` keeps the values of the followed keys alone. Any other load answers its readers alone, and its key
   is evicted as its last load ends. A refresh asked while a load runs keeps the key until that refresh's load ends,
-  still with no value. A followed key loads, keeps its value, and is evicted once its last follower is dropped. Each
+  still with no value. A followed key loads and keeps its value. Its last follower dropped, its value goes, and the key
+  is evicted. Each
   `build` of such a cache logs it at `WARN`: "max_capacity(0): this cache keeps the values of its followed keys alone".
 - A cache of values usable for no time, `Policy::fresh(Duration::ZERO)`, keeps the last value of each key until it
   is evicted. For coalescing alone, a small `max_capacity` bounds that memory.

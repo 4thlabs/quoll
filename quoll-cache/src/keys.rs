@@ -1,5 +1,8 @@
 //! The keys of a table, in the order they were last read: each one stored once, as an `Arc`, with its hash.
 //!
+//! A key may be pinned: it stays stored, out of the order, so that the order and its count hold the keys that may be
+//! evicted alone. Unpinned, it comes back as the key read last.
+//!
 //! The hash is computed by the caller, out of every lock, and stored. No method calls the user's code but
 //! [`Keys::find`], whose `Eq` runs before it changes anything. A table that grows rehashes the stored hashes, and a
 //! key found again by its worker is the same `Arc`: neither runs the user's `Hash` nor `Eq`.
@@ -18,9 +21,11 @@ pub(crate) struct Keys<K, T> {
     index: HashTable<At>,
     slots: Vec<Option<Box<Slot<K, T>>>>,
     free: Vec<At>,
-    /// The key read last, and the key read first.
+    /// The key read last, and the key read first, of the keys in the order.
     newest: At,
     oldest: At,
+    /// The keys out of the order.
+    pinned: usize,
 }
 
 struct Slot<K, T> {
@@ -29,6 +34,8 @@ struct Slot<K, T> {
     value: T,
     newer: At,
     older: At,
+    /// Out of the order: its `newer` and `older` mean nothing.
+    pinned: bool,
 }
 
 impl<K, T> Keys<K, T> {
@@ -39,11 +46,18 @@ impl<K, T> Keys<K, T> {
             free: Vec::new(),
             newest: NONE,
             oldest: NONE,
+            pinned: 0,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.index.len()
+    }
+
+    /// The keys in the order: every key but the pinned ones.
+    pub(crate) fn ordered(&self) -> usize {
+        self.index.len() - self.pinned
     }
 
     /// The key equal to `key`, by the user's `Eq`: the one user code that runs in a table, and it changes nothing.
@@ -83,6 +97,7 @@ impl<K, T> Keys<K, T> {
             value,
             newer: NONE,
             older: NONE,
+            pinned: false,
         }));
         let at = match self.free.pop() {
             Some(at) => {
@@ -103,10 +118,40 @@ impl<K, T> Keys<K, T> {
         at
     }
 
-    /// Makes `at` the key read last.
+    /// Makes `at` the key read last, unless it is pinned.
     pub(crate) fn touch(&mut self, at: At) {
+        if self.slot(at).pinned {
+            return;
+        }
+
         self.unlink(at);
         self.link_newest(at);
+    }
+
+    /// Takes `at` out of the order, and keeps it stored.
+    pub(crate) fn pin(&mut self, at: At) {
+        if self.slot(at).pinned {
+            return;
+        }
+
+        self.unlink(at);
+        self.slot_mut(at).pinned = true;
+        self.pinned += 1;
+    }
+
+    /// Puts `at` back in the order, as the key read last.
+    pub(crate) fn unpin(&mut self, at: At) {
+        if !self.slot(at).pinned {
+            return;
+        }
+
+        self.slot_mut(at).pinned = false;
+        self.pinned -= 1;
+        self.link_newest(at);
+    }
+
+    pub(crate) fn is_pinned(&self, at: At) -> bool {
+        self.slot(at).pinned
     }
 
     /// Takes `at` out, with its value, for the caller to drop out of the lock.
@@ -117,7 +162,12 @@ impl<K, T> Keys<K, T> {
             found.remove();
         }
 
-        self.unlink(at);
+        if self.slot(at).pinned {
+            self.pinned -= 1;
+        } else {
+            self.unlink(at);
+        }
+
         self.free.push(at);
 
         let slot = *self.slots[at].take().expect("a stored key");
@@ -139,7 +189,15 @@ impl<K, T> Keys<K, T> {
         (slot.hash, &slot.key)
     }
 
-    /// The keys, from the one read first to the one read last.
+    /// Every key, pinned or not, in no order.
+    pub(crate) fn all(&self) -> impl Iterator<Item = At> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(at, slot)| slot.as_ref().map(|_| at))
+    }
+
+    /// The keys in the order, from the one read first to the one read last: the pinned ones are not.
     pub(crate) fn oldest_first(&self) -> impl Iterator<Item = At> + '_ {
         let first = (self.oldest != NONE).then_some(self.oldest);
 
@@ -276,14 +334,37 @@ mod tests {
         assert_eq!(keys.find(7, &Unhashed(1)), Some(at));
     }
 
-    /// A map checked against a `HashMap` and a `VecDeque` of the keys, oldest first, over a seeded run of reads,
-    /// writes, touches, removals and evictions.
+    // Model: Evictable, holds 7.
+    #[test]
+    fn a_pinned_key_leaves_the_order_and_comes_back_as_the_key_read_last() {
+        let mut keys = keys(&[1, 2, 3]);
+        let one = at(&keys, 1).unwrap();
+
+        keys.pin(one);
+        assert_eq!(order(&keys), [2, 3]);
+        assert_eq!((keys.len(), keys.ordered()), (3, 2));
+        keys.touch(one);
+        assert_eq!(order(&keys), [2, 3], "a read leaves it pinned");
+        keys.touch(at(&keys, 2).unwrap());
+        keys.unpin(one);
+        assert_eq!(order(&keys), [3, 2, 1]);
+        assert_eq!(keys.ordered(), 3);
+
+        keys.pin(one);
+        keys.remove(one);
+        assert_eq!((keys.len(), keys.ordered()), (2, 2), "removed while pinned");
+        assert_eq!(order(&keys), [3, 2]);
+    }
+
+    /// A map checked against a `HashMap`, a `VecDeque` of the keys in the order, oldest first, and a set of the pinned
+    /// keys, over a seeded run of reads, writes, touches, pins, removals and evictions.
     // Model: row 19.
     #[test]
     fn a_map_does_what_a_map_and_a_queue_do() {
         let mut keys = Keys::new();
         let mut values: HashMap<u32, u32> = HashMap::new();
         let mut queue: VecDeque<u32> = VecDeque::new();
+        let mut pinned: std::collections::HashSet<u32> = std::collections::HashSet::new();
         // xorshift64, seeded: the same run each time.
         let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
         let mut next = move |below: u64| {
@@ -298,14 +379,17 @@ mod tests {
             let id = next(64);
             let hash = u64::from(id % 8);
             let found = keys.find(hash, &Unhashed(id));
+            let is_pinned = pinned.contains(&id);
             let reorder = |queue: &mut VecDeque<u32>| {
-                queue.retain(|&other| other != id);
-                queue.push_back(id);
+                if !is_pinned {
+                    queue.retain(|&other| other != id);
+                    queue.push_back(id);
+                }
             };
 
             assert_eq!(found.is_some(), values.contains_key(&id), "step {step}");
 
-            match (next(5), found) {
+            match (next(7), found) {
                 // A read.
                 (0, Some(at)) => {
                     keys.touch(at);
@@ -331,6 +415,19 @@ mod tests {
 
                     assert_eq!((key.0, Some(value)), (id, values.remove(&id)));
                     queue.retain(|&other| other != id);
+                    pinned.remove(&id);
+                }
+                (5, Some(at)) => {
+                    keys.pin(at);
+                    queue.retain(|&other| other != id);
+                    pinned.insert(id);
+                }
+                (6, Some(at)) => {
+                    keys.unpin(at);
+
+                    if pinned.remove(&id) {
+                        queue.push_back(id);
+                    }
                 }
                 // An eviction of the oldest key.
                 (4, _) => {
@@ -349,6 +446,7 @@ mod tests {
             }
 
             assert_eq!(keys.len(), values.len());
+            assert_eq!(keys.ordered(), queue.len(), "step {step}");
 
             let order: Vec<u32> = keys.oldest_first().map(|at| keys.key(at).1.0).collect();
 
@@ -356,7 +454,7 @@ mod tests {
         }
 
         let mut held: Vec<(u32, u32)> = keys
-            .oldest_first()
+            .all()
             .map(|at| (keys.key(at).1.0, *keys.get(at)))
             .collect();
         let mut expected: Vec<(u32, u32)> = values.into_iter().collect();

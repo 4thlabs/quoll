@@ -192,7 +192,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
     /// Drops the value and its warm reloads: the next read waits for a new load. A load running now still answers its
     /// readers, and keeps nothing. A refresh queued after that load still loads once it ends, and keeps its value. Any
     /// load the value needs afterwards also starts once it ends: a key has one load at a time. A followed value keeps
-    /// its [`Changes`], and reloads at once. Rows 12 and 18 of
+    /// its [`Changes`], and reloads at once, or at the end of its wait when it is failing. Rows 12 and 18 of
     /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
     pub fn invalidate(&self) {
         self.family.invalidate_all();
@@ -296,7 +296,8 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     /// Drops the value of `key` and its warm reloads: its next read waits for a new load. A load of it running now
     /// still answers its readers, and keeps nothing. A refresh queued after that load still loads once it ends, and
     /// keeps its value. Any load the key needs afterwards also starts once it ends: a key has one load at a time. A
-    /// followed key keeps its [`Changes`], and reloads at once. Rows 12 and 18 of
+    /// followed key keeps its [`Changes`], and reloads at once, or at the end of its wait when it is failing. Rows 12 and
+    /// 18 of
     /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
     pub fn invalidate(&self, key: &K) {
         self.family.invalidate(key);

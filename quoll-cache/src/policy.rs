@@ -151,8 +151,9 @@ impl Policy {
 
 /// The policy of each value of a cache, chosen from its key and the value itself, each time the value is loaded.
 ///
-/// After a load that fails for a key with no value, the cache asks it with `None`: the `retry` and the `fresh` of that
-/// policy give the key's wait before its next load with no reader, which a follower of the key asks for.
+/// After a load that fails for a followed key with no value, the cache asks it with `None`: the `retry` and the `fresh`
+/// of that policy give the key's wait before its next load with no reader, which the key's follower asks for. A key
+/// that nobody follows is never asked with `None`.
 ///
 /// [`CacheBuilder::expire_after`](crate::CacheBuilder::expire_after) takes one. A [`Policy`] is an `Expiry` that gives
 /// itself to every value. A duration that the app's config gives per key goes here:
@@ -183,8 +184,8 @@ impl Policy {
 ///
 /// A cache of one value, `Cache<V>`, asks it with the key [`One`](crate::One).
 pub trait Expiry<V, K = crate::One> {
-    /// The policy of `value`, just loaded for `key`. `None` after a load of `key` that failed with no value kept: its
-    /// policy gives the key's wait.
+    /// The policy of `value`, just loaded for `key`. `None` after a load of a followed `key` that failed with no value
+    /// kept: its policy gives the key's wait.
     fn policy(&self, key: &K, value: Option<&V>) -> Policy;
 }
 

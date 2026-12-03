@@ -653,7 +653,8 @@ async fn a_follower_made_before_any_value_loads_it_and_keeps_it_warm() {
     assert_eq!(next(&mut tab).await, "ok(2)", "reloaded at 9 s");
 }
 
-// A followed key past the bound, invalidated, then its cache dropped.
+// Followed keys past the bound, which counts the keys nobody follows, one of them invalidated, then their cache
+// dropped.
 // Model: Evictable, rows 9, 12, 13 and 19, holds 7.
 #[tokio::test(start_paused = true)]
 async fn a_followed_key_stays_past_the_bound_and_through_an_invalidation_until_its_cache_is_dropped()
@@ -672,17 +673,20 @@ async fn a_followed_key_stays_past_the_bound_and_through_an_invalidation_until_i
     assert_eq!(source.loads(), 4);
     cache.get(1).await.unwrap();
     cache.get(2).await.unwrap();
+    cache.get(3).await.unwrap();
+    cache.get(4).await.unwrap();
     assert_eq!(
         source.loads(),
         4,
-        "keys 1 and 2 stay past the bound: followed"
+        "keys 1 and 2 stay, and the bound counts keys 3 and 4 alone"
     );
+    cache.get(5).await.unwrap();
     cache.get(3).await.unwrap();
-    assert_eq!(source.loads(), 5, "key 3 was evicted for key 4");
+    assert_eq!(source.loads(), 6, "key 3 was evicted for key 5");
 
     cache.invalidate(&2);
     cache.get(2).await.unwrap();
-    assert_eq!(source.loads(), 6, "the read joined its reload");
+    assert_eq!(source.loads(), 7, "the read joined its reload");
 
     drop(cache);
     assert_eq!(next(&mut one).await, "end");
@@ -811,7 +815,7 @@ impl Expiry<Value> for NeedsValue {
     }
 }
 
-// An `Expiry` that panics when it is asked with no value.
+// An `Expiry` that panics when it is asked with no value, which only a followed key asks.
 // Model: rows 9 and 17, holds 4, an `Expiry` that panics.
 #[tokio::test(start_paused = true)]
 async fn an_expiry_that_panics_with_no_value_makes_the_failure_a_panic_and_the_key_still_retries() {
@@ -822,7 +826,10 @@ async fn an_expiry_that_panics_with_no_value_makes_the_failure_a_panic_and_the_k
         .build(|source: Arc<Source>, _| source.load());
 
     source.fail.store(true, SeqCst);
-    assert!(value.get().await.unwrap_err().is_panic());
+    assert!(
+        !value.get().await.unwrap_err().is_panic(),
+        "a key nobody follows keeps the loader's error: its `Expiry` is not asked"
+    );
 
     let mut tab = value.changes();
     let told = timeout(30 * SECOND, tab.next()).await.unwrap().unwrap();
@@ -837,6 +844,98 @@ async fn an_expiry_that_panics_with_no_value_makes_the_failure_a_panic_and_the_k
         asked.elapsed(),
         3 * SECOND,
         "2 s after the failure, as with no `expire_after`, then its load"
+    );
+}
+
+// A followed key failing with no value, invalidated between two retries: its backoff holds. Its retries start at 0,
+// 3 and 8 s, the last failing at 9 s, so the next one is at 17 s.
+// Model: Wait, rows 12 and 17.
+#[tokio::test(start_paused = true)]
+async fn an_invalidated_followed_key_that_is_failing_keeps_its_backoff() {
+    let source = Source::new();
+    let value = cached(Policy::fresh(10 * SECOND).stale(Duration::MAX), &source);
+    let start = Instant::now();
+
+    source.fail.store(true, SeqCst);
+
+    let _tab = value.changes();
+
+    timeout(60 * SECOND, source.started(3))
+        .await
+        .expect("retried within a minute");
+    sleep(2 * SECOND).await;
+    value.invalidate();
+    timeout(60 * SECOND, source.started(4))
+        .await
+        .expect("retried within a minute");
+    assert_eq!(start.elapsed(), 17 * SECOND, "not at once, at 10 s");
+}
+
+// A cache of capacity zero: a key's last follower goes while a refresh's load runs and another refresh waits. The
+// value kept for the follower goes with it: a read during the next load waits for it.
+// Model: Kept, rows 6, 11 and 15, `max_capacity(0)`.
+#[tokio::test(start_paused = true)]
+async fn a_cache_of_capacity_zero_keeps_no_value_once_its_last_follower_goes_during_a_refresh() {
+    let source = Source::new();
+    let value: Cache<Value> = Cache::builder()
+        .source(&source)
+        .max_capacity(0)
+        .expire_after(LONG)
+        .build(|source: Arc<Source>, _| source.load());
+    let mut tab = value.changes();
+
+    assert_eq!(next(&mut tab).await, "ok(1)");
+    source.version.store(2, SeqCst);
+
+    let refreshed = value.refresh();
+
+    source.started(2).await;
+    source.version.store(3, SeqCst);
+
+    let again = value.refresh();
+
+    drop(tab);
+    assert_eq!(refreshed.await.map(|value| value.version).ok(), Some(2));
+    source.started(3).await;
+    assert_eq!(
+        value.get().await.map(|value| value.version).ok(),
+        Some(3),
+        "the read joined the next load: neither value 1 nor 2 is kept"
+    );
+    assert_eq!(again.await.map(|value| value.version).ok(), Some(3));
+    assert_eq!(source.loads(), 3);
+}
+
+// A follower dropped while its thread unwinds evicts nothing: the `Drop` of another key's value does not run there.
+// The next new key evicts.
+// Model: row 11, holds 7.
+#[tokio::test(start_paused = true)]
+async fn a_follower_dropped_while_its_thread_unwinds_evicts_nothing() {
+    let source = Source::new();
+    let cache = keyed(LONG, 1, &source);
+
+    cache.get(2).await.unwrap();
+
+    let mut tab = cache.changes(1);
+
+    assert_eq!(next(&mut tab).await, "ok(1)");
+
+    let unwound = std::panic::catch_unwind(AssertUnwindSafe(move || {
+        let _tab = tab;
+
+        panic!("the follower's thread unwinds");
+    }));
+
+    assert!(unwound.is_err());
+    cache.get(2).await.unwrap();
+    assert_eq!(source.loads(), 2, "key 2 stayed");
+    cache.get(3).await.unwrap();
+    cache.get(1).await.unwrap();
+    cache.get(2).await.unwrap();
+    assert_eq!(
+        source.loads(),
+        5,
+        "key 3 evicted keys 1 and 2, then each evicted the other"
     );
 }
 
