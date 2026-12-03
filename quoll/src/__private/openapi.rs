@@ -9,6 +9,7 @@ use schemars::generate::{Contract, SchemaSettings};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde_json::{Map, Value, json};
 
+use crate::__private::const_eq::same;
 use crate::__private::fields::Field;
 use crate::__private::headers::{Fixed, RouteHeaders};
 use crate::__private::join::Join;
@@ -216,20 +217,7 @@ pub struct SchemeRef {
 /// Whether two names of schemes are one, which a compile-time check of the api refuses: the document names each
 /// scheme by its name.
 pub const fn same_name(first: &str, second: &str) -> bool {
-    let (first, second) = (first.as_bytes(), second.as_bytes());
-    if first.len() != second.len() {
-        return false;
-    }
-
-    let mut i = 0;
-    while i < first.len() {
-        if first[i] != second[i] {
-            return false;
-        }
-        i += 1;
-    }
-
-    true
+    same(first, second)
 }
 
 /// Whether `name` is the key of a component, as OpenAPI requires a scheme's name to be: ASCII letters, digits, `.`,

@@ -72,7 +72,7 @@ pub const fn is_value(text: &str) -> bool {
 pub const fn keeps_media_type(value: &str, media_type: &str) -> bool {
     let (essence, mut rest) = split_param(value.as_bytes());
 
-    if !same_ascii(trim(essence), media_type.as_bytes()) {
+    if !trim(essence).eq_ignore_ascii_case(media_type.as_bytes()) {
         return false;
     }
 
@@ -96,7 +96,7 @@ pub const fn keeps_media_type(value: &str, media_type: &str) -> bool {
             return false;
         };
 
-        if same_ascii(name, b"charset") && !same_ascii(value, b"utf-8") {
+        if name.eq_ignore_ascii_case(b"charset") && !value.eq_ignore_ascii_case(b"utf-8") {
             return false;
         }
         rest = after;
@@ -187,23 +187,6 @@ const fn trim(mut bytes: &[u8]) -> &[u8] {
     }
 
     bytes
-}
-
-/// Whether two ASCII texts are one, ignoring case.
-const fn same_ascii(first: &[u8], second: &[u8]) -> bool {
-    if first.len() != second.len() {
-        return false;
-    }
-
-    let mut i = 0;
-    while i < first.len() {
-        if !first[i].eq_ignore_ascii_case(&second[i]) {
-            return false;
-        }
-        i += 1;
-    }
-
-    true
 }
 
 #[cfg(test)]
