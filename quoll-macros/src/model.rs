@@ -497,15 +497,8 @@ impl Route {
         });
         fields::check_body(&fields, body)?;
 
-        let streams = [
-            ResultKind::EVENTS,
-            ResultKind::JSON_LINES,
-            ResultKind::BYTE_STREAM,
-            ResultKind::TCP_TUNNEL,
-        ];
-
         if let (Some(cache), Some(reply)) = (&cache, &reply)
-            && streams.contains(&reply.kind())
+            && reply.known.is_some_and(|known| known.stream)
         {
             return Err(Error::new_spanned(
                 &cache.tokens,

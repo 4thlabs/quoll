@@ -1825,16 +1825,52 @@ fn caller(name: &'static str) -> Arc<Caller> {
     Arc::new(Caller(name))
 }
 
-/// A read's own load, for `caller`, after a second: it holds `caller` until it is dropped, and counts its polls.
+/// The reads' own loads: how many were polled, and how many ended.
+struct Loads {
+    polled: watch::Sender<u64>,
+    ended: watch::Sender<u64>,
+}
+
+impl Loads {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            polled: watch::Sender::new(0),
+            ended: watch::Sender::new(0),
+        })
+    }
+
+    fn polled(&self) -> u64 {
+        *self.polled.borrow()
+    }
+
+    /// Once `count` loads were polled.
+    async fn started(&self, count: u64) {
+        let mut polled = self.polled.subscribe();
+
+        polled.wait_for(|polled| *polled >= count).await.unwrap();
+    }
+
+    /// Once `count` loads ended. A load's value is kept in the poll of the worker in which it ends, before the task
+    /// told of it runs.
+    async fn ended(&self, count: u64) {
+        let mut ended = self.ended.subscribe();
+
+        ended.wait_for(|ended| *ended >= count).await.unwrap();
+    }
+}
+
+/// A read's own load, for `caller`, after a second: it holds `caller` until it is dropped, and counts its polls and
+/// its end.
 fn own(
     caller: &Arc<Caller>,
-    polls: &Arc<AtomicU64>,
+    loads: &Arc<Loads>,
 ) -> impl Future<Output = Result<&'static str, String>> + Send + 'static {
-    let (caller, polls) = (Arc::clone(caller), Arc::clone(polls));
+    let (caller, loads) = (Arc::clone(caller), Arc::clone(loads));
 
     async move {
-        polls.fetch_add(1, Ordering::SeqCst);
+        loads.polled.send_modify(|polled| *polled += 1);
         sleep(SECOND).await;
+        loads.ended.send_modify(|ended| *ended += 1);
         Ok(caller.0)
     }
 }
@@ -1843,26 +1879,22 @@ fn own(
 #[tokio::test(start_paused = true)]
 async fn a_read_runs_its_own_load_where_it_asks_one() {
     let names = named();
-    let polls = Arc::new(AtomicU64::new(0));
+    let loads = Loads::new();
     let (ana, bob, carl) = (caller("ana"), caller("bob"), caller("carl"));
 
-    assert_eq!(names.get_with(1, own(&ana, &polls)).await.ok(), Some("ana"));
+    assert_eq!(names.get_with(1, own(&ana, &loads)).await.ok(), Some("ana"));
     assert_eq!(Arc::strong_count(&ana), 1, "dropped as its load ends");
 
-    assert_eq!(names.get_with(1, own(&bob, &polls)).await.ok(), Some("ana"));
-    assert_eq!(
-        polls.load(Ordering::SeqCst),
-        1,
-        "fresh: bob's is not polled"
-    );
+    assert_eq!(names.get_with(1, own(&bob, &loads)).await.ok(), Some("ana"));
+    assert_eq!(loads.polled(), 1, "fresh: bob's is not polled");
     assert_eq!(Arc::strong_count(&bob), 1, "and dropped");
 
     advance(30 * SECOND).await;
     assert_eq!(
-        names.get_with(1, own(&carl, &polls)).await.ok(),
+        names.get_with(1, own(&carl, &loads)).await.ok(),
         Some("ana")
     );
-    sleep(2 * SECOND).await;
+    loads.ended(2).await;
     assert_eq!(
         names.get(1).await.ok(),
         Some("carl"),
@@ -1881,16 +1913,16 @@ async fn a_read_runs_its_own_load_where_it_asks_one() {
 #[tokio::test(start_paused = true)]
 async fn a_read_that_joins_a_load_drops_its_own_unpolled() {
     let names = named();
-    let polls = Arc::new(AtomicU64::new(0));
+    let loads = Loads::new();
     let (ana, bob) = (caller("ana"), caller("bob"));
 
     let (first, second) = tokio::join!(
-        names.get_with(1, own(&ana, &polls)),
-        names.get_with(1, own(&bob, &polls)),
+        names.get_with(1, own(&ana, &loads)),
+        names.get_with(1, own(&bob, &loads)),
     );
 
     assert_eq!((first.ok(), second.ok()), (Some("ana"), Some("ana")));
-    assert_eq!(polls.load(Ordering::SeqCst), 1, "one load, ana's");
+    assert_eq!(loads.polled(), 1, "one load, ana's");
     assert_eq!((Arc::strong_count(&ana), Arc::strong_count(&bob)), (1, 1));
 }
 
@@ -1898,22 +1930,22 @@ async fn a_read_that_joins_a_load_drops_its_own_unpolled() {
 #[tokio::test(start_paused = true)]
 async fn a_refresh_that_comes_before_the_load_starts_gets_the_reads_value() {
     let names = named();
-    let polls = Arc::new(AtomicU64::new(0));
+    let loads = Loads::new();
     let (ana, bob) = (caller("ana"), caller("bob"));
     let first = tokio::spawn({
         let names = names.clone();
-        let load = own(&ana, &polls);
+        let load = own(&ana, &loads);
 
         async move { names.get_with(1, load).await }
     });
 
-    sleep(SECOND / 2).await;
+    loads.started(1).await;
     // Ana's load runs on as an orphan: bob's load waits for it, and the refresh joins bob's.
     names.invalidate(&1);
 
     let second = tokio::spawn({
         let names = names.clone();
-        let load = own(&bob, &polls);
+        let load = own(&bob, &loads);
 
         async move { names.get_with(1, load).await }
     });
@@ -1925,7 +1957,7 @@ async fn a_refresh_that_comes_before_the_load_starts_gets_the_reads_value() {
 
     assert_eq!(first.await.unwrap().ok(), Some("ana"));
     assert_eq!((second.ok(), refreshed.ok()), (Some("bob"), Some("bob")));
-    assert_eq!(polls.load(Ordering::SeqCst), 2);
+    assert_eq!(loads.polled(), 2);
 }
 
 // Model: row 5.
@@ -1940,12 +1972,12 @@ fn a_read_off_a_runtime_drops_its_own_load() {
 
         named()
     };
-    let polls = Arc::new(AtomicU64::new(0));
+    let loads = Loads::new();
     let ana = caller("ana");
-    let read = futures_util::FutureExt::now_or_never(names.get_with(1, own(&ana, &polls)));
+    let read = futures_util::FutureExt::now_or_never(names.get_with(1, own(&ana, &loads)));
 
     assert!(read.is_some_and(|read| read.is_err()), "no runtime");
-    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    assert_eq!(loads.polled(), 0);
     assert_eq!(Arc::strong_count(&ana), 1);
 }
 

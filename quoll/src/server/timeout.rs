@@ -40,10 +40,10 @@ pub struct TimeoutLayer {
     duration: Duration,
 }
 
-/// The deadline of a request, which the layer leaves in its extensions: the load of a cached route, which runs
-/// apart from the request, keeps it.
+/// The deadline of a request, the instant its earliest `server::timeout` ends, which the layer leaves in its
+/// extensions: the load of a cached route, which runs apart from the request, keeps it.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Deadline(pub(crate) Duration);
+pub(crate) struct Deadline(pub(crate) tokio::time::Instant);
 
 /// The service of [`TimeoutLayer`].
 #[derive(Debug, Clone)]
@@ -70,7 +70,14 @@ layer_and_service! {
     fn call(&mut self, mut request) {
         let duration = self.duration;
 
-        request.extensions_mut().insert(Deadline(duration));
+        // A layer outside this one may end the request sooner: the earliest deadline is the request's.
+        let ends = tokio::time::Instant::now() + duration;
+        let deadline = match request.extensions().get::<Deadline>() {
+            Some(&Deadline(earlier)) => earlier.min(ends),
+            None => ends,
+        };
+
+        request.extensions_mut().insert(Deadline(deadline));
 
         let answer = self.inner.call(request);
 

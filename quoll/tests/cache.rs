@@ -17,6 +17,7 @@ use reqwest::StatusCode;
 use reqwest::header::{SET_COOKIE, WWW_AUTHENTICATE};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio::time::{advance, sleep};
 
 mod support {
@@ -48,6 +49,9 @@ quoll::api! {
         GET "/notes/{id}" => get(id: i64) -> Note;
         #[cache(fresh = 10s)]
         GET "/session" => session() -> String;
+        /// Answers a 503 that sets a cookie.
+        #[cache(fresh = 10s)]
+        GET "/flaky" => flaky() -> String;
         POST "/notes" => create(note: NewNote) -> Created<Note>;
         /// Makes its change, then takes longer than the server's timeout.
         PUT "/notes/{id}" => rename(id: i64, title: String);
@@ -76,11 +80,12 @@ quoll::api! {
 
 const SECOND: Duration = Duration::from_secs(1);
 
-/// The service of the groups `Notes` and `Open`: each run of a handler is counted, with the request id it ran with,
-/// and each write that succeeds.
-#[derive(Clone, Default)]
+/// The service of the groups `Notes` and `Open`: each run of a handler is counted as it starts and as it ends, with
+/// the request id it ran with, and each write that succeeds.
+#[derive(Clone)]
 struct App {
-    runs: Arc<AtomicU32>,
+    runs: Arc<watch::Sender<u32>>,
+    ended: Arc<watch::Sender<u32>>,
     ids: Arc<Mutex<Vec<Option<String>>>>,
     version: Arc<AtomicU32>,
     /// Whether the note 9 is gone, which no write of the group says.
@@ -89,15 +94,32 @@ struct App {
     down: Arc<AtomicBool>,
 }
 
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            runs: Arc::new(watch::Sender::new(0)),
+            ended: Arc::new(watch::Sender::new(0)),
+            ids: Arc::default(),
+            version: Arc::default(),
+            gone: Arc::default(),
+            down: Arc::default(),
+        }
+    }
+}
+
 impl App {
-    /// A run of a handler, which takes a second.
+    /// A run of a handler, which takes a second. Its end is told as the handler goes on to its answer, which the
+    /// cache keeps in that same poll of the key's worker: the test told of it runs after.
     async fn run(&self) -> u32 {
-        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        self.runs.send_modify(|runs| *runs += 1);
+
+        let run = *self.runs.borrow();
         let id = RequestId::current().map(|id| id.to_string());
 
         tracing::info!(run, "the handler runs");
         self.ids.lock().unwrap().push(id);
         sleep(SECOND).await;
+        self.ended.send_modify(|ended| *ended += 1);
         run
     }
 }
@@ -141,6 +163,13 @@ impl NotesServer for App {
         let run = self.run().await;
 
         Ok(Response::new(owner.clone()).header("set-cookie", format!("session={run}")))
+    }
+
+    async fn flaky(&self, _owner: &String) -> Result<Response<String>> {
+        let run = self.run().await;
+        let down = Error::new(StatusCode::SERVICE_UNAVAILABLE, "the store is down");
+
+        Err(down.with_header("set-cookie", format!("session={run}")))
     }
 
     async fn create(&self, owner: &String, note: NewNote) -> Result<Response<Note>> {
@@ -303,7 +332,21 @@ impl Served {
     }
 
     fn runs(&self) -> u32 {
-        self.app.runs.load(Ordering::SeqCst)
+        *self.app.runs.borrow()
+    }
+
+    /// Once `count` runs of the handlers of `App` have started.
+    async fn started(&self, count: u32) {
+        let mut runs = self.app.runs.subscribe();
+
+        runs.wait_for(|runs| *runs >= count).await.unwrap();
+    }
+
+    /// Once `count` runs of the handlers of `App` have ended, their answers kept.
+    async fn ended(&self, count: u32) {
+        let mut ended = self.app.ended.subscribe();
+
+        ended.wait_for(|ended| *ended >= count).await.unwrap();
     }
 
     fn ids(&self) -> Vec<Option<String>> {
@@ -471,7 +514,7 @@ async fn a_run_has_the_span_and_the_id_of_the_request_that_asks_it() {
     // Stale: the third reads the kept answer at once, and its own run reloads it.
     advance(30 * SECOND).await;
     assert_eq!(get("third").await.unwrap().status(), StatusCode::OK);
-    sleep(2 * SECOND).await;
+    served.ended(2).await;
 
     assert_eq!(served.ids(), [Some("first".into()), Some("third".into())]);
 
@@ -494,7 +537,7 @@ async fn a_run_survives_the_cancellation_of_its_request() {
     let left = tokio::time::timeout(SECOND / 2, ana.notes().get(1)).await;
 
     assert!(left.is_err(), "the caller gave up");
-    sleep(SECOND).await;
+    served.ended(1).await;
     assert_eq!(
         ana.notes().get(1).await.unwrap().run,
         1,
@@ -542,7 +585,7 @@ async fn a_stale_answer_is_served_then_recomputed() {
     assert_eq!(ana.notes().get(1).await.unwrap().run, 1);
     advance(30 * SECOND).await;
     assert_eq!(ana.notes().get(1).await.unwrap().run, 1, "stale, at once");
-    sleep(2 * SECOND).await;
+    served.ended(2).await;
     assert_eq!(ana.notes().get(1).await.unwrap().run, 2, "recomputed");
 
     advance(2 * 60 * SECOND).await;
@@ -597,7 +640,7 @@ async fn a_write_while_a_load_runs_leaves_that_load_unkept() {
     let notes = ana.notes();
 
     let (read, ()) = tokio::join!(notes.get(1), async {
-        sleep(SECOND / 2).await;
+        served.started(1).await;
         notes
             .create(NewNote {
                 title: "milk".into(),
@@ -684,7 +727,7 @@ async fn a_stale_reload_that_answers_a_4xx_replaces_the_answer_and_logs_nothing(
     // Stale: the kept answer at once, and a reload that answers 404, which no reader waits for.
     advance(30 * SECOND).await;
     assert_eq!(ana.notes().get(9).await.unwrap().run, 1);
-    sleep(2 * SECOND).await;
+    served.ended(2).await;
     assert_eq!(served.runs(), 2);
 
     let log = log.text();
@@ -709,7 +752,7 @@ async fn a_stale_reload_that_answers_a_5xx_is_a_failure_and_the_stale_answer_is_
     // Stale: the kept answer at once, and a reload that answers 503, which no reader waits for.
     advance(30 * SECOND).await;
     assert_eq!(ana.notes().get(9).await.unwrap().run, 1);
-    sleep(2 * SECOND).await;
+    served.ended(2).await;
     assert_eq!(served.runs(), 2);
 
     let log = log.text();
@@ -747,4 +790,22 @@ async fn a_5xx_goes_to_every_reader_of_its_load_and_is_not_kept() {
 
     served.app.down.store(false, Ordering::SeqCst);
     assert_eq!(ana.notes().get(9).await.unwrap().run, 2, "not kept");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_5xx_that_sets_a_cookie_goes_to_its_own_request_alone() {
+    let served = Served::start().await;
+    let flaky = || served.raw(reqwest::Method::GET, "/flaky", "ana").send();
+
+    let (first, second) = tokio::join!(flaky(), flaky());
+    let cookies: Vec<String> = [first.unwrap(), second.unwrap()]
+        .iter()
+        .map(|answer| {
+            assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+            answer.headers()[SET_COOKIE].to_str().unwrap().to_owned()
+        })
+        .collect();
+
+    assert_ne!(cookies[0], cookies[1], "each its own cookie");
+    assert_eq!(served.runs(), 2);
 }
