@@ -6,9 +6,11 @@
 //! worker, apart from the request, whose cancellation does not reach it. The cache's own load never runs, as a route's
 //! answers are never refreshed nor warm.
 //!
-//! A success is kept for the route's policy. Any other answer is no failure of the load: its readers share it, and it
-//! is kept for no time, so that the next reader runs the handler again. An answer that sets a cookie is kept for no
-//! time too, and goes to its own request alone: the other readers of that load each run their own handler.
+//! A success is kept for the route's policy. A 5xx is a failure of the load: its readers share it, a stale answer is
+//! still served, and quoll-cache logs it when no reader waits. Any other answer, a 4xx, is the resource's: its readers
+//! share it, and it is kept for no time, replacing a stale answer, so that the next reader runs the handler again. An
+//! answer that sets a cookie is kept for no time too, and goes to its own request alone: the other readers of that
+//! load each run their own handler.
 //!
 //! A write of the group forgets the group's answers once it succeeds, or once it is dropped before it ends: a write cut
 //! after its change, by a client that hangs up or by `server::timeout`, forgets them too.
@@ -70,10 +72,22 @@ type Ticket = Arc<()>;
 enum Outcome {
     /// A success, kept for the route's policy.
     Kept(Answer),
-    /// Not a success: every reader of its load gets it, and it is kept for no time.
+    /// Neither a success nor a failure, a 4xx: every reader of its load gets it, and it is kept for no time.
     Shared(Answer),
     /// An answer that sets a cookie, for the request whose ticket it holds alone, and kept for no time.
     Own { answer: Answer, of: Ticket },
+}
+
+/// A 5xx, the failure of a load, which every reader of the load gets.
+#[derive(Debug, Clone)]
+struct Failed(Answer);
+
+impl std::error::Error for Failed {}
+
+impl fmt::Display for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the route answered {}", self.0.0.status)
+    }
 }
 
 /// The policy of an outcome: the route's for a success, else none, so that the next reader runs the handler again.
@@ -109,12 +123,13 @@ impl Detached {
     }
 
     /// The handler's answer, read whole, in the span and with the id of the request, bounded by its deadline: kept
-    /// when it is a success, else not kept. A 401 carries the challenges of `C`, as on a route that is not cached.
+    /// when it is a success, a failure when it is a 5xx, else not kept. A 401 carries the challenges of `C`, as on a
+    /// route that is not cached.
     fn load<C, Fut>(
         &self,
         ticket: Ticket,
         answer: Fut,
-    ) -> impl Future<Output = Outcome> + Send + 'static
+    ) -> impl Future<Output = std::result::Result<Outcome, Failed>> + Send + 'static
     where
         C: Challenges,
         Fut: Future<Output = Result<Response>> + Send + 'static,
@@ -141,14 +156,20 @@ impl Detached {
         RequestId::scope(id, async move {
             let answer = read(bounded.await).await;
 
-            if answer.0.headers.contains_key(header::SET_COOKIE) {
-                return Outcome::Own { answer, of: ticket };
+            let status = answer.0.status;
+
+            if status.is_server_error() {
+                return Err(Failed(answer));
             }
 
-            if answer.0.status.is_success() {
-                Outcome::Kept(answer)
+            if answer.0.headers.contains_key(header::SET_COOKIE) {
+                return Ok(Outcome::Own { answer, of: ticket });
+            }
+
+            if status.is_success() {
+                Ok(Outcome::Kept(answer))
             } else {
-                Outcome::Shared(answer)
+                Ok(Outcome::Shared(answer))
             }
         })
         .instrument(span)
@@ -217,12 +238,13 @@ impl<K: Key> RouteCache<K> {
             detached.load::<C, _>(ticket, answer)
         };
         let ticket = Ticket::default();
-        let asked = start(Arc::clone(&ticket));
-        let load = async move { Ok::<_, std::convert::Infallible>(asked.await) };
-        let outcome = match self.cache.get_with(key.clone(), load).await {
+        let outcome = match self
+            .cache
+            .get_with(key.clone(), start(Arc::clone(&ticket)))
+            .await
+        {
             Ok(outcome) => outcome,
-            // The handler panicked: a failure of the server's own.
-            Err(error) => return Error::internal(error).into_response(),
+            Err(error) => return failed(&error),
         };
 
         match outcome {
@@ -230,11 +252,20 @@ impl<K: Key> RouteCache<K> {
             Outcome::Own { answer, of } if Arc::ptr_eq(&of, &ticket) => answer.into_response(),
             // Another request's answer, which sets its cookie: this one runs its own handler, which nothing keeps.
             Outcome::Own { .. } => match start(ticket).await {
-                Outcome::Kept(answer) | Outcome::Shared(answer) | Outcome::Own { answer, .. } => {
-                    answer.into_response()
-                }
+                Ok(
+                    Outcome::Kept(answer) | Outcome::Shared(answer) | Outcome::Own { answer, .. },
+                )
+                | Err(Failed(answer)) => answer.into_response(),
             },
         }
+    }
+}
+
+/// The answer of a load that failed: its 5xx, or a 500 of the server's own when the handler panicked.
+fn failed(error: &quoll_cache::Error) -> Response {
+    match error.downcast_ref::<Failed>() {
+        Some(Failed(answer)) => answer.clone().into_response(),
+        None => Error::internal(error.clone()).into_response(),
     }
 }
 

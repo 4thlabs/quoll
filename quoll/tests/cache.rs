@@ -85,6 +85,8 @@ struct App {
     version: Arc<AtomicU32>,
     /// Whether the note 9 is gone, which no write of the group says.
     gone: Arc<AtomicBool>,
+    /// Whether the store of the note 9 is down.
+    down: Arc<AtomicBool>,
 }
 
 impl App {
@@ -118,6 +120,13 @@ impl NotesServer for App {
 
         if id == 404 || (id == 9 && self.gone.load(Ordering::SeqCst)) {
             return Err(Error::not_found("no such note"));
+        }
+
+        if id == 9 && self.down.load(Ordering::SeqCst) {
+            return Err(Error::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the store is down",
+            ));
         }
 
         Ok(Response::new(Note {
@@ -664,7 +673,7 @@ async fn a_cached_route_checks_its_scopes_at_each_request() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stale_reload_that_is_not_a_success_is_no_failure_and_replaces_the_answer() {
+async fn a_stale_reload_that_answers_a_4xx_replaces_the_answer_and_logs_nothing() {
     let (log, _capture) = support::log::capture(false);
     let served = Served::start().await;
     let ana = served.client("ana");
@@ -686,4 +695,56 @@ async fn a_stale_reload_that_is_not_a_success_is_no_failure_and_replaces_the_ans
 
     assert_eq!(gone.status(), Some(StatusCode::NOT_FOUND));
     assert_eq!(served.runs(), 3, "the 404 is kept for no time");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_reload_that_answers_a_5xx_is_a_failure_and_the_stale_answer_is_still_served() {
+    let (log, _capture) = support::log::capture(false);
+    let served = Served::start().await;
+    let ana = served.client("ana");
+
+    assert_eq!(ana.notes().get(9).await.unwrap().run, 1);
+    served.app.down.store(true, Ordering::SeqCst);
+
+    // Stale: the kept answer at once, and a reload that answers 503, which no reader waits for.
+    advance(30 * SECOND).await;
+    assert_eq!(ana.notes().get(9).await.unwrap().run, 1);
+    sleep(2 * SECOND).await;
+    assert_eq!(served.runs(), 2);
+
+    let log = log.text();
+
+    assert!(
+        log.contains("WARN") && log.contains("the route answered 503"),
+        "{log}"
+    );
+    assert_eq!(
+        ana.notes().get(9).await.unwrap().run,
+        1,
+        "the stale answer, still served"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_5xx_goes_to_every_reader_of_its_load_and_is_not_kept() {
+    let served = Served::start().await;
+    let ana = served.client("ana");
+
+    served.app.down.store(true, Ordering::SeqCst);
+
+    let notes = ana.notes();
+    let (first, second) = tokio::join!(notes.get(9), notes.get(9));
+
+    assert_eq!(
+        first.unwrap_err().status(),
+        Some(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert_eq!(
+        second.unwrap_err().status(),
+        Some(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert_eq!(served.runs(), 1, "its readers share it");
+
+    served.app.down.store(false, Ordering::SeqCst);
+    assert_eq!(ana.notes().get(9).await.unwrap().run, 2, "not kept");
 }

@@ -447,8 +447,8 @@
 //!   it. The run has the caller, the arguments, the span and the [`RequestId`] of the request that
 //!   asks it, and the deadline of its [`server::timeout`], or 60 s: past it, it answers 503.
 //! - A success, `2xx`, is kept with its status, its headers and its body. Any other answer goes to the readers of its
-//!   run, and replaces the answer kept: the next reader runs the handler again. An answer with a `Set-Cookie` goes to
-//!   its own request alone, and is never kept.
+//!   run, and is not kept. A `4xx` replaces a stale answer. A `5xx` is a failure: a stale answer is still served, and
+//!   the failure is logged. An answer with a `Set-Cookie` goes to its own request alone, and is never kept.
 //! - A write of the group, a route of another method than `GET`, `HEAD` and `OPTIONS`, forgets every kept answer of
 //!   the group's cached routes once its handler succeeds, for every caller, or once it is dropped before it ends, cut
 //!   by [`server::timeout`] or by a client that hangs up. A write refused forgets nothing.
