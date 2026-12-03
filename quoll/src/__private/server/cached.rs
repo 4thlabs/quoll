@@ -24,9 +24,10 @@ use axum::response::{IntoResponse, Response};
 use http::request::Parts;
 use http::{Extensions, HeaderMap, StatusCode, header};
 use quoll_cache::{Cache, Expiry, Key, Policy};
+use tokio::time::Instant;
 use tracing::{Instrument, Span};
 
-use super::{Challenges, Logged, challenged};
+use super::{Challenges, challenged};
 use crate::server::RequestId;
 use crate::server::timeout::Deadline;
 use crate::{Error, Result};
@@ -107,7 +108,7 @@ impl<K> Expiry<Outcome, K> for Expiring {
 pub struct Detached {
     span: Span,
     id: Option<RequestId>,
-    deadline: Duration,
+    deadline: Instant,
 }
 
 impl Detached {
@@ -118,7 +119,7 @@ impl Detached {
             deadline: parts
                 .extensions
                 .get::<Deadline>()
-                .map_or(BOUND, |deadline| deadline.0),
+                .map_or_else(|| Instant::now() + BOUND, |deadline| deadline.0),
         }
     }
 
@@ -136,18 +137,11 @@ impl Detached {
     {
         let Self { span, id, deadline } = self.clone();
         let bounded = async move {
-            let Ok(answer) = tokio::time::timeout(deadline, answer).await else {
-                tracing::error!(
-                    ?deadline,
-                    "the load of a cached route took longer than its deadline, answered 503"
-                );
+            // A failure, which the cache logs when no reader waits, and `server::trace` for each reader.
+            let Ok(answer) = tokio::time::timeout_at(deadline, answer).await else {
+                let detail = "the server took longer than its deadline to answer";
 
-                let detail = format!("the server took longer than {deadline:?} to answer");
-                let mut response =
-                    Error::new(StatusCode::SERVICE_UNAVAILABLE, detail).into_response();
-
-                response.extensions_mut().insert(Logged);
-                return response;
+                return Error::new(StatusCode::SERVICE_UNAVAILABLE, detail).into_response();
             };
 
             answer.unwrap_or_else(|error| challenged::<C>(error.into_response()))
@@ -156,14 +150,15 @@ impl Detached {
         RequestId::scope(id, async move {
             let answer = read(bounded.await).await;
 
+            // A cookie is the asking request's own, whatever the status: no other reader gets it.
+            if answer.0.headers.contains_key(header::SET_COOKIE) {
+                return Ok(Outcome::Own { answer, of: ticket });
+            }
+
             let status = answer.0.status;
 
             if status.is_server_error() {
                 return Err(Failed(answer));
-            }
-
-            if answer.0.headers.contains_key(header::SET_COOKIE) {
-                return Ok(Outcome::Own { answer, of: ticket });
             }
 
             if status.is_success() {

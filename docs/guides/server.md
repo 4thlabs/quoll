@@ -256,8 +256,9 @@ does not change: the router calls it once per key, then serves its answer to the
 - The request is authenticated at each request, before the cache is read.
 - A `2xx` is kept. Any other answer goes to the requests that waited for it, and the next request runs the handler
   again. An answer with a `Set-Cookie` is never kept.
-- When a stale answer is reloaded, a `4xx` replaces it: the next request runs the handler. A `5xx` is a failure: the
-  stale answer is still served until `stale` ends, and the failure is logged as a `WARN`.
+- When a stale answer is reloaded, a `4xx` or an answer with a `Set-Cookie` replaces it: the next request runs the
+  handler. A `5xx` is a failure: the stale answer is still served until `stale` ends, and the failure is logged as a
+  `WARN`.
 - The readers of one key share one run of the handler. The run keeps going when its request is cancelled, and is
   bounded by `server::timeout`, or by 60 s: past it, the route answers 503.
 - A route of the group with another method than `GET`, `HEAD` and `OPTIONS` is a write: once its handler succeeds,

@@ -585,14 +585,15 @@ fn main() {}
 - A success, `2xx`, is kept, with its status, its headers and its body. Any other answer is not kept: the readers of that load get it.
   - A `5xx` is a failure of the load. A stale answer is still served, as RFC 5861's `stale-if-error`, and quoll-cache's `WARN` logs a failure that no reader waited for.
   - Any other answer, a `4xx`, is the resource's answer and no failure. The route cache's `Expiry` keeps it for no time, and nothing is logged. It replaces a stale answer: the next reader runs the handler again.
-- An answer with a `Set-Cookie` is never kept, and goes to its own request alone. The other readers of that load each run their own handler. The next reader starts a load again.
+  - A value kept for no time still holds its key's slot of the route's `capacity` until it is evicted or replaced, as quoll-cache keeps the last value of each key.
+- An answer with a `Set-Cookie`, whatever its status, a `5xx` included, is never kept, and goes to its own request alone. The other readers of that load each run their own handler. Like a `4xx`, it is kept for no time and replaces a stale answer: the next reader starts a load again.
 - The readers of one key share one run of the handler. Each request gives the cache its own run, with its caller, its arguments, its span, its `RequestId` and its deadline, through quoll-cache's `get_with`: the run of the request that asks the load is the one that runs.
   - A request that finds no answer asks a load, which its readers share. A request that finds the answer stale gets it at once, and its run reloads it in the background. A request that finds the answer fresh, or joins a load, drops its run unpolled.
   - A cookie set by the run of a stale reload has no reader, and is not kept.
 - The run happens in a task of its own, the key's worker:
   - in the span of the request that asks it, and with its `RequestId`;
   - not cancelled when that request is;
-  - bounded by `server::timeout`, which leaves its deadline in the request's extensions, or by 60 s without it. Past the deadline it answers 503, and nothing is kept.
+  - bounded by the deadline of `server::timeout`, the instant its earliest layer ends, which it leaves in the request's extensions, or by 60 s without it. Past the deadline it answers 503, a failure, logged once: by quoll-cache's `WARN` when no reader waits, else by `server::trace` for each reader.
 - A route of the group with another method than `GET`, `HEAD` and `OPTIONS` is a write. Once its handler returns a success, every kept answer of the group's cached routes is forgotten, for every caller. A write refused, with a 4xx or a 5xx, forgets nothing. There is no other way to forget a route's answers.
   - A write dropped before it ends forgets them too: it may have made its change, as a write cut by `server::timeout` or by a client that hangs up. Forgetting too much only costs a reload.
   - A load running when a write forgets still answers its readers, and keeps nothing: a reader that comes after the write runs the handler again.
