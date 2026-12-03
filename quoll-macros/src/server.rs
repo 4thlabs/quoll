@@ -17,6 +17,10 @@ use crate::fields::route_fields;
 use crate::model::{Api, Bounds, Param, Route, is_vec};
 use crate::scheme::{scheme_type, schemes_type};
 
+mod cached;
+
+use cached::{Caches, Names};
+
 /// The server's code of a group, behind the feature `server` of `quoll`: its trait, and the descriptor's impl of
 /// `Serve`, for any service of the trait, through which an api's router serves the group's routes.
 pub(crate) fn group(cx: &Cx) -> TokenStream {
@@ -332,11 +336,13 @@ fn serve_fn(cx: &Cx) -> TokenStream {
     let router = Ident::new("router", Span::mixed_site());
     let service = Ident::new("service", Span::mixed_site());
     let routes_table = Ident::new("routes", Span::mixed_site());
+    let caches = Caches::of(group);
+    let made = caches.made(group);
     let routes = group
         .routes
         .iter()
         .enumerate()
-        .map(|(index, route)| route_call(&routes_table, index, route));
+        .map(|(index, route)| route_call(&routes_table, index, route, &caches));
 
     quote! {
         impl<__QuollService: #server_trait> ::quoll::__private::server::Serve<__QuollService> for #descriptor {
@@ -349,6 +355,8 @@ fn serve_fn(cx: &Cx) -> TokenStream {
                 // slice keeps one signature of `Serve` for every group, whose length the type no longer says.
                 ::core::debug_assert_eq!(#routes_table.len(), #count, "a route of the table per route of the group");
 
+                #made
+
                 ::quoll::__private::server::Group::new(#router, #service)
                     #(#routes)*
                     .finish()
@@ -359,10 +367,19 @@ fn serve_fn(cx: &Cx) -> TokenStream {
 
 /// `.route::<Schemes, _, _>(&ROUTE, handler)`: the handler authenticates the request, reads the path, the query and
 /// the body, calls the service and answers; a 401 carries the challenges of `Schemes`, and every answer the route.
-fn route_call(routes: &Ident, index: usize, route: &Route) -> TokenStream {
-    let service = Ident::new("service", Span::mixed_site());
-    let request = Ident::new("request", Span::mixed_site());
-    let caller = Ident::new("caller", Span::mixed_site());
+fn route_call(routes: &Ident, index: usize, route: &Route, caches: &Caches) -> TokenStream {
+    let names = Names {
+        service: Ident::new("service", Span::mixed_site()),
+        request: Ident::new("request", Span::mixed_site()),
+        caller: Ident::new("caller", Span::mixed_site()),
+        credential: Ident::new("credential", Span::mixed_site()),
+    };
+    let Names {
+        service,
+        request,
+        caller,
+        ..
+    } = &names;
 
     let challenges = schemes_type(route.auth.as_ref().map_or(&[], |auth| &auth.schemes));
     let mut reads = Vec::new();
@@ -370,19 +387,22 @@ fn route_call(routes: &Ident, index: usize, route: &Route) -> TokenStream {
     // Before anything else is read: a request that is not authenticated learns nothing of the route's arguments, and
     // its body is never read.
     let caller_arg = route.auth.as_ref().map(|auth| {
-        if auth.optional {
-            reads.push(quote! {
-                let #caller = #request.authenticate_optional::<#challenges, _>(&*#service).await?;
-            });
-
-            return quote! { #caller.as_ref(), };
-        }
-
-        reads.push(quote! {
-            let #caller = #request.authenticate::<#challenges, _>(&*#service).await?;
+        // A cached route keeps the credential, for its key.
+        let read = caches.authenticate(index, route, &names).unwrap_or_else(|| {
+            if auth.optional {
+                quote! {
+                    let #caller = #request.authenticate_optional::<#challenges, _>(&*#service).await?;
+                }
+            } else {
+                quote! {
+                    let #caller = #request.authenticate::<#challenges, _>(&*#service).await?;
+                }
+            }
         });
 
-        if !auth.scopes.is_empty() {
+        reads.push(read);
+
+        if !auth.optional && !auth.scopes.is_empty() {
             let scopes = &auth.scopes;
 
             reads.push(quote! {
@@ -390,7 +410,15 @@ fn route_call(routes: &Ident, index: usize, route: &Route) -> TokenStream {
             });
         }
 
-        quote! { &#caller, }
+        caches
+            .caller_arg(index, route, caller)
+            .unwrap_or_else(|| {
+                if auth.optional {
+                    quote! { #caller.as_ref(), }
+                } else {
+                    quote! { &#caller, }
+                }
+            })
     });
 
     let path_params: Vec<&Param> = route.path_params().collect();
@@ -478,7 +506,10 @@ fn route_call(routes: &Ident, index: usize, route: &Route) -> TokenStream {
 
     let function = &route.name;
     let args = route.params.iter().map(|param| &param.name);
-    let call = quote! { #service.#function(#caller_arg #(#args),*).await };
+    let call = caches.forgetting(
+        route,
+        quote! { #service.#function(#caller_arg #(#args),*).await },
+    );
     let answer = match route.reply.as_deref() {
         None => quote_spanned! {route.span=> ::quoll::__private::server::no_content(#call) },
         Some(returned) => {
@@ -497,18 +528,30 @@ fn route_call(routes: &Ident, index: usize, route: &Route) -> TokenStream {
         }
     };
 
-    let request_pattern = if route.params.is_empty() && route.auth.is_none() {
-        quote! { _ }
-    } else if path_params.is_empty() {
-        quote! { #request }
-    } else {
-        quote! { mut #request }
-    };
+    let answer = caches.answer(index, route, &names, answer);
+    let request_pattern =
+        if route.params.is_empty() && route.auth.is_none() && !caches.is_cached(index) {
+            quote! { _ }
+        } else if path_params.is_empty() {
+            quote! { #request }
+        } else {
+            quote! { mut #request }
+        };
 
+    // The caches the handler holds, a clone of each for each request.
+    let held = caches.held(index, route);
     let handler = quote! {
-        |#service, #request_pattern| async move {
-            #(#reads)*
-            #answer
+        {
+            #(let #held = ::core::clone::Clone::clone(&#held);)*
+
+            move |#service, #request_pattern| {
+                #(let #held = ::core::clone::Clone::clone(&#held);)*
+
+                async move {
+                    #(#reads)*
+                    #answer
+                }
+            }
         }
     };
 

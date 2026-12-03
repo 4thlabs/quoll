@@ -242,6 +242,67 @@ impl NotesServer for App {
 # let _ = Api::router(ApiServices { notes: App });
 ```
 
+## Cached answers
+
+`#[cache(fresh = 30s, stale = 5min, capacity = 1000)]` on a `GET` route keeps its answers on the server. The handler
+does not change: the router calls it once per key, then serves its answer to the next readers.
+
+- `fresh` is how long an answer is served as it is. `stale`, 0 by default, is how long after that it is served at
+  once while the handler runs again to replace it. A duration is an integer and its unit: `ms`, `s`, `min`, `h` or `d`.
+- `capacity`, 10 000 by default, bounds the number of keys the route keeps.
+- The key is the request's credential and the route's arguments: two callers never share an answer. A route with no
+  authentication shares its answers between all callers. Each argument implements `Clone`, `Eq` and `Hash`, and so
+  does the credential of a scheme of the application's.
+- The request is authenticated at each request, before the cache is read.
+- A `2xx` is kept. Any other answer goes to the requests that waited for it, and the next request runs the handler
+  again. An answer with a `Set-Cookie` is never kept.
+- The readers of one key share one run of the handler. The run keeps going when its request is cancelled, and is
+  bounded by `server::timeout`, or by 60 s: past it, the route answers 503.
+- A route of the group with another method is a write: once its handler succeeds, the group's cached answers are
+  forgotten, for every caller.
+
+```rust
+use quoll::{Bearer, Created, Response, Result};
+
+quoll::api! {
+    pub api Api = "/api";
+
+    #[auth(Bearer)]
+    pub group Stats {
+        /// Costly, and the same for a while.
+        #[cache(fresh = 30s, stale = 5min)]
+        GET "/stats/{day}" => day(day: String) -> u64;
+        /// Forgets the answers of `day`, for every caller.
+        POST "/visits" => visit(page: String) -> Created<u64>;
+    }
+}
+
+#[derive(Debug, Default)]
+struct App;
+
+impl quoll::Authenticate<Bearer> for App {
+    type Caller = String;
+
+    async fn authenticate(&self, token: String) -> Result<String> {
+        Ok(token)
+    }
+}
+
+impl StatsServer for App {
+    async fn day(&self, _caller: &String, day: String) -> Result<Response<u64>> {
+        Ok(Response::new(day.len() as u64))
+    }
+
+    async fn visit(&self, _caller: &String, _page: String) -> Result<Response<u64>> {
+        Ok(Response::new(1))
+    }
+}
+# let _ = Api::router(ApiServices { stats: App });
+```
+
+The other values an app keeps, the answers of another API or of a database, are fields of its state: see
+[Caching](../cache.md).
+
 ## Layers
 
 `server::builder()` takes quoll's layers, and any tower layer, with `with`:

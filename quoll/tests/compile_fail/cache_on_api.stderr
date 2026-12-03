@@ -1,0 +1,5 @@
+error: `#[cache(...)]` goes on a `GET` route
+ --> tests/compile_fail/cache_on_api.rs:2:5
+  |
+2 |     #[cache(fresh = 30s)]
+  |     ^^^^^^^^^^^^^^^^^^^^^

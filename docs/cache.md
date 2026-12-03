@@ -686,3 +686,7 @@ fn main() {
 - `From<quoll_cache::Error> for quoll::Error`: the error the load gave, when it was a `quoll::Error`. Any other is a
   502 of the server's own, logged with its sources, and answered with its status alone. Its source is the cache's
   error, as the load gave it.
+- `#[cache(...)]` on a `GET` route keeps its answers in a `Cache` per route, read with `get_with`, each request giving
+  its own run of the handler: see [A route's answer](spec.md#a-routes-answer-cache).
+- `Hash` on `BasicCredential`, and on the credential of an alternative of schemes, so that a credential can be a key.
+- `server::timeout` leaves its deadline in the request's extensions, where a route's load reads it.

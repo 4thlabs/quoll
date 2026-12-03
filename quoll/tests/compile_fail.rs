@@ -11,12 +11,15 @@
 //!   parameter or the `T` of a `Created<T>`, or on `HEAD`; and a `quoll::group!` listed without a side its api has,
 //!   its server, its client or its document, one error whatever the features, as the api reaches its groups by their
 //!   descriptors alone; a scheme of an api that calls that does not implement `ClientScheme`, and an `impl Scheme`
-//!   written as before the split, with a `read`.
+//!   written as before the split, with a `read`; a `#[cache(...)]` on a write, a stream, a group or the api, twice, or
+//!   with a duration with no unit, no `fresh`, a setting twice or a capacity with a unit, in the files `cache_*`.
 //! - `tests/compile_fail_server/`, built with the feature `server`: what only the server's code checks, a route left
 //!   out of a service, a handler of the wrong signature, a status of no content on a route of a value or one that is
 //!   not a status, a body that is not `Deserialize`, a service that does not authenticate, and an argument the server
 //!   cannot receive owned, `&mut X`, `&&X` or `&impl Trait`, which a client alone takes; a service of a listed group
-//!   that lacks the group's trait, in `listed_service_without_its_trait`, and the router of an api that lists a group
+//!   that lacks the group's trait, in `listed_service_without_its_trait`, an argument or a scheme's credential of a
+//!   cached route with no `Hash`, in `cache_argument_without_hash` and `cache_credential_without_hash`, and the
+//!   router of an api that lists a group
 //!   with `#[server(none)]` called, in `router_of_a_group_not_served`; and the server's trait of a contract with
 //!   `#[server(none)]` implemented, rustc's own error, as the contract writes none.
 //! - `tests/compile_fail_server_alone/`, built with the feature `server` and not `client`: what the server reports

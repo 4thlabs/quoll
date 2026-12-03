@@ -62,7 +62,7 @@ mod page;
 mod request_id;
 pub(crate) mod send_timeout;
 mod skeleton;
-mod timeout;
+pub(crate) mod timeout;
 pub(crate) mod trace;
 
 pub use body_limit::body_limit;

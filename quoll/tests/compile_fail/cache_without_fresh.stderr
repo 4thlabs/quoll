@@ -1,0 +1,5 @@
+error: write `#[cache(fresh = 30s)]`, then `stale = 5min` or `capacity = 1000` if needed
+ --> tests/compile_fail/cache_without_fresh.rs:5:9
+  |
+5 |         #[cache(stale = 5min)]
+  |         ^^^^^^^^^^^^^^^^^^^^^^

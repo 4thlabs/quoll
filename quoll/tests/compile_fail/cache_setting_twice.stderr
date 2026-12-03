@@ -1,0 +1,5 @@
+error: this setting is given once: remove this one
+ --> tests/compile_fail/cache_setting_twice.rs:5:30
+  |
+5 |         #[cache(fresh = 30s, fresh = 1min)]
+  |                              ^^^^^^^^^^^^

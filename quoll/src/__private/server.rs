@@ -29,9 +29,11 @@ use crate::error::Repr;
 use crate::server::{body_limit, trace};
 use crate::{Authenticate, Error, Result, Route, Scoped, ServerScheme};
 
+mod cached;
 mod stream;
 
 pub use axum::routing::MethodFilter;
+pub use cached::{Detached, RouteCache};
 pub(crate) use stream::ended_on_stop;
 pub use stream::{Written, byte_stream, events, json_lines};
 
@@ -430,8 +432,19 @@ impl<A: Authenticate<S>, S: ServerScheme> Authenticates<S> for A {
     }
 }
 
+/// The credential the schemes `Self` read, named without the service: a field of the key of a cached route, which the
+/// macro writes as a struct. It is the [`Found`](Authenticates::Found) of each service that authenticates `Self`.
+pub trait Credentials {
+    /// The credential of the scheme, or of the first scheme of an alternative that the request carries.
+    type Found;
+}
+
+impl<S: ServerScheme> Credentials for S {
+    type Found = S::Credential;
+}
+
 /// The credential of one scheme of an alternative, or of the ones after it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Either<L, R> {
     /// The first scheme's.
     First(L),
@@ -442,6 +455,10 @@ pub enum Either<L, R> {
 /// Implements `Challenges` and `Authenticates` for a tuple of schemes: its first one, then the tuple of the others.
 macro_rules! alternatives {
     ($first:ident, $rest:ty; $($scheme:ident),+) => {
+        impl<$($scheme: ServerScheme),+> Credentials for ($($scheme,)+) {
+            type Found = Either<<$first as Credentials>::Found, <$rest as Credentials>::Found>;
+        }
+
         impl<$($scheme: ServerScheme),+> Challenges for ($($scheme,)+) {
             fn challenge(headers: &mut HeaderMap) {
                 $(<$scheme as Challenges>::challenge(headers);)+
@@ -478,6 +495,34 @@ macro_rules! alternatives {
 alternatives!(S1, S2; S1, S2);
 alternatives!(S1, (S2, S3); S1, S2, S3);
 alternatives!(S1, (S2, S3, S4); S1, S2, S3, S4);
+
+/// The caller `service` makes of `found`, the credential a request carries, `None` when it carries none.
+///
+/// # Errors
+///
+/// The error of `service`'s `authenticate` as it is.
+pub async fn caller<C, A>(service: &A, found: Option<A::Found>) -> Result<Option<A::Caller>>
+where
+    A: Authenticates<C>,
+{
+    match found {
+        Some(found) => <A as Authenticates<C>>::authenticate(service, found)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The caller of a route that takes a credential.
+///
+/// # Errors
+///
+/// A 401 when the request carries none.
+pub fn required<T>(caller: Option<T>) -> Result<T> {
+    caller.ok_or_else(|| {
+        Error::unauthorized("the request carries no credential, which this route takes")
+    })
+}
 
 /// Refuses a caller that lacks one of `scopes`, the scopes of a route's `#[auth(...)]`, every one of which it needs.
 ///
@@ -536,11 +581,7 @@ impl Request {
     {
         let caller = self.authenticate_optional::<C, A>(service);
 
-        async move {
-            caller.await?.ok_or_else(|| {
-                Error::unauthorized("the request carries no credential, which this route takes")
-            })
-        }
+        async move { required(caller.await?) }
     }
 
     /// The caller `service` makes of the credential of the schemes `C`, as [`authenticate`](Request::authenticate),
@@ -557,16 +598,27 @@ impl Request {
         A: Authenticates<C>,
     {
         // Read now, so that the future does not borrow the request, whose body is not `Sync`.
-        let found = <A as Authenticates<C>>::find(&self.parts);
+        let found = self.credential::<C, A>(service);
 
-        async move {
-            match found? {
-                Some(found) => <A as Authenticates<C>>::authenticate(service, found)
-                    .await
-                    .map(Some),
-                None => Ok(None),
-            }
-        }
+        async move { caller::<C, A>(service, found?).await }
+    }
+
+    /// The credential of the schemes `C` the request carries, `None` when it carries none, as `service` reads it: the
+    /// part of the key of a cached route that its caller gives. Only the headers and the query are read.
+    ///
+    /// # Errors
+    ///
+    /// A 401 for a credential that is not well formed.
+    pub fn credential<C, A>(&self, _service: &A) -> Result<Option<A::Found>>
+    where
+        A: Authenticates<C>,
+    {
+        <A as Authenticates<C>>::find(&self.parts)
+    }
+
+    /// What a cached route's load keeps of this request: its span, its id and its deadline.
+    pub fn detached(&self) -> Detached {
+        Detached::of(&self.parts)
     }
 
     /// The path's parameters, as axum reads them into `T`: the struct the macro writes for the route, a field per

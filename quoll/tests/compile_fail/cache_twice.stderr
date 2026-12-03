@@ -1,0 +1,5 @@
+error: a route takes one `#[cache(...)]`: remove this one
+ --> tests/compile_fail/cache_twice.rs:6:9
+  |
+6 |         #[cache(fresh = 1min)]
+  |         ^^^^^^^^^^^^^^^^^^^^^^
