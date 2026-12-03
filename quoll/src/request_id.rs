@@ -1,0 +1,61 @@
+//! The id of a request, in `X-Request-Id`: what the server's `request_id()` makes when the caller gives none to
+//! keep, and the client's `request_id()` sends.
+
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use http::{HeaderName, HeaderValue};
+
+/// The header a request id travels in, both ways.
+pub(crate) const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+
+/// A new id, written as a UUID v4, `8f14e45f-ceea-467a-9d1e-5b1c2b6b8e23`, which log tools read.
+///
+/// Its 122 random bits are a keyed hash of a counter: the keys are drawn once per process by `RandomState`, so ids
+/// differ across processes and never repeat within one, and nothing can fail at a request, as a call to the system's
+/// randomness may.
+pub(crate) fn made() -> HeaderValue {
+    static KEYS: LazyLock<(RandomState, RandomState)> =
+        LazyLock::new(|| (RandomState::new(), RandomState::new()));
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let random = (u128::from(KEYS.0.hash_one(count)) << 64) | u128::from(KEYS.1.hash_one(count));
+    // The version, 4, in the 13th digit, and the variant, `10` in binary, in the two high bits of the 17th.
+    let bits = (random & !((0xf << 76) | (0b11 << 62))) | (0x4 << 76) | (0b10 << 62);
+    let text = format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        bits >> 96,
+        (bits >> 80) & 0xffff,
+        (bits >> 64) & 0xffff,
+        (bits >> 48) & 0xffff,
+        bits & 0xffff_ffff_ffff,
+    );
+
+    HeaderValue::try_from(text).expect("hex digits and `-` are a header's value")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_made_id_is_a_uuid_v4() {
+        let id = made();
+        let text = id.to_str().expect("a made id is ASCII");
+        let groups: Vec<usize> = text.split('-').map(str::len).collect();
+
+        assert_eq!(groups, [8, 4, 4, 4, 12], "{text}");
+        assert!(text.chars().all(|c| c == '-' || c.is_ascii_hexdigit()));
+        assert_eq!(&text[14..15], "4", "{text}");
+        assert!("89ab".contains(&text[19..20]), "{text}");
+    }
+
+    #[test]
+    fn made_ids_differ() {
+        let ids: std::collections::HashSet<_> = (0..1000).map(|_| made()).collect();
+
+        assert_eq!(ids.len(), 1000);
+    }
+}

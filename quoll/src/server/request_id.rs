@@ -2,20 +2,15 @@
 
 use std::convert::Infallible;
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::Request;
 use axum::response::IntoResponse;
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderValue};
 use tower_service::Service;
 
 use super::skeleton::layer_and_service;
 use super::trace;
-
-/// The header a request id travels in, both ways.
-const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+use crate::request_id::{X_REQUEST_ID, made};
 
 /// The longest request id kept from a caller, in bytes.
 const MAX_LEN: usize = 128;
@@ -78,32 +73,6 @@ impl fmt::Display for RequestId {
 /// id as it is, and an id a caller writes must not forge another line.
 fn is_kept(id: &[u8]) -> bool {
     (1..=MAX_LEN).contains(&id.len()) && id.iter().all(|byte| byte.is_ascii_graphic())
-}
-
-/// A new id, written as a UUID v4, `8f14e45f-ceea-467a-9d1e-5b1c2b6b8e23`, which log tools read.
-///
-/// Its 122 random bits are a keyed hash of a counter: the keys are drawn once per process by `RandomState`, so ids
-/// differ across processes and never repeat within one, and nothing can fail at a request, as a call to the system's
-/// randomness may.
-fn made() -> HeaderValue {
-    static KEYS: LazyLock<(RandomState, RandomState)> =
-        LazyLock::new(|| (RandomState::new(), RandomState::new()));
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let random = (u128::from(KEYS.0.hash_one(count)) << 64) | u128::from(KEYS.1.hash_one(count));
-    // The version, 4, in the 13th digit, and the variant, `10` in binary, in the two high bits of the 17th.
-    let bits = (random & !((0xf << 76) | (0b11 << 62))) | (0x4 << 76) | (0b10 << 62);
-    let text = format!(
-        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-        bits >> 96,
-        (bits >> 80) & 0xffff,
-        (bits >> 64) & 0xffff,
-        (bits >> 48) & 0xffff,
-        bits & 0xffff_ffff_ffff,
-    );
-
-    HeaderValue::try_from(text).expect("hex digits and `-` are a header's value")
 }
 
 /// Gives each request an id: the caller's `X-Request-Id` when it is one to keep, or a new one, a UUID v4.
@@ -172,25 +141,6 @@ layer_and_service! {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_made_id_is_a_uuid_v4() {
-        let id = RequestId(made());
-        let text = id.as_str();
-        let groups: Vec<usize> = text.split('-').map(str::len).collect();
-
-        assert_eq!(groups, [8, 4, 4, 4, 12], "{text}");
-        assert!(text.chars().all(|c| c == '-' || c.is_ascii_hexdigit()));
-        assert_eq!(&text[14..15], "4", "{text}");
-        assert!("89ab".contains(&text[19..20]), "{text}");
-    }
-
-    #[test]
-    fn made_ids_differ() {
-        let ids: std::collections::HashSet<_> = (0..1000).map(|_| made()).collect();
-
-        assert_eq!(ids.len(), 1000);
-    }
 
     #[test]
     fn a_caller_id_is_kept_when_printable_and_short() {

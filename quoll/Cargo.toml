@@ -47,7 +47,6 @@ client = [
     "dep:tokio",
     "dep:tracing",
     "dep:url",
-    "dep:uuid",
 ]
 
 [dependencies]
@@ -108,8 +107,6 @@ tower-service = { version = "0.3", optional = true }
 tracing = { version = "0.1", optional = true }
 # The origin of the api, which the client compares with each request's.
 url = { version = "2", optional = true }
-# The `X-Request-Id` of `client::request_id`.
-uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]
 # An error a load returns with `?`, whose logs the tests read through `log::Scrubbed`.
