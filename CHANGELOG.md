@@ -22,6 +22,11 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.13.0" }
 - **Many calls at once, in the client guide**: a `buffer_unordered` fan-out of calls that borrow their arguments,
   `Send`, with the calls collected first ([#150](https://github.com/4thlabs/quoll/issues/150)).
 
+### Changed
+
+- **`quoll-cache` hits under threads**: the keys are split into shards, one per 64 keys of capacity and 16 at most; a
+  new key evicts the least recently read of its shard, row 19 ([#165](https://github.com/4thlabs/quoll/issues/165)).
+
 ## [0.13.0] - 2026-12-03
 
 ### Added

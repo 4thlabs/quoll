@@ -1,10 +1,11 @@
-//! The keys of a cache, at most `capacity` of them, the least recently read evicted first.
+//! The keys of a cache, at most `capacity` of them, the least recently read of a shard evicted first.
 //!
-//! One table holds every key's state, under one lock (see [`crate::table`]), and one worker per busy key acts on it
-//! (see [`crate::worker`]). Every change from outside goes through [`Family::with_entry`]: the entry found or made,
-//! changed, then settled, which gives its key a worker when it has work and none. The worker is spawned once the lock
-//! is released, on the current runtime. With none, the work waits in the entry for the key's next call: the cache
-//! keeps no runtime of its own.
+//! The keys are split by their hash into shards: one per 64 keys of capacity, 16 at most and one at least. Each shard
+//! is a table that holds its keys' state and its part of the capacity, under a lock of its own (see [`crate::table`]),
+//! and one worker per busy key acts on it (see [`crate::worker`]). Every change from outside goes through
+//! [`Family::with_entry`]: the entry found or made, changed, then settled, which gives its key a worker when it has
+//! work and none. The worker is spawned once the lock is released, on the current runtime. With none, the work waits in
+//! the entry for the key's next call: the cache keeps no runtime of its own.
 //!
 //! The map grows as keys come, so that a cache of one value holds one key's room. The bound is kept by hand rather
 //! than by the map, so that a key whose load runs is never evicted.
@@ -24,6 +25,11 @@ use crate::{Changes, Error, Policy};
 
 /// The keys a cache holds when its builder gives no other bound.
 pub(crate) const CAPACITY: usize = 10_000;
+
+/// The keys of capacity that make a shard: a cache has one shard per 64 keys of its capacity, and one at least.
+const KEYS_PER_SHARD: usize = 64;
+/// The shards of a cache at most.
+const MAX_SHARDS: usize = 16;
 
 /// What loads the value of a key.
 pub(crate) type Loader<K, V> = Arc<dyn Fn(K) -> BoxFuture<'static, Result<V, Error>> + Send + Sync>;
@@ -46,7 +52,7 @@ pub(crate) struct Inner<K, V> {
     pub(crate) loader: Loader<K, V>,
     /// The hasher of the keys, run out of the lock: the table keeps each key's hash.
     hasher: RandomState,
-    table: Mutex<Table<K, V>>,
+    tables: Box<[Mutex<Table<K, V>>]>,
 }
 
 impl<K, V> Family<K, V>
@@ -60,7 +66,9 @@ where
                 chooser,
                 loader,
                 hasher: RandomState::new(),
-                table: Mutex::new(Table::new(capacity)),
+                tables: parts(capacity)
+                    .map(|part| Mutex::new(Table::new(part)))
+                    .collect(),
             }),
         }
     }
@@ -121,26 +129,35 @@ where
         // The user's `Hash`, out of the lock, then its `Eq`, before any change.
         let hash = self.inner.hasher.hash_one(key);
 
-        self.remove(|table| table.find(hash, key).into_iter().collect());
+        self.remove(self.inner.shard(hash), |table| {
+            table.find(hash, key).into_iter().collect()
+        });
     }
 
     pub(crate) fn invalidate_all(&self) {
-        self.remove(Table::all);
+        for shard in 0..self.inner.tables.len() {
+            self.remove(shard, Table::all);
+        }
     }
 
     /// Invalidates each key that `predicate` holds. The predicate is the user's code: it runs out of the lock, on the
     /// keys as they are stored, then each key chosen is found again as the same `Arc`.
     pub(crate) fn invalidate_where(&self, predicate: impl Fn(&K) -> bool) {
-        let keys = self.inner.lock().keys();
+        let keys: Vec<_> = (0..self.inner.tables.len())
+            .flat_map(|shard| self.inner.lock_shard(shard).keys())
+            .collect();
         let (chosen, others): (Vec<_>, Vec<_>) =
             keys.into_iter().partition(|(_, key)| predicate(key));
 
-        self.remove(|table| {
-            chosen
-                .iter()
-                .filter_map(|(hash, key)| table.find_same(*hash, key))
-                .collect()
-        });
+        for shard in 0..self.inner.tables.len() {
+            self.remove(shard, |table| {
+                chosen
+                    .iter()
+                    .filter(|(hash, _)| self.inner.shard(*hash) == shard)
+                    .filter_map(|(hash, key)| table.find_same(*hash, key))
+                    .collect()
+            });
+        }
         // The last `Arc` of a key removed meanwhile may be one of these: dropped out of the lock.
         drop((chosen, others));
     }
@@ -176,7 +193,7 @@ where
         let mut key = Some(key);
         let mut dropped = Vec::new();
         let settled = {
-            let mut table = self.inner.lock();
+            let mut table = self.inner.lock(hash);
 
             table
                 .entry(hash, &mut key, touch, &mut dropped)
@@ -203,12 +220,12 @@ where
 
     /// Removes the entries that `chosen` gives, under the lock, then drops what they held and spawns the workers of
     /// the loads they had asked for, out of it.
-    fn remove(&self, chosen: impl FnOnce(&Table<K, V>) -> Vec<At>) {
+    fn remove(&self, shard: usize, chosen: impl FnOnce(&Table<K, V>) -> Vec<At>) {
         let mut dropped = Vec::new();
         let mut spawns = Vec::new();
 
         {
-            let mut table = self.inner.lock();
+            let mut table = self.inner.lock_shard(shard);
 
             for at in chosen(&table) {
                 table.remove(at, &self.inner, &mut dropped, &mut spawns);
@@ -242,7 +259,7 @@ where
             return;
         };
         let spawn = {
-            let mut table = inner.lock();
+            let mut table = inner.lock(self.hash);
 
             table
                 .find_same(self.hash, &self.key)
@@ -261,7 +278,9 @@ impl<K, V> Drop for Follower<K, V> {
             return;
         };
         let mut removed = Vec::new();
-        let told = inner.lock().unfollow(self.hash, &self.key, &mut removed);
+        let told = inner
+            .lock(self.hash)
+            .unfollow(self.hash, &self.key, &mut removed);
 
         // What the last follower took out of the entry, out of the lock.
         drop((told, removed));
@@ -281,11 +300,31 @@ impl<K, V> WeakFamily<K, V> {
     }
 }
 
+/// The part of the capacity of each shard: one shard per [`KEYS_PER_SHARD`] keys, [`MAX_SHARDS`] at most, the parts
+/// equal but for one more key in each of the first ones, so that they add up to `capacity`.
+fn parts(capacity: usize) -> impl Iterator<Item = usize> {
+    let shards = (capacity / KEYS_PER_SHARD).clamp(1, MAX_SHARDS);
+
+    (0..shards).map(move |shard| capacity / shards + usize::from(shard < capacity % shards))
+}
+
 impl<K, V> Inner<K, V> {
-    pub(crate) fn lock(&self) -> MutexGuard<'_, Table<K, V>> {
+    /// The shard of a key, from bits 32 and up of its hash: a table's buckets take the low bits, so the keys of a
+    /// shard still spread over all of its buckets.
+    fn shard(&self, hash: u64) -> usize {
+        ((hash >> 32) as usize) % self.tables.len()
+    }
+
+    pub(crate) fn lock(&self, hash: u64) -> MutexGuard<'_, Table<K, V>> {
+        self.lock_shard(self.shard(hash))
+    }
+
+    fn lock_shard(&self, shard: usize) -> MutexGuard<'_, Table<K, V>> {
         // The one user code that runs under the lock is a key's `Eq`, in `Table::find`, before any change: a panic in
         // it leaves the table as it was, and the lock's poison means nothing.
-        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+        self.tables[shard]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -293,6 +332,38 @@ impl<K, V> Clone for Family<K, V> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parts;
+
+    #[test]
+    fn a_cache_has_one_shard_per_64_keys_of_capacity_and_16_at_most() {
+        let shards = |capacity| parts(capacity).count();
+
+        assert_eq!(shards(0), 1);
+        assert_eq!(shards(127), 1);
+        assert_eq!(shards(128), 2);
+        assert_eq!(shards(1_000), 15);
+        assert_eq!(shards(1_024), 16);
+        assert_eq!(shards(10_000), 16);
+    }
+
+    #[test]
+    fn the_parts_of_the_shards_add_up_to_the_capacity() {
+        for capacity in [
+            0, 1, 63, 64, 127, 128, 1_000, 1_023, 1_024, 10_000, 1_000_003,
+        ] {
+            let parts: Vec<_> = parts(capacity).collect();
+
+            assert_eq!(parts.iter().sum::<usize>(), capacity, "capacity {capacity}");
+            assert!(
+                parts.windows(2).all(|pair| pair[0] - pair[1] <= 1),
+                "capacity {capacity}"
+            );
         }
     }
 }

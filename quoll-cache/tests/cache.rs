@@ -1347,15 +1347,25 @@ async fn the_error_keeps_the_source_of_the_loaders_error() {
 async fn a_cache_holds_10_000_keys_by_default() {
     let source = Source::new(Duration::ZERO);
     let cache = keyed(Policy::fresh(60 * SECOND), &source);
+    // Each value kept holds one count of it: the values the cache holds, whatever the shard of their key.
+    let held = Arc::new(());
+    let counted: Cache<Arc<()>, u32> = Cache::builder()
+        .source(&held)
+        .build(|held: Arc<()>, _| async move { Ok::<_, std::convert::Infallible>(held) });
 
-    for key in 0..=10_000 {
+    for key in 0..20_000 {
         cache.get(key).await.unwrap();
+        drop(counted.get(key).await.unwrap());
     }
 
-    cache.get(1).await.unwrap();
-    assert_eq!(source.loads(), 10_001, "1 is kept");
+    assert_eq!(Arc::strong_count(&held) - 2, 10_000, "10 000 values held");
+    // The last 625 keys read are each among the last 625 of their shard: a 16th of the capacity.
+    for key in 20_000 - 625..20_000 {
+        cache.get(key).await.unwrap();
+    }
+    assert_eq!(source.loads(), 20_000, "the keys read last are kept");
     cache.get(0).await.unwrap();
-    assert_eq!(source.loads(), 10_002, "0 was evicted");
+    assert_eq!(source.loads(), 20_001, "0 was evicted");
 }
 
 // Model: row 19, holds 7.

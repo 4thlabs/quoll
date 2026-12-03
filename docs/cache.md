@@ -136,6 +136,8 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
   its window or at its reload time, whichever comes first. With neither, it has no due time.
 - **Never**: a time 100 years away or more is no time at all. Such a window, reload or wait never comes.
 - **Evictable**: the key has no running load, no orphan, and no asked load whose worker exists.
+- **Shard**: a cache has one shard per 64 keys of its capacity, 16 at most and one at least. The key's hash picks its
+  shard. Each shard holds an equal part of the capacity, and the parts add up to it.
 - **A call of the key**: every method of the cache that names the key, and each `next()` of its `Changes`. A call
   made from a runtime gives the key a worker there, when the key is due and has none. A call made off a runtime
   leaves the work in the key until its next call.
@@ -162,7 +164,7 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | 16 | a load fails or panics | its key's load, a value kept | failing, with its error and the next wait; its last load ended now; then row 19 | its readers: the error; with no reader, a `WARN` whose `retry_in` is the time until due; the followers: rule F | what is due next |
 | 17 | a load fails or panics | its key's load, no value | as it was, with no wait; its last load ended now; then row 19 | its readers: the error; with no reader, the same `WARN` | what is due next |
 | 18 | a load ends | an orphan | as it was; then row 19 | its readers: its outcome | the asked load |
-| 19 | a new key, or the end of a load, past the capacity | the oldest evictable key, but the key just made | absent | its followers: `None`; the readers of its asked load: an `Error`, "dropped" | nothing |
+| 19 | a new key, or the end of a load, past its shard's part of the capacity | the oldest evictable key of that shard, but the key just made | absent | its followers: `None`; the readers of its asked load: an `Error`, "dropped" | nothing |
 | 20 | the worker's runtime stops | a worker | no worker, and no load running or asked; the value, the window, the wait and the followers stay; then row 19 | the readers of those loads: an `Error`, "dropped" | the key's next call, or a follower waiting in `next()`, starts a worker |
 | 21 | the key is not due | a worker, idle | no worker, and absent if nothing is left | nobody | nothing |
 
@@ -187,8 +189,8 @@ follower that waits in `next()` is told the state as soon as it changes, and onl
 5. **A key has a task only while it has work.** A key has a worker exactly while a load runs or something is due,
    and a call from a runtime started that worker.
 6. **A key has an entry only while it holds something.**
-7. **The capacity.** A cache holds no more keys than its capacity, but for the keys whose load runs or is about to
-   start, an orphan's key included, and the key just made.
+7. **The capacity.** A shard holds no more keys than its part of the capacity, and so a cache no more than its
+   capacity, but for the keys whose load runs or is about to start, an orphan's key included, and the key just made.
 8. **No load comes from elsewhere.** Every load comes from a row: a read with no usable value, a stale read, a
    refresh, a window, or a warm reload.
 
@@ -540,10 +542,12 @@ async fn main() {
 ## Capacity
 
 - A cache holds 10 000 keys at most. `max_capacity(n)` sets another bound.
-- A new key past the bound, and the end of each load past it, evict the key least recently read, with its value and
-  its warm reloads (row 19). A key whose load runs or is about to start is not evicted, nor one whose load still runs
-  after an invalidation, nor the key just made: the keys that load together stay past the bound until their loads
-  end.
+- A new key past its shard's part of the bound, and the end of each load past it, evict the key of that shard least
+  recently read, with its value and its warm reloads (row 19). A cache of 128 keys or more has several shards (Shard,
+  in the model): it may evict a key while it holds a few keys fewer than its bound, 2 % to 6 % fewer when it was read
+  as many distinct keys as its bound, and it always keeps the last 1/16 of its bound read, whatever their shards. A
+  key whose load runs or is about to start is not evicted, nor one whose load still runs after an invalidation, nor
+  the key just made: the keys that load together stay past the bound until their loads end.
 - With fewer keys than the loads that run at once, a key whose load ends is evicted at once, even one read more
   recently than the keys that load. With `max_capacity(1)` and a long load of one key running, each read of another
   key loads it.

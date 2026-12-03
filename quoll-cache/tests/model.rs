@@ -847,9 +847,16 @@ impl ReferenceStateMachine for Reference {
     type Transition = Op;
 
     fn init_state() -> BoxedStrategy<Model> {
-        prop_oneof![3 => Just(1usize), 3 => Just(2usize), 3 => Just(16usize), 1 => Just(0usize)]
-            .prop_map(Model::new)
-            .boxed()
+        // A capacity of 1 024 runs every row but 19 on 16 shards: the model's keys never fill it.
+        prop_oneof![
+            3 => Just(1usize),
+            3 => Just(2usize),
+            3 => Just(16usize),
+            2 => Just(1024usize),
+            1 => Just(0usize),
+        ]
+        .prop_map(Model::new)
+        .boxed()
     }
 
     fn transitions(state: &Model) -> BoxedStrategy<Op> {

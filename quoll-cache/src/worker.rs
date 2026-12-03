@@ -126,7 +126,7 @@ where
         };
         let mut removed = Vec::new();
         let step = inner
-            .lock()
+            .lock(guard.hash)
             .step(guard.hash, &guard.key, guard.id, &mut removed);
 
         // Out of the lock.
@@ -177,7 +177,7 @@ where
     let outcome = loaded.map(|(value, policy)| Arc::new(Kept::new(value, now, policy)));
     let mut removed = Vec::new();
     let finished = match guard.inner.upgrade() {
-        Some(inner) => inner.lock().finish(
+        Some(inner) => inner.lock(guard.hash).finish(
             guard.hash,
             &guard.key,
             id,
@@ -238,9 +238,10 @@ impl<K, V> Drop for Guard<K, V> {
         // worker that panics would panic again in the worker a follower starts: its followers are not woken.
         let stopped = !self.panicked;
         let mut removed = Vec::new();
-        let next = inner
-            .lock()
-            .forget(self.hash, &self.key, self.id, stopped, &mut removed);
+        let next =
+            inner
+                .lock(self.hash)
+                .forget(self.hash, &self.key, self.id, stopped, &mut removed);
 
         drop((next, removed));
     }
