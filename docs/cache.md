@@ -9,7 +9,7 @@ with no dependency on `quoll`:
 
 ```toml
 [dependencies]
-quoll-cache = { git = "https://github.com/4thlabs/quoll", tag = "v0.12.0" }
+quoll-cache = { git = "https://github.com/4thlabs/quoll", tag = "v0.13.0" }
 ```
 
 ## The API
