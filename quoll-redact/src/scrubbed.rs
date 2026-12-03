@@ -64,8 +64,11 @@ use crate::text::scrubbed_bytes;
 /// After an `authorization` or a `proxy-authorization` name, a scheme of IANA's registry stays with its blanks, such as
 /// `Basic`, `Bearer`, `Digest` or `Negotiate`, and the credential after it is masked: `authorization: Basic REDACTED`.
 /// Any other word is masked with the credential: `authorization: permission denied` shows as `authorization: REDACTED`.
+/// The credential is read as any value is, quoted or around ANSI codes: `authorization: Bearer "REDACTED"`.
 /// Parameters that are not quoted, as `Digest` writes them, are masked up to the end of their field:
-/// `authorization: Digest REDACTED`. A cookie that is not quoted is masked whole: `cookie: REDACTED`.
+/// `authorization: Digest REDACTED`. A cookie that is not quoted is masked whole, and so is a `set-cookie`, its
+/// attributes with it: `cookie: REDACTED`, `set-cookie: REDACTED`. A `"` in it, or a pair's value in `'` or a
+/// backtick, masks it up to the end of its field.
 ///
 /// `Bearer`, written so, masks the word after it, but a `name=value`: `Bearer token expired` shows as
 /// `Bearer REDACTED expired`. A `bearer` written in another case is a token after an `authorization` name, or when it
@@ -99,6 +102,11 @@ use crate::text::scrubbed_bytes;
 /// - A member of a JSON line whose value is a number is kept: `"token":12345`.
 /// - A quoted value ends at its first closing quote, a word after it or not: `password: "a"b c"` as
 ///   `password: "REDACTED"b c"`.
+/// - A value written over several lines, as `{:#?}` writes a container, is masked up to the end of its first line:
+///   the members on the lines after it stay, `inner: "x"`.
+/// - `key`, `auth` and `sig` after an `&` that JSON escapes, `\u0026key=abc`, are no pair of a query: they stay.
+/// - A key of the app is matched with its own joiners: `user.pin` masks `a.user.pin`, but not `user::pin` nor
+///   `user[pin]`.
 ///
 /// In these, the scan masks text that is no secret:
 ///
@@ -111,12 +119,14 @@ use crate::text::scrubbed_bytes;
 ///   `authorization: Digest REDACTED`;
 /// - after a name, a quoted text that begins with a blank, when a later quote is followed by a blank:
 ///   `Foo { a: "token: ", b: 1, c: " d" }` as `Foo { a: "token: "REDACTED" d" }`;
-/// - the attributes of a quoted `set-cookie`;
+/// - the attributes of a `set-cookie`, masked with its cookie;
+/// - the host of a URL whose user is a sensitive name, masked as its value: `https://token:abc@h/p` as
+///   `https://REDACTED:REDACTED`;
 /// - a container that never closes, up to the end of the string it is in: an apostrophe in it, `password: [it's]`,
 ///   opens a string that its `]` is part of.
 ///
 /// The app keeps the headers it logs out of these cases when it marks them sensitive, so that their `Debug` shows
-/// `Sensitive`.
+/// `Sensitive`. Outside a JSON line, the writer masks that word too: `"authorization": REDACTED`.
 ///
 /// # Panics
 ///
@@ -138,8 +148,8 @@ impl<W: Write> Scrubbed<W> {
 
     /// Scrubs what is written to `inner`, the values of `keys` masked too: the names of the app's own keys that hold a
     /// secret, compared in any case. A key may be compound, over letters, digits and `_ - . [ ]`: `user.pin` or
-    /// `filter[token]`. It also matches a name that ends with it after a `.`, a `::` or a `[`: `user.pin` masks
-    /// `a.user.pin`.
+    /// `filter[token]`. It matches a name written as it is, its joiners included, or one that ends with it after a
+    /// `.`, a `::` or a `[`: `user.pin` masks `user.pin` and `a.user.pin`, not `user::pin`.
     pub fn with_keys(inner: W, keys: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let keys: Arc<[String]> = keys.into_iter().map(Into::into).collect();
 

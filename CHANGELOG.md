@@ -46,7 +46,7 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.13.0" }
 - **`Scrubbed` reads compound names**: `db.password`, `?user[password]=`, `http::header::authorization`, and
   `with_keys` takes `user.pin` ([#162](https://github.com/4thlabs/quoll/issues/162)).
 - **`Scrubbed` masks credential headers**: `authorization: Basic REDACTED`, `authorization: REDACTED` for an unknown
-  scheme, `x-api-key`, `cookie`, `set-cookie` ([#162](https://github.com/4thlabs/quoll/issues/162)).
+  scheme, `x-api-key`, `cookie`, and `set-cookie: REDACTED` whole ([#162](https://github.com/4thlabs/quoll/issues/162)).
 - **`Scrubbed` masks a sensitive list, object or wrapper whole**: `password: REDACTED` for `Some(..)`, `[..]` or
   `Secret { .. }`, `"REDACTED"` in a JSON line, and backtick values ([#162](https://github.com/4thlabs/quoll/issues/162)).
 
