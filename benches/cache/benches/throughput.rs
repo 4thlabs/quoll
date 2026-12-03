@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use divan::Bencher;
 use quoll_cache_benches::{
-    Bench, Large, Loads, MiniMoka, MokaFuture, MokaSync, QuickCache, Quoll, Rng, Size, Small,
-    block_on, runtime,
+    Bench, Large, Loads, MiniMoka, MokaFuture, MokaSync, QuickCache, Quoll, Size, Small, block_on,
+    keys, loaded, pick, runtime,
 };
 
 /// The keys read by `hit` and `mixed`.
@@ -45,8 +45,6 @@ fn main() {
 }
 
 thread_local! {
-    /// The generator of each thread, from a seed of its own.
-    static RNG: Cell<Option<Rng>> = const { Cell::new(None) };
     /// The slot of each thread, which makes its keys of `miss` its own.
     static SLOT: u64 = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     /// The keys of `miss` this thread made.
@@ -82,38 +80,6 @@ impl<C: Bench> Drop for Fresh<'_, C> {
     fn drop(&mut self) {
         self.cache.invalidate(&self.key);
     }
-}
-
-/// The seed of the next thread's generator.
-static SEED: AtomicU64 = AtomicU64::new(1);
-
-/// A number in `0..n`, from this thread's generator.
-fn pick(n: u64) -> u64 {
-    RNG.with(|cell| {
-        let mut rng = cell
-            .take()
-            .unwrap_or_else(|| Rng::new(SEED.fetch_add(0x9E37_79B9, Ordering::Relaxed)));
-        let picked = rng.below(n);
-
-        cell.set(Some(rng));
-        picked
-    })
-}
-
-/// The keys `0..n`, made before the time starts.
-fn keys<S: Size>(n: u64) -> Vec<S::Key> {
-    (0..n).map(S::key).collect()
-}
-
-/// A cache of `capacity` that holds `keys`.
-fn loaded<C: Bench>(capacity: u64, keys: &[<C::S as Size>::Key]) -> C {
-    let cache = C::new(capacity, Loads::default());
-
-    for key in keys {
-        cache.get(key);
-    }
-
-    cache
 }
 
 fn hit<C: Bench>(bencher: Bencher) {

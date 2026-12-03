@@ -33,3 +33,7 @@ harness = false
 [[bench]]
 name = "hit_ratio"
 harness = false
+
+[[bench]]
+name = "route"
+harness = false

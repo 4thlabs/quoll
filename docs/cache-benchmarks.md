@@ -19,6 +19,7 @@ cd benches/cache
 cargo bench --bench throughput                  # every timed bench, about a minute
 cargo bench --bench throughput -- small::hit    # the benches whose name holds `small::hit`
 cargo bench --bench hit_ratio                   # the hit ratios and what `evict` keeps, under a minute
+cargo bench --bench route                       # a request's own work, then a hit
 ```
 
 `QUOLL_BENCH_WORKERS=2 cargo bench` runs the loads of `quoll-cache` on a runtime of 2 workers, rather than one per
