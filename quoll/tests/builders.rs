@@ -18,12 +18,15 @@ use reqwest::StatusCode;
 use reqwest::header::{CONTENT_TYPE, HeaderValue, LOCATION};
 use reqwest::redirect::Policy;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 
 use crate::support::log::Log;
+use crate::support::served::served;
 
 mod support {
+    pub(crate) mod bound;
     pub(crate) mod log;
+    pub(crate) mod served;
 }
 
 quoll::api! {
@@ -493,42 +496,14 @@ async fn a_layer_of_the_application_s_keeps_its_place() {
     }
 }
 
-/// Serves the api with `builder` on a free port of 127.0.0.1, on a task: its URL, the sender that stops it, and the
-/// task, which ends with what `serve_on` returned.
-async fn served(
-    builder: server::Builder,
-    app: &App,
-) -> (
-    String,
-    oneshot::Sender<()>,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a port of 127.0.0.1 is free");
-    let url = format!(
-        "http://{}",
-        listener
-            .local_addr()
-            .expect("a bound listener has an address")
-    );
-    let (stop, stopped) = oneshot::channel::<()>();
-    let builder = builder.shutdown(async move {
-        // The sender dropped is a stop too.
-        let _ = stopped.await;
-    });
-    let serving = tokio::spawn(builder.serve_on(listener, router(app)));
-
-    (url, stop, serving)
-}
-
 #[tokio::test]
 async fn a_server_serves_until_it_is_told_to_stop() -> Result<()> {
-    let (url, stop, serving) = served(
+    let (address, stop, serving) = served(
         server::builder().with(server::request_id()),
-        &App::default(),
+        router(&App::default()),
     )
     .await;
+    let url = format!("http://{address}");
     let api = Api::client(&url)?;
 
     assert_eq!(
@@ -549,7 +524,8 @@ async fn a_server_serves_until_it_is_told_to_stop() -> Result<()> {
 #[tokio::test]
 async fn a_server_told_to_stop_ends_the_requests_it_serves() -> Result<()> {
     let app = App::default();
-    let (url, stop, serving) = served(server::builder(), &app).await;
+    let (address, stop, serving) = served(server::builder(), router(&app)).await;
+    let url = format!("http://{address}");
     let api = Api::client(&url)?;
     let call = tokio::spawn(async move { api.calls().held().await });
 
@@ -572,7 +548,8 @@ async fn a_server_told_to_stop_ends_the_requests_it_serves() -> Result<()> {
 async fn a_server_told_to_stop_waits_no_longer_than_its_grace_for_a_stream() -> Result<()> {
     let (log, _capture) = support::log::capture(false);
     let app = App::default();
-    let (url, stop, serving) = served(server::builder().grace(DEADLINE), &app).await;
+    let (address, stop, serving) = served(server::builder().grace(DEADLINE), router(&app)).await;
+    let url = format!("http://{address}");
     let lines = Api::client(&url)?.calls().endless().await?;
 
     stop.send(()).expect("the server waits for its signal");

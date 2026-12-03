@@ -17,9 +17,12 @@ use reqwest_middleware::{ClientBuilder, Next};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
+
+use crate::support::head::read_head;
 
 mod support {
+    pub(crate) mod head;
     pub(crate) mod log;
 }
 
@@ -348,18 +351,10 @@ async fn a_refused_request_has_its_body_left_unread() {
         .await
         .expect("the request is written");
 
-    let mut head = Vec::new();
-    let read = async {
-        let mut buffer = [0; 1024];
-        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-            let read = stream.read(&mut buffer).await.expect("the answer is read");
-            assert_ne!(read, 0, "the server closed without answering");
-            head.extend_from_slice(&buffer[..read]);
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), read)
+    let head = tokio::time::timeout(Duration::from_secs(10), read_head(&mut stream))
         .await
-        .expect("the server answers without waiting for the body");
+        .expect("the server answers without waiting for the body")
+        .expect("the server answers before it closes");
 
     let head = String::from_utf8_lossy(&head).to_lowercase();
     assert!(head.starts_with("http/1.1 401"), "{head}");

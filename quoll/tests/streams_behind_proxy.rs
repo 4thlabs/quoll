@@ -16,10 +16,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::support::bound::bound;
 use crate::support::log::Log;
+use crate::support::served::served;
 
 mod support {
+    pub(crate) mod bound;
     pub(crate) mod log;
+    pub(crate) mod served;
 }
 
 quoll::api! {
@@ -112,39 +116,9 @@ impl FeedsServer for App {
     }
 }
 
-/// A listener on a free port of 127.0.0.1, and its address.
-async fn bound() -> (TcpListener, SocketAddr) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a port of 127.0.0.1 is free");
-    let address = listener
-        .local_addr()
-        .expect("a bound listener has an address");
-
-    (listener, address)
-}
-
-/// `app` served by `server::builder()` with a grace of an hour, on a task: its address, the sender that stops it,
-/// and the task, which ends with what `serve_on` returned.
-async fn served(
-    app: App,
-) -> (
-    SocketAddr,
-    oneshot::Sender<()>,
-    tokio::task::JoinHandle<io::Result<()>>,
-) {
-    let (listener, address) = bound().await;
-    let (stop, stopped) = oneshot::channel::<()>();
-    let builder = server::builder().grace(HOUR).shutdown(async move {
-        let _ = stopped.await;
-    });
-    let router = Api::router(ApiServices { feeds: app });
-
-    (
-        address,
-        stop,
-        tokio::spawn(builder.serve_on(listener, router)),
-    )
+/// The router of `app`.
+fn router(app: App) -> axum::Router {
+    Api::router(ApiServices { feeds: app })
 }
 
 /// Waits for the server to return, which it must do well before its grace of an hour, and checks that it said nothing
@@ -190,9 +164,7 @@ fn served_on_a_thread(grace: Duration) -> (SocketAddr, oneshot::Sender<()>, Retu
                 let _ = stopped.await;
             });
 
-            builder
-                .serve_on(listener, Api::router(ApiServices { feeds: app().0 }))
-                .await
+            builder.serve_on(listener, router(app().0)).await
         });
 
         // The connections the server left open end with its runtime.
@@ -255,7 +227,7 @@ async fn forwarded(client: TcpStream, upstream: SocketAddr) -> io::Result<()> {
 #[tokio::test]
 async fn events_are_seen_to_open_and_end_through_a_proxy_that_holds_the_head() -> Result<()> {
     let (log, _capture) = support::log::capture(false);
-    let (address, stop, serving) = served(app().0).await;
+    let (address, stop, serving) = served(server::builder().grace(HOUR), router(app().0)).await;
     let api = Api::client(&holding_proxy(address).await)?;
 
     // No event ever comes: the call returns once the head is through, which the opening comment lets out.
@@ -278,7 +250,7 @@ async fn events_are_seen_to_open_and_end_through_a_proxy_that_holds_the_head() -
 async fn events_whose_handler_returns_after_the_stop_are_a_200_with_an_empty_body() -> Result<()> {
     let (log, _capture) = support::log::capture(false);
     let (app, mut late) = app();
-    let (address, stop, serving) = served(app).await;
+    let (address, stop, serving) = served(server::builder().grace(HOUR), router(app)).await;
     let url = format!("http://{address}");
     let api = Api::client(&url)?;
     let mut silent = api.feeds().silent().await?;

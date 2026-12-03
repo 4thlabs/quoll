@@ -11,9 +11,8 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -22,10 +21,15 @@ use futures_util::{Stream, StreamExt, stream};
 use quoll::{ByteStream, Events, JsonLines, Response, Result, server};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::support::bound::bound;
+use crate::support::head::read_head;
+
 mod support {
+    pub(crate) mod bound;
+    pub(crate) mod head;
     pub(crate) mod log;
 }
 
@@ -48,37 +52,30 @@ const LONG: Duration = Duration::from_secs(600);
 const REAL_LONG: Duration = Duration::from_secs(10);
 
 /// A flag that is set once, and awaited.
-#[derive(Debug, Default)]
-struct Flag {
-    is_set: AtomicBool,
-    changed: Notify,
+#[derive(Debug)]
+struct Flag(watch::Sender<bool>);
+
+impl Default for Flag {
+    fn default() -> Self {
+        Self(watch::Sender::new(false))
+    }
 }
 
 impl Flag {
     fn set(&self) {
-        self.is_set.store(true, Ordering::SeqCst);
-        self.changed.notify_waiters();
+        self.0.send_replace(true);
     }
 
     fn is_set(&self) -> bool {
-        self.is_set.load(Ordering::SeqCst)
+        *self.0.borrow()
     }
 
     /// Whether it is set within `bound`.
     async fn within(&self, bound: Duration) -> bool {
-        let set = async {
-            loop {
-                let mut changed = pin!(self.changed.notified());
+        let mut changes = self.0.subscribe();
 
-                changed.as_mut().enable();
-
-                if self.is_set() {
-                    return;
-                }
-
-                changed.await;
-            }
-        };
+        // The sender is `self`, which outlives the wait: it ends only once the flag is set.
+        let set = changes.wait_for(|set| *set);
 
         tokio::time::timeout(bound, set).await.is_ok()
     }
@@ -161,18 +158,6 @@ impl FeedsServer for App {
     }
 }
 
-/// A free port of 127.0.0.1.
-async fn bound() -> (TcpListener, SocketAddr) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a port of 127.0.0.1 is free");
-    let address = listener
-        .local_addr()
-        .expect("a bound listener has an address");
-
-    (listener, address)
-}
-
 /// Serves `router` with `builder`, never told to stop, on a task.
 fn serve<L>(builder: server::Builder, listener: L, router: axum::Router)
 where
@@ -199,16 +184,7 @@ async fn stalled(address: SocketAddr, path: &str) -> TcpStream {
         .await
         .expect("the request is sent");
 
-    let mut head = Vec::new();
-    let mut byte = [0; 1];
-
-    while !head.ends_with(b"\r\n\r\n") {
-        stream
-            .read_exact(&mut byte)
-            .await
-            .expect("the head is read");
-        head.push(byte[0]);
-    }
+    let head = read_head(&mut stream).await.expect("the head is read");
 
     assert!(
         head.starts_with(b"HTTP/1.1 200"),

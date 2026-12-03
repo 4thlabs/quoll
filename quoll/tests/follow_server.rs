@@ -20,9 +20,15 @@ use quoll::client::{Followed, Reconnect};
 use quoll::{Events, JsonLines};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::Instant;
+
+use crate::support::head::read_head;
+
+mod support {
+    pub(crate) mod head;
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 struct Change {
@@ -83,17 +89,8 @@ async fn serve(script: impl IntoIterator<Item = Answer>) -> (String, Arc<Mutex<u
 }
 
 async fn answer_with(mut socket: TcpStream, answer: Option<Answer>) {
-    let mut head = Vec::new();
-    let mut buffer = [0; 1024];
-
-    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-        let read = socket.read(&mut buffer).await.expect("a request");
-
-        if read == 0 {
-            return;
-        }
-
-        head.extend_from_slice(&buffer[..read]);
+    if read_head(&mut socket).await.is_none() {
+        return;
     }
 
     let Some(answer) = answer else {

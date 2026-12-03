@@ -6,6 +6,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::support::openapi::assert_valid;
+
+mod support {
+    pub(crate) mod openapi;
+}
+
 mod old {
     /// A note of the old shape, which only a result holds.
     #[derive(Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -62,9 +68,7 @@ fn properties(schema: &Value) -> Vec<&str> {
 #[test]
 fn each_reference_points_at_its_own_types_schema_on_its_own_side() {
     let document: Value = serde_json::from_str(&Api::openapi().to_json()).unwrap();
-    let schema: Value = serde_json::from_str(include_str!("openapi/schema-3.1.json")).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    assert!(validator.is_valid(&document), "{document}");
+    assert_valid(&document);
 
     let body = |path: &str| {
         &document["paths"][path]["put"]["requestBody"]["content"]["application/json"]["schema"]

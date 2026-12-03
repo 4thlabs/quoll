@@ -12,8 +12,16 @@ use std::sync::{Arc, Mutex};
 use http::Extensions;
 use quoll::{Error, client::Attempt};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Middleware, Next};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+
+use crate::support::dead::dead_url;
+use crate::support::head::read_head;
+
+mod support {
+    pub(crate) mod dead;
+    pub(crate) mod head;
+}
 
 quoll::api! {
     api Api = "/api";
@@ -66,24 +74,20 @@ async fn call(http: ClientBuilder, url: &str) -> Error {
         .expect_err("the call fails")
 }
 
-/// A URL where nothing answers: a port kept bound, whose every connection is closed at once, with no response. A port
-/// freed instead could be taken by another test, which would answer.
-async fn dead_url() -> String {
-    answers_once(None).await
-}
-
 /// A server of raw TCP that reads the head of the first request and writes `answer` on its connection, then closes
-/// it, and closes each later connection at once, as it closes the first when there is no `answer`: its URL.
-async fn answers_once(answer: Option<&'static [u8]>) -> String {
+/// it, and closes each later connection at once: its URL.
+async fn answers_once(answer: &'static [u8]) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
     let url = format!("http://{}", listener.local_addr().expect("an address"));
 
     tokio::spawn(async move {
-        if let Some(answer) = answer {
-            let (connection, _) = listener.accept().await.expect("a connection");
+        let (mut connection, _) = listener.accept().await.expect("a connection");
 
-            answer_once(connection, answer).await;
+        if read_head(&mut connection).await.is_some() {
+            connection.write_all(answer).await.expect("an answer");
         }
+
+        drop(connection);
 
         while let Ok((connection, _)) = listener.accept().await {
             drop(connection);
@@ -91,24 +95,6 @@ async fn answers_once(answer: Option<&'static [u8]>) -> String {
     });
 
     url
-}
-
-/// Reads the head of a request on `connection`, then writes `answer` and closes it.
-async fn answer_once(mut connection: TcpStream, answer: &[u8]) {
-    let mut head = Vec::new();
-    let mut buffer = [0; 1024];
-
-    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-        let read = connection.read(&mut buffer).await.expect("a request");
-
-        if read == 0 {
-            return;
-        }
-
-        head.extend_from_slice(&buffer[..read]);
-    }
-
-    connection.write_all(answer).await.expect("an answer");
 }
 
 /// A middleware of the application's own that fails a call with the error of the rest of the chain inside its own,
@@ -223,9 +209,9 @@ async fn a_failure_in_the_error_of_a_middleware_shows_no_key() {
 
 #[tokio::test]
 async fn a_hop_of_redirects_that_got_no_response_shows_no_key() {
-    let url = answers_once(Some(
+    let url = answers_once(
         b"HTTP/1.1 302 Found\r\nLocation: /api/moved\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-    ))
+    )
     .await;
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -240,9 +226,9 @@ async fn a_hop_of_redirects_that_got_no_response_shows_no_key() {
 
 #[tokio::test]
 async fn a_body_cut_short_shows_no_key() {
-    let url = answers_once(Some(
+    let url = answers_once(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n\"cut",
-    ))
+    )
     .await;
 
     let error = call(ClientBuilder::new(reqwest::Client::new()), &url).await;

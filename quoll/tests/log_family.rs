@@ -6,35 +6,15 @@
 //! ANSI codes and the fields beside the secret, `status=500`, `page=2`, `state=s1`, are all there.
 
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use quoll::log::Scrubbed;
 use tracing::Subscriber;
 
-/// What a subscriber writes.
-#[derive(Clone, Default)]
-struct Written(Arc<Mutex<Vec<u8>>>);
+use crate::support::written::Written;
 
-impl Written {
-    fn take(&self) -> String {
-        let bytes = std::mem::take(&mut *self.0.lock().expect("no writer panics"));
-
-        String::from_utf8(bytes).expect("the logs are UTF-8")
-    }
-}
-
-impl Write for Written {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .expect("no writer panics")
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+mod support {
+    pub(crate) mod written;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

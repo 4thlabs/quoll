@@ -7,6 +7,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::support::openapi::assert_valid;
+
+mod support {
+    pub(crate) mod openapi;
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum State {
@@ -43,14 +49,7 @@ fn parameter(name: &str) -> &'static Value {
 
 #[test]
 fn the_document_is_valid_openapi_3_1() {
-    let schema: Value = serde_json::from_str(include_str!("openapi/schema-3.1.json")).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    let errors: Vec<String> = validator
-        .iter_errors(&DOCUMENT)
-        .map(|error| format!("{} at {}", error, error.instance_path()))
-        .collect();
-
-    assert!(errors.is_empty(), "{errors:#?}");
+    assert_valid(&DOCUMENT);
 }
 
 #[test]

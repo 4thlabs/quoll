@@ -13,8 +13,7 @@
 #![cfg(feature = "server")]
 
 use std::error::Error as StdError;
-use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::response::IntoResponse;
 use quoll::log::Scrubbed;
@@ -23,36 +22,15 @@ use tokio::sync::watch;
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// What the test's subscriber writes, through `Scrubbed`.
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
+use crate::support::written::Written;
 
-impl Logs {
-    /// What was written since the last call.
-    fn take(&self) -> String {
-        let bytes = std::mem::take(&mut *self.0.lock().expect("no writer panics"));
-
-        String::from_utf8(bytes).expect("the logs are UTF-8")
-    }
-}
-
-impl Write for Logs {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .expect("no writer panics")
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+mod support {
+    pub(crate) mod written;
 }
 
 /// The subscriber of an app, as the guides set it up, until the guard drops: each event and each span as it closes.
-fn logging() -> (Logs, tracing::subscriber::DefaultGuard) {
-    let logs = Logs::default();
+fn logging() -> (Written, tracing::subscriber::DefaultGuard) {
+    let logs = Written::default();
     let writer = logs.clone();
     let guard = tracing_subscriber::fmt()
         .with_writer(move || Scrubbed::new(writer.clone()))

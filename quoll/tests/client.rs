@@ -15,6 +15,12 @@ use reqwest_middleware::{ClientBuilder, Next};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::support::dead::dead_url;
+
+mod support {
+    pub(crate) mod dead;
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 struct Note {
     id: i64,
@@ -184,23 +190,6 @@ impl ProxyServer for Proxying {
             .await
             .map(Response::new)
     }
-}
-
-/// A URL where nothing answers: a port kept bound, whose every connection is closed at once, with no response. A port
-/// freed instead could be taken by another test, which would answer.
-async fn dead_url() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a port is free");
-    let address = listener.local_addr().expect("the listener has an address");
-
-    tokio::spawn(async move {
-        while let Ok((connection, _)) = listener.accept().await {
-            drop(connection);
-        }
-    });
-
-    format!("http://{address}")
 }
 
 /// Serves `router` on a free port, and gives the URL it is served at.
