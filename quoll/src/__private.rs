@@ -22,6 +22,7 @@ pub mod headers;
 pub mod join;
 pub mod known;
 pub mod openapi;
+pub(crate) mod refusing;
 pub(crate) mod text;
 
 #[cfg(any(feature = "server", feature = "client"))]

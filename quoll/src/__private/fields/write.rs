@@ -2,12 +2,13 @@
 //! at the top of the struct or the map the body serializes as, a field of the body's own of the same name left out,
 //! and the length the format is given exact, as MessagePack and CBOR write it.
 
-use std::fmt;
-
 use serde::Serialize;
 use serde::ser::{self, Impossible, SerializeMap, SerializeStruct, Serializer};
 
 use super::Field;
+use crate::__private::refusing::{
+    NotTaken, not_taken, not_taken_compounds, not_taken_map_and_struct,
+};
 
 /// A body that serializes as `value` with `fields` added at its top: in the struct or the map `value` serializes
 /// as, or in what an `Option` or a newtype holds, a field of `value` of the same name left out, as the contract wins.
@@ -303,76 +304,6 @@ impl<S: SerializeMap> SerializeMap for AddMap<S> {
     }
 }
 
-/// The error of the passes that only look at a value, [`Counter`] and [`KeyName`]: one they do not read.
-#[derive(Debug)]
-struct NotRead;
-
-impl fmt::Display for NotRead {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("not read")
-    }
-}
-
-impl std::error::Error for NotRead {}
-
-impl ser::Error for NotRead {
-    fn custom<T: fmt::Display>(_msg: T) -> Self {
-        Self
-    }
-}
-
-/// The methods of a pass that looks at a value, for what it does not read.
-macro_rules! not_read {
-    ($ok:ty; $($method:ident($($arg:ty),*);)*) => {
-        $(
-            fn $method(self, $(_: $arg),*) -> Result<$ok, NotRead> {
-                Err(NotRead)
-            }
-        )*
-    };
-}
-
-/// The compound methods of a pass that looks at a value, which it does not read, but a struct and a map.
-macro_rules! not_read_compounds {
-    () => {
-        fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, NotRead> {
-            Err(NotRead)
-        }
-
-        fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, NotRead> {
-            Err(NotRead)
-        }
-
-        fn serialize_tuple_struct(
-            self,
-            _name: &'static str,
-            _len: usize,
-        ) -> Result<Self::SerializeTupleStruct, NotRead> {
-            Err(NotRead)
-        }
-
-        fn serialize_tuple_variant(
-            self,
-            _name: &'static str,
-            _index: u32,
-            _variant: &'static str,
-            _len: usize,
-        ) -> Result<Self::SerializeTupleVariant, NotRead> {
-            Err(NotRead)
-        }
-
-        fn serialize_struct_variant(
-            self,
-            _name: &'static str,
-            _index: u32,
-            _variant: &'static str,
-            _len: usize,
-        ) -> Result<Self::SerializeStructVariant, NotRead> {
-            Err(NotRead)
-        }
-    };
-}
-
 /// A serializer that counts the fields at the top of a struct or a map, or of what an `Option` or a newtype holds,
 /// whose names are the fixed ones: what [`Adder`] leaves out. It serializes no value.
 struct Counter {
@@ -383,21 +314,20 @@ struct Counter {
 
 impl Serializer for Counter {
     type Ok = usize;
-    type Error = NotRead;
-    type SerializeSeq = Impossible<usize, NotRead>;
-    type SerializeTuple = Impossible<usize, NotRead>;
-    type SerializeTupleStruct = Impossible<usize, NotRead>;
-    type SerializeTupleVariant = Impossible<usize, NotRead>;
+    type Error = NotTaken;
+    type SerializeSeq = Impossible<usize, NotTaken>;
+    type SerializeTuple = Impossible<usize, NotTaken>;
+    type SerializeTupleStruct = Impossible<usize, NotTaken>;
+    type SerializeTupleVariant = Impossible<usize, NotTaken>;
     type SerializeMap = CountMap;
     type SerializeStruct = CountStruct;
-    type SerializeStructVariant = Impossible<usize, NotRead>;
+    type SerializeStructVariant = Impossible<usize, NotTaken>;
 
     fn is_human_readable(&self) -> bool {
         self.human
     }
 
-    not_read! {
-        usize;
+    not_taken! {
         serialize_bool(bool);
         serialize_i8(i8);
         serialize_i16(i16);
@@ -420,9 +350,9 @@ impl Serializer for Counter {
         serialize_unit_variant(&'static str, u32, &'static str);
     }
 
-    not_read_compounds!();
+    not_taken_compounds!();
 
-    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<usize, NotRead> {
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<usize, NotTaken> {
         value.serialize(self)
     }
 
@@ -430,21 +360,11 @@ impl Serializer for Counter {
         self,
         _name: &'static str,
         value: &T,
-    ) -> Result<usize, NotRead> {
+    ) -> Result<usize, NotTaken> {
         value.serialize(self)
     }
 
-    fn serialize_newtype_variant<T: Serialize + ?Sized>(
-        self,
-        _name: &'static str,
-        _index: u32,
-        _variant: &'static str,
-        _value: &T,
-    ) -> Result<usize, NotRead> {
-        Err(NotRead)
-    }
-
-    fn serialize_map(self, _len: Option<usize>) -> Result<CountMap, NotRead> {
+    fn serialize_map(self, _len: Option<usize>) -> Result<CountMap, NotTaken> {
         Ok(CountMap {
             fields: self.fields,
             human: self.human,
@@ -452,7 +372,7 @@ impl Serializer for Counter {
         })
     }
 
-    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<CountStruct, NotRead> {
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<CountStruct, NotTaken> {
         Ok(CountStruct {
             fields: self.fields,
             count: 0,
@@ -468,13 +388,13 @@ struct CountStruct {
 
 impl SerializeStruct for CountStruct {
     type Ok = usize;
-    type Error = NotRead;
+    type Error = NotTaken;
 
     fn serialize_field<T: Serialize + ?Sized>(
         &mut self,
         key: &'static str,
         _value: &T,
-    ) -> Result<(), NotRead> {
+    ) -> Result<(), NotTaken> {
         if is_fixed(self.fields, key) {
             self.count += 1;
         }
@@ -482,7 +402,7 @@ impl SerializeStruct for CountStruct {
         Ok(())
     }
 
-    fn end(self) -> Result<usize, NotRead> {
+    fn end(self) -> Result<usize, NotTaken> {
         Ok(self.count)
     }
 }
@@ -496,9 +416,9 @@ struct CountMap {
 
 impl SerializeMap for CountMap {
     type Ok = usize;
-    type Error = NotRead;
+    type Error = NotTaken;
 
-    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), NotRead> {
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), NotTaken> {
         if is_fixed_key(self.fields, self.human, key) {
             self.count += 1;
         }
@@ -506,11 +426,11 @@ impl SerializeMap for CountMap {
         Ok(())
     }
 
-    fn serialize_value<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<(), NotRead> {
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, _value: &T) -> Result<(), NotTaken> {
         Ok(())
     }
 
-    fn end(self) -> Result<usize, NotRead> {
+    fn end(self) -> Result<usize, NotTaken> {
         Ok(self.count)
     }
 }
@@ -541,7 +461,7 @@ impl KeyName {
 macro_rules! as_text {
     ($($method:ident($arg:ty);)*) => {
         $(
-            fn $method(self, value: $arg) -> Result<bool, NotRead> {
+            fn $method(self, value: $arg) -> Result<bool, NotTaken> {
                 Ok(is_fixed(self.fields, &value.to_string()))
             }
         )*
@@ -550,14 +470,14 @@ macro_rules! as_text {
 
 impl Serializer for KeyName {
     type Ok = bool;
-    type Error = NotRead;
-    type SerializeSeq = Impossible<bool, NotRead>;
-    type SerializeTuple = Impossible<bool, NotRead>;
-    type SerializeTupleStruct = Impossible<bool, NotRead>;
-    type SerializeTupleVariant = Impossible<bool, NotRead>;
-    type SerializeMap = Impossible<bool, NotRead>;
-    type SerializeStruct = Impossible<bool, NotRead>;
-    type SerializeStructVariant = Impossible<bool, NotRead>;
+    type Error = NotTaken;
+    type SerializeSeq = Impossible<bool, NotTaken>;
+    type SerializeTuple = Impossible<bool, NotTaken>;
+    type SerializeTupleStruct = Impossible<bool, NotTaken>;
+    type SerializeTupleVariant = Impossible<bool, NotTaken>;
+    type SerializeMap = Impossible<bool, NotTaken>;
+    type SerializeStruct = Impossible<bool, NotTaken>;
+    type SerializeStructVariant = Impossible<bool, NotTaken>;
 
     fn is_human_readable(&self) -> bool {
         self.human
@@ -578,25 +498,25 @@ impl Serializer for KeyName {
         serialize_char(char);
     }
 
-    not_read! {
-        bool;
+    not_taken! {
         serialize_bytes(&[u8]);
         serialize_none();
         serialize_unit();
         serialize_unit_struct(&'static str);
     }
 
-    not_read_compounds!();
+    not_taken_compounds!();
+    not_taken_map_and_struct!();
 
-    fn serialize_f32(self, value: f32) -> Result<bool, NotRead> {
+    fn serialize_f32(self, value: f32) -> Result<bool, NotTaken> {
         Ok(value.is_finite() && self.is_float(&value))
     }
 
-    fn serialize_f64(self, value: f64) -> Result<bool, NotRead> {
+    fn serialize_f64(self, value: f64) -> Result<bool, NotTaken> {
         Ok(value.is_finite() && self.is_float(&value))
     }
 
-    fn serialize_str(self, value: &str) -> Result<bool, NotRead> {
+    fn serialize_str(self, value: &str) -> Result<bool, NotTaken> {
         Ok(is_fixed(self.fields, value))
     }
 
@@ -605,11 +525,11 @@ impl Serializer for KeyName {
         _name: &'static str,
         _index: u32,
         variant: &'static str,
-    ) -> Result<bool, NotRead> {
+    ) -> Result<bool, NotTaken> {
         Ok(is_fixed(self.fields, variant))
     }
 
-    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<bool, NotRead> {
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<bool, NotTaken> {
         value.serialize(self)
     }
 
@@ -617,29 +537,7 @@ impl Serializer for KeyName {
         self,
         _name: &'static str,
         value: &T,
-    ) -> Result<bool, NotRead> {
+    ) -> Result<bool, NotTaken> {
         value.serialize(self)
-    }
-
-    fn serialize_newtype_variant<T: Serialize + ?Sized>(
-        self,
-        _name: &'static str,
-        _index: u32,
-        _variant: &'static str,
-        _value: &T,
-    ) -> Result<bool, NotRead> {
-        Err(NotRead)
-    }
-
-    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, NotRead> {
-        Err(NotRead)
-    }
-
-    fn serialize_struct(
-        self,
-        _name: &'static str,
-        _len: usize,
-    ) -> Result<Self::SerializeStruct, NotRead> {
-        Err(NotRead)
     }
 }
