@@ -13,10 +13,11 @@ use std::time::Duration;
 /// - [`.retry(first)`](Policy::retry): after a failed load, a load with no reader, a stale read's or a warm one, waits
 ///   `first`, doubled at each failure in a row, up to `fresh`, or `first` when `fresh` is shorter. 2 s by default.
 ///
-/// These are the Age, the Reload time and the Wait of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model). A `fresh` of zero and no `stale` gives a value
-/// expired at once: it is kept as any expired value is, and each read waits for a load, which the readers that come
-/// during it share. Such a cache, `COALESCE` below, keeps the last value of each key until the capacity evicts it, up
-/// to 10 000 keys by default: for coalescing alone, a small
+/// These are the Age, the Reload time and the Wait of
+/// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model). A `fresh` of zero and no `stale`
+/// gives a value expired at once: it is kept as any expired value is, and each read waits for a load, which the readers
+/// that come during it share. Such a cache, `COALESCE` below, keeps the last value of each key until the capacity
+/// evicts it, up to 10 000 keys by default: for coalescing alone, a small
 /// [`max_capacity`](crate::CacheBuilder::max_capacity) bounds that memory.
 ///
 /// ```
@@ -75,9 +76,9 @@ impl Policy {
     /// `stale`. After a failed load, the reload waits as [`retry`](Policy::retry) says.
     ///
     /// A reload never starts sooner than 100 ms after the load before it ends, after a success as after a failure, a
-    /// wait of zero included, so that a tiny `fresh` does not reload in a loop: 10 times a second at most. A value fresh
-    /// for less than about 112 ms is then expired for a while before its reload, and a read in that time waits for a
-    /// load.
+    /// wait of zero included, so that a tiny `fresh` does not reload in a loop: 10 times a second at most. A value
+    /// fresh for less than about 112 ms is then expired for a while before its reload, and a read in that time waits
+    /// for a load.
     ///
     /// A `fresh` of zero has no time to reload ahead in: `warm` then changes nothing. A reload that would wait 100
     /// years or more never starts.
@@ -93,8 +94,8 @@ impl Policy {
 
     /// After a failed load, a load with no reader waits `first`, doubled at each failure in a row, up to `fresh`, or
     /// `first` when `fresh` is shorter. A stale read meanwhile gets the stale value and starts nothing. A warm reload
-    /// starts at the end of the wait, and never sooner than 100 ms after the failed load, as after a success. A read with
-    /// no usable value, a [`refresh`](crate::Cache::refresh) and the end of a
+    /// starts at the end of the wait, and never sooner than 100 ms after the failed load, as after a success. A read
+    /// with no usable value, a [`refresh`](crate::Cache::refresh) and the end of a
     /// [`refresh_after`](crate::Cache::refresh_after) window load at once. A success, an invalidation or an eviction
     /// ends the wait. 2 s by default.
     ///

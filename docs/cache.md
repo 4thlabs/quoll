@@ -510,7 +510,8 @@ fn main() {
   cache's lock. A `Drop` that panics is the app's bug, as everywhere in Rust.
 - A `Drop` that panics in a key's worker, of the value a load replaced or of a key it evicted, ends that worker as a
   panic does. The key's work may then stop until the key's next call: its warm reloads and its window wait for that
-  call, and a follower that waits in `next()` is not woken.
+  call, and a follower that waits in `next()` is not woken. The cache past its bound evicts at the next new key or
+  the next end of a load.
 - In a quoll handler, `?` turns an `Error` into a `quoll::Error`. The one the load gave, when it was one, keeps its
   status, its headers and its text.
 - Any other error, or a panic, is answered 502 with the status alone, as an internal error is:
@@ -543,9 +544,13 @@ async fn main() {
   its warm reloads (row 19). A key whose load runs or is about to start is not evicted, nor one whose load still runs
   after an invalidation, nor the key just made: the keys that load together stay past the bound until their loads
   end.
+- With fewer keys than the loads that run at once, a key whose load ends is evicted at once, even one read more
+  recently than the keys that load. With `max_capacity(1)` and a long load of one key running, each read of another
+  key loads it.
 - `max_capacity(0)` keeps no value: a load answers its readers alone, and each key is evicted as its last load ends.
   Its followers are told no value, and end with `None` then. A refresh asked while a load runs keeps the key until
-  that refresh's load ends, still with no value. Each `build` of such a cache logs it at `WARN`: "max_capacity(0):
+  that refresh's load ends, still with no value. A key that is only followed never loads: its followers wait until
+  another key is made or a load ends, which evicts it. Each `build` of such a cache logs it at `WARN`: "max_capacity(0):
   this cache keeps nothing".
 - A cache of values usable for no time, `Policy::fresh(Duration::ZERO)`, keeps the last value of each key until it
   is evicted. For coalescing alone, a small `max_capacity` bounds that memory.

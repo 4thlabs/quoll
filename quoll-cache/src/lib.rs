@@ -30,8 +30,8 @@
 //! `#[tokio::test(start_paused = true)]` moves it with `advance` or `sleep`, and nothing else moves it. A failure that
 //! no reader waits for is logged at `WARN`, through `tracing`.
 //!
-//! [The model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model) gives the state of a key, one table of what each call and each event does to it, and what always
-//! holds. The docs of each item name its rows.
+//! [The model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model) gives the state of a key, one table
+//! of what each call and each event does to it, and what always holds. The docs of each item name its rows.
 //!
 //! [`One`], [`Key`], [`Shape`], [`Join`] and [`NoTags`] appear in the signatures. An app never writes them.
 

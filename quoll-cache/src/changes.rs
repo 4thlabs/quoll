@@ -24,9 +24,11 @@ use crate::table::{Kept, Told};
 /// key: a `Changes` made where no Tokio runtime runs, or left on a runtime that stopped, starts the key's reloads at
 /// its next `next`, even one that waits.
 ///
-/// It gives the latest state, as rule F of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model) says: a value or a failure that came and went while nothing
-/// waited is not seen. Each `Changes` compares, in its own task, the value it is told with the one it gave last: one
-/// `PartialEq` per follower and per change. A followed key is evicted as any other, and its `Changes` then ends.
+/// It gives the latest state, as rule F of
+/// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model) says: a value or a failure that came
+/// and went while nothing waited is not seen. Each `Changes` compares, in its own task, the value it is told with the
+/// one it gave last: one `PartialEq` per follower and per change. A followed key is evicted as any other, and its
+/// `Changes` then ends.
 ///
 /// ```
 /// use quoll_cache::Cache;

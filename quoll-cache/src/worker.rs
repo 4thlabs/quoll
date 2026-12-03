@@ -7,8 +7,9 @@
 //! The table decides each step, under the lock. The user's code runs out of it, and a panic in it is caught: the
 //! key's `Clone`, the loader and the expiry in one `catch_unwind`, and the `Display` of a failure logged in another.
 //! The `Drop` of what a load replaced runs out of the lock too, and is not caught: a `Drop` that panics is the app's
-//! bug. It ends the worker as a panic does, and the key's work waits for the key's next call. What follows the changes is told by the table, under the lock, as the load ends: what runs after the lock is
-//! the user's code alone, and nothing of the key's state waits for it.
+//! bug. It ends the worker as a panic does, and the key's work waits for the key's next call. What follows the
+//! changes is told by the table, under the lock, as the load ends: what runs after the lock is the user's code alone,
+//! and nothing of the key's state waits for it.
 //! The worker finds its entry by the key's stored hash and as the same `Arc`, with no `Hash` or `Eq` of the user's. It
 //! then goes on to the key's next load. As the loads of a key run in turn, a key's values are kept and told in the
 //! order its loads start.
@@ -194,15 +195,15 @@ where
     // The readers have their answer at once: no user code runs in it.
     ends.send_replace(Some(outcome.clone()));
 
-    // From here on, the code that runs is the user's, out of the lock: the `Drop` of what the load replaced and of the
-    // keys it evicted, then the `Display` of its error.
-    drop((finished.replaced, removed));
-
-    if let Err(error) = outcome
+    // From here on, the code that runs is the user's, out of the lock: the `Display` of its error, then the `Drop` of
+    // what the load replaced and of the keys it evicted, which may panic: the failure is logged first.
+    if let Err(error) = &outcome
         && unread
     {
-        warn(&error, finished.retry_in);
+        warn(error, finished.retry_in);
     }
+
+    drop((finished.replaced, removed));
 }
 
 /// Logs the failure of a load that no reader waited for. The `Display` of its error is the user's: a panic in it is

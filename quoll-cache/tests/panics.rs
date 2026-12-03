@@ -380,6 +380,31 @@ fn a_predicate_that_panics_invalidates_nothing() {
     assert_eq!(loads.count(), 4, "every key kept");
 }
 
+// A read that makes a key past the bound, and evicts the key before it, clones its key once, for its load: its worker
+// shares the key the table stores.
+// Model: rows 4 and 19, holds 4.
+#[test]
+fn a_read_that_evicts_a_key_clones_its_key_for_its_load_alone() {
+    let (arms, loads, cache) = keyed(Policy::fresh(600 * SECOND), 1, Duration::ZERO);
+    let key = |id| Key(id, Arc::clone(&arms));
+    let rt = paused();
+
+    rt.block_on(cache.get(key(1))).unwrap();
+    // The first clone of 2 is the one for its load; a second would panic.
+    arms.clone.set(2, 1, false);
+
+    let read = rt.block_on(AssertUnwindSafe(within(cache.get(key(2)))).catch_unwind());
+
+    arms.clone.off();
+    assert_eq!(read.ok(), Some(Some(Ok(202))), "one clone of the key");
+    assert_eq!(
+        rt.block_on(within(cache.get(key(1)))),
+        Some(Ok(103)),
+        "evicted: it loads again"
+    );
+    assert_eq!(loads.count(), 3);
+}
+
 // Model: holds 4.
 #[test]
 fn a_key_whose_hash_or_eq_panics_in_a_read_leaves_the_cache_as_it_was() {

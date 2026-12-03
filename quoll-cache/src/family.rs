@@ -283,8 +283,8 @@ impl<K, V> WeakFamily<K, V> {
 
 impl<K, V> Inner<K, V> {
     pub(crate) fn lock(&self) -> MutexGuard<'_, Table<K, V>> {
-        // The one user code that runs under the lock is a key's `Eq`, in `Table::find`, before any change: a panic in it
-        // leaves the table as it was, and the lock's poison means nothing.
+        // The one user code that runs under the lock is a key's `Eq`, in `Table::find`, before any change: a panic in
+        // it leaves the table as it was, and the lock's poison means nothing.
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
