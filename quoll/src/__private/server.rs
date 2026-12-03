@@ -616,7 +616,7 @@ impl Request {
         <A as Authenticates<C>>::find(&self.parts)
     }
 
-    /// What a cached route's load keeps of this request: its span, its id and its deadline.
+    /// What a cached route's load keeps of this request: its span, its id and its bound.
     pub fn detached(&self) -> Detached {
         Detached::of(&self.parts)
     }

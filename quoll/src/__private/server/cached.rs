@@ -2,12 +2,18 @@
 //!
 //! A route's cache is a `Cache` of answers, keyed by a struct that the macro derives: the credential the request
 //! carries and the route's arguments. Each request gives `get_with` its own load: the handler with its caller and its
-//! arguments, in its span, with its id, and bounded by its deadline. A load that a read asks for runs in the key's
-//! worker, apart from the request, whose cancellation does not reach it. The cache's own load never runs, as a route's
-//! answers are never refreshed nor warm.
+//! arguments, in its span, with its id. A load that a read asks for runs in the key's worker, apart from the request,
+//! whose cancellation does not reach it. It is bounded by its own clock, from its own start: the shortest
+//! `server::timeout` of the request's layers, or 60 s. Each reader keeps its own timeout while it waits: a reader that
+//! times out gets its 503, and the load goes on, its answer kept. The cache's own load never runs, as a route's answers
+//! are never refreshed nor warm.
 //!
-//! A success is kept for the route's policy. A 5xx is a failure of the load: its readers share it, a stale answer is
-//! still served, and quoll-cache logs it when no reader waits. Any other answer, a 4xx, is the resource's: its readers
+//! The load logs its failure once, at `ERROR`, in its span: a 5xx not logged already, a load past its bound, a panic
+//! of the handler. quoll-cache logs nothing of a load that a `get_with` gave, and each reader's `server::trace` logs
+//! its answer at `INFO`.
+//!
+//! A success is kept for the route's policy. A 5xx is a failure of the load: its readers share it, and a stale answer
+//! is still served. Any other answer, a 4xx, is the resource's: its readers
 //! share it, and it is kept for no time, replacing a stale answer, so that the next reader runs the handler again. An
 //! answer that sets a cookie is kept for no time too, and goes to its own request alone: the other readers of that
 //! load each run their own handler.
@@ -21,15 +27,15 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::response::{IntoResponse, Response};
+use futures_util::FutureExt;
 use http::request::Parts;
 use http::{Extensions, HeaderMap, StatusCode, header};
 use quoll_cache::{Cache, Expiry, Key, Policy};
-use tokio::time::Instant;
 use tracing::{Instrument, Span};
 
-use super::{Challenges, challenged};
+use super::{Challenges, Logged, challenged};
 use crate::server::RequestId;
-use crate::server::timeout::Deadline;
+use crate::server::timeout::Timeout;
 use crate::{Error, Result};
 
 /// How long a load runs without a `server::timeout`.
@@ -103,12 +109,12 @@ impl<K> Expiry<Outcome, K> for Expiring {
     }
 }
 
-/// What the load of a cached route keeps of the request that gives it: its span, its id and its deadline.
+/// What the load of a cached route keeps of the request that gives it: its span, its id and its bound.
 #[derive(Debug, Clone)]
 pub struct Detached {
     span: Span,
     id: Option<RequestId>,
-    deadline: Instant,
+    bound: Duration,
 }
 
 impl Detached {
@@ -116,16 +122,16 @@ impl Detached {
         Self {
             span: Span::current(),
             id: RequestId::current(),
-            deadline: parts
+            bound: parts
                 .extensions
-                .get::<Deadline>()
-                .map_or_else(|| Instant::now() + BOUND, |deadline| deadline.0),
+                .get::<Timeout>()
+                .map_or(BOUND, |timeout| timeout.0),
         }
     }
 
-    /// The handler's answer, read whole, in the span and with the id of the request, bounded by its deadline: kept
-    /// when it is a success, a failure when it is a 5xx, else not kept. A 401 carries the challenges of `C`, as on a
-    /// route that is not cached.
+    /// The handler's answer, read whole, in the span and with the id of the request, bounded from the load's start:
+    /// kept when it is a success, a failure when it is a 5xx, else not kept. A panic of the handler is a 500. A 401
+    /// carries the challenges of `C`, as on a route that is not cached.
     fn load<C, Fut>(
         &self,
         ticket: Ticket,
@@ -135,16 +141,34 @@ impl Detached {
         C: Challenges,
         Fut: Future<Output = Result<Response>> + Send + 'static,
     {
-        let Self { span, id, deadline } = self.clone();
+        let Self { span, id, bound } = self.clone();
+        // Bounded from its own start: the timer is made as the worker first polls it.
         let bounded = async move {
-            // A failure, which the cache logs when no reader waits, and `server::trace` for each reader.
-            let Ok(answer) = tokio::time::timeout_at(deadline, answer).await else {
-                let detail = "the server took longer than its deadline to answer";
+            let run = std::panic::AssertUnwindSafe(answer).catch_unwind();
+            let mut response = match tokio::time::timeout(bound, run).await {
+                Ok(Ok(answer)) => {
+                    answer.unwrap_or_else(|error| challenged::<C>(error.into_response()))
+                }
+                Ok(Err(_)) => Error::internal("the route's handler panicked").into_response(),
+                Err(_) => {
+                    let detail = format!("the server took longer than {bound:?} to answer");
 
-                return Error::new(StatusCode::SERVICE_UNAVAILABLE, detail).into_response();
+                    Error::new(StatusCode::SERVICE_UNAVAILABLE, detail).into_response()
+                }
             };
 
-            answer.unwrap_or_else(|error| challenged::<C>(error.into_response()))
+            // The run's failure, logged once, here, in its span: each reader's `server::trace` logs its answer at INFO.
+            if response.status().is_server_error()
+                && response.extensions().get::<Logged>().is_none()
+            {
+                tracing::error!(
+                    status = response.status().as_u16(),
+                    "a cached route's run failed"
+                );
+                response.extensions_mut().insert(Logged);
+            }
+
+            response
         };
 
         RequestId::scope(id, async move {

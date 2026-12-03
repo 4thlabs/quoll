@@ -163,8 +163,8 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | 13 | the last `Cache` dropped | any | absent | the followers: `None`; the readers of an asked load: an `Error`, "dropped" | the running loads end, for their readers |
 | 14 | the key is due | a worker, idle | the load runs: the asked one, else the window's, else the warm reload; a window that has ended joins the asked load | nobody | that load: the asked load's own load if it has one, else the cache's, given the key as the entry stores it |
 | 15 | a load ends with a value | its key's load | the value kept (see Kept), not failing, its last load ended now; then row 19 | its readers: the value; the followers: rule F | what is due next |
-| 16 | a load fails or panics | its key's load, a value kept | failing, with its error and the next wait; its last load ended now; then row 19 | its readers: the error; with no reader, a `WARN` whose `retry_in` is the time until due; the followers: rule F | what is due next |
-| 17 | a load fails or panics | its key's load, no value | as it was, with no wait; its last load ended now; then row 19 | its readers: the error; with no reader, the same `WARN` | what is due next |
+| 16 | a load fails or panics | its key's load, a value kept | failing, with its error and the next wait; its last load ended now; then row 19 | its readers: the error; with no reader, a `WARN` whose `retry_in` is the time until due, unless a `get_with` gave the load; the followers: rule F | what is due next |
+| 17 | a load fails or panics | its key's load, no value | as it was, with no wait; its last load ended now; then row 19 | its readers: the error; with no reader, the same `WARN`, unless a `get_with` gave the load | what is due next |
 | 18 | a load ends | an orphan | as it was; then row 19 | its readers: its outcome | the asked load |
 | 19 | a new key, or the end of a load, past its shard's part of the capacity | the oldest evictable key of that shard, but the key just made | absent | its followers: `None`; the readers of its asked load: an `Error`, "dropped" | nothing |
 | 20 | the worker's runtime stops | a worker | no worker, and no load running or asked; the value, the window, the wait and the followers stay; then row 19 | the readers of those loads: an `Error`, "dropped" | the key's next call, or a follower waiting in `next()`, starts a worker |
@@ -496,7 +496,8 @@ fn main() {
   load at once, whatever the wait. Against a source that fails at once, a value read a thousand times a second is
   loaded 5 times in the first minute, then once per `fresh`. Fresh for no time and stale for an hour, it is loaded 30
   times a minute.
-- A failure that no reader waits for is logged at `WARN`, through `tracing`, with its sources. The field `retry_in`
+- A failure that no reader waits for is logged at `WARN`, through `tracing`, with its sources, unless a `get_with` gave
+  the load: that load is the caller's code, which has its failure in hand and logs it. The field `retry_in`
   gives when the cache loads the value again on its own: its warm reload, the end of a `refresh_after` window, or a
   refresh asked while the load ran, which loads at once (`retry_in=0ns`). It is left out when only a read loads the
   value again.

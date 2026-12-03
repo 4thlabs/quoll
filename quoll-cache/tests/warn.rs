@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use quoll_cache::{Cache, Policy};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, advance, sleep};
 use tracing_subscriber::util::SubscriberInitExt;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -687,6 +687,66 @@ fn a_cache_of_no_key_is_logged_at_warn_as_it_is_built() {
             && logs
                 .text()
                 .contains("max_capacity(0): this cache keeps nothing"),
+        "{}",
+        logs.text()
+    );
+}
+
+// Model: rows 2, 6 and 16.
+#[tokio::test(start_paused = true)]
+async fn the_failure_of_a_load_a_get_with_gave_is_not_logged_but_the_caches_own_is() {
+    let logs = Logs::default();
+    let _logging = logging(&logs);
+    // The loads ended, the read's and the cache's: each logs or not in the poll it ends in, before this task runs.
+    let ended = Arc::new(watch::Sender::new(0));
+    let value: Cache<u32> = Cache::builder()
+        .source(&ended)
+        .expire_after(Policy::fresh(10 * SECOND).stale(60 * SECOND))
+        .build(|ended: Arc<watch::Sender<u32>>, _| async move {
+            ended.send_modify(|count| *count += 1);
+            Err::<u32, _>("the cache's own load failed".to_owned())
+        });
+
+    assert_eq!(
+        value.get_with(async { Ok::<_, String>(1) }).await.ok(),
+        Some(1)
+    );
+
+    // Stale: the read gets the value at once, and its own load fails with no reader.
+    advance(30 * SECOND).await;
+
+    let own = {
+        let ended = Arc::clone(&ended);
+
+        async move {
+            sleep(SECOND).await;
+            ended.send_modify(|count| *count += 1);
+            Err::<u32, _>("the read's own load failed".to_owned())
+        }
+    };
+
+    assert_eq!(value.get_with(own).await.ok(), Some(1));
+    ended
+        .subscribe()
+        .wait_for(|count| *count >= 1)
+        .await
+        .unwrap();
+    assert!(!logs.text().contains("WARN"), "{}", logs.text());
+
+    // A refresh that nobody awaits runs the cache's own load, whose failure is logged.
+    drop(value.refresh());
+    ended
+        .subscribe()
+        .wait_for(|count| *count >= 2)
+        .await
+        .unwrap();
+    assert!(
+        logs.text().contains("WARN") && logs.text().contains("the cache's own load failed"),
+        "{}",
+        logs.text()
+    );
+    assert!(
+        !logs.text().contains("the read's own load failed"),
         "{}",
         logs.text()
     );

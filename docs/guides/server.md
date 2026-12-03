@@ -251,16 +251,19 @@ does not change: the router calls it once per key, then serves its answer to the
   once while the handler runs again to replace it. A duration is an integer and its unit: `ms`, `s`, `min`, `h` or `d`.
 - `capacity`, 10 000 by default, bounds the number of keys the route keeps.
 - The key is the request's credential and the route's arguments: two callers never share an answer. A route with no
-  authentication shares its answers between all callers. Each argument implements `Clone`, `Eq` and `Hash`, and so
-  does the credential of a scheme of the application's.
+  authentication shares its answers between all callers. Each argument implements `Clone`, `Eq`, `Hash`, `Send` and
+  `Sync`, and so does the credential of a scheme of the application's.
 - The request is authenticated at each request, before the cache is read.
 - A `2xx` is kept. Any other answer goes to the requests that waited for it, and the next request runs the handler
   again. An answer with a `Set-Cookie` is never kept.
 - When a stale answer is reloaded, a `4xx` or an answer with a `Set-Cookie` replaces it: the next request runs the
-  handler. A `5xx` is a failure: the stale answer is still served until `stale` ends, and the failure is logged as a
-  `WARN`.
-- The readers of one key share one run of the handler. The run keeps going when its request is cancelled, and is
-  bounded by `server::timeout`, or by 60 s: past it, the route answers 503.
+  handler. A `5xx` is a failure: the stale answer is still served until `stale` ends.
+- The readers of one key share one run of the handler. The run keeps going when its request is cancelled. It is
+  bounded from its own start by the shortest `server::timeout`, or by 60 s without one: past it, the route answers
+  503. Each request keeps its own timeout while it waits: a request that times out gets its 503, and the run goes on,
+  its answer kept.
+- A run logs its failure once, at `ERROR`, in the span of the request that asked it: a 5xx, a run past its bound, or
+  a panic of the handler, answered 500.
 - A route of the group with another method than `GET`, `HEAD` and `OPTIONS` is a write: once its handler succeeds,
   the group's cached answers are forgotten, for every caller. A write cut before it ends, by `server::timeout` or by a
   client that hangs up, forgets them too, since it may have made its change.

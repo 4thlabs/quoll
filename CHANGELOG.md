@@ -24,7 +24,7 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.13.0" }
 - **`#[cache(fresh = 30s, stale = 5min, capacity = 1000)]` on a `GET` route**: its answers kept on the server, keyed by
   credential and arguments, forgotten by the group's writes; `BasicCredential: Hash` ([#155](https://github.com/4thlabs/quoll/issues/155)).
 - **`quoll-cache` reads with their own load**: `cache.get_with(key, load)` runs `load` for the load the read asks,
-  and drops it unpolled otherwise ([#155](https://github.com/4thlabs/quoll/issues/155)).
+  and drops it unpolled otherwise; the caller logs its failure ([#155](https://github.com/4thlabs/quoll/issues/155)).
 
 ### Changed
 
