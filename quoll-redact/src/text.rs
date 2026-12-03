@@ -316,10 +316,14 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
 
         let member = name_quote == Some((b'"', 0)) && value_quoted == Some((b'"', 0));
 
-        // In a JSON line, a quote not escaped after `password:` inside a string is the string's end: what follows is
-        // JSON's, and stays.
-        // A quote after an even number of backslashes, `\\"`, is not escaped either.
-        if json && !member && value_quoted.is_some_and(|(_, backslashes)| backslashes % 2 == 0) {
+        // In a JSON line, a double quote not escaped after `password:` inside a string is the string's end: what
+        // follows is JSON's, and stays. A double quote after an even number of backslashes, `\\"`, is not escaped
+        // either. A single quote closes no JSON string, so `password='...'` is a value there as anywhere else.
+        if json
+            && !member
+            && value_quoted
+                .is_some_and(|(quote, backslashes)| quote == b'"' && backslashes % 2 == 0)
+        {
             continue;
         }
         // A JSON member, `"password":"a, b"`, its quotes not escaped: in valid JSON, the next quote not escaped closes

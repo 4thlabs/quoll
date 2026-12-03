@@ -692,8 +692,6 @@ tracing_subscriber::fmt()
 In these cases, part of a secret reaches the log. Issue [#162](https://github.com/4thlabs/quoll/issues/162) is
 about fixing them.
 
-- A single-quoted value inside a JSON string is not masked. `{"message":"login with password='hunter2'"}` stays as
-  it is, and so does `{"dsn":"token: 'abc'"}`. The text formats give `password='REDACTED'`.
 - A JSON member's value is masked only up to its first escaped byte, `\"` or `\\`. The rest is logged:
   `{"password":"ab\"cd"}` shows as `{"password":"REDACTED\"cd"}`.
 - A quoted value outside a JSON member is masked only up to its first space:

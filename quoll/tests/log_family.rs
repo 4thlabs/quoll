@@ -75,7 +75,7 @@ struct Place {
     host: Option<&'static str>,
 }
 
-const PLACES: [Place; 8] = [
+const PLACES: [Place; 9] = [
     Place {
         name: "userinfo",
         text: "https://ana:pw-u1@h.example/p?page=2",
@@ -122,6 +122,12 @@ const PLACES: [Place; 8] = [
         name: "JSON member",
         text: "{\"client_secret\":\"pw-j1\",\"status\":500}",
         secret: "pw-j1",
+        host: None,
+    },
+    Place {
+        name: "single-quoted value",
+        text: "login with password='pw-s1'",
+        secret: "pw-s1",
         host: None,
     },
 ];
