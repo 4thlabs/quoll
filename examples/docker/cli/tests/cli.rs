@@ -2,7 +2,6 @@
 //! contract, which answers as Docker does, its quirks included.
 
 use std::collections::HashMap;
-use std::process::Output;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +16,7 @@ use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::support::run::{command, run, succeeded};
+use crate::support::run::{Ran, command, run};
 
 mod support {
     pub(crate) mod run;
@@ -401,12 +400,12 @@ async fn on_tcp() -> (String, Shared) {
 }
 
 /// The command line run with `args` against the daemon at `docker_host`, to its end.
-async fn docker_cli(docker_host: &str, args: &[&str]) -> Output {
+async fn docker_cli(docker_host: &str, args: &[&str]) -> Ran {
     docker_cli_with_input(docker_host, args, b"").await
 }
 
 /// The command line run with `args` against the daemon at `docker_host`, `input` its standard input, to its end.
-async fn docker_cli_with_input(docker_host: &str, args: &[&str], input: &[u8]) -> Output {
+async fn docker_cli_with_input(docker_host: &str, args: &[&str], input: &[u8]) -> Ran {
     let mut command = command(args);
 
     command
@@ -431,8 +430,8 @@ fn queries(daemon: &Shared, path: &str) -> Vec<HashMap<String, String>> {
 async fn ps_lists_the_running_containers_and_all_of_them_with_a() {
     let (host, daemon) = on_tcp().await;
 
-    let running = succeeded(&docker_cli(&host, &["ps"]).await);
-    let all = succeeded(&docker_cli(&host, &["ps", "-a"]).await);
+    let running = docker_cli(&host, &["ps"]).await.succeeded();
+    let all = docker_cli(&host, &["ps", "-a"]).await.succeeded();
 
     assert_eq!(
         running.lines().collect::<Vec<_>>(),
@@ -459,7 +458,7 @@ async fn ps_lists_the_running_containers_and_all_of_them_with_a() {
 async fn inspect_shows_a_container_and_says_dockers_message_for_another() {
     let (host, _) = on_tcp().await;
 
-    let shown = succeeded(&docker_cli(&host, &["inspect", "web"]).await);
+    let shown = docker_cli(&host, &["inspect", "web"]).await.succeeded();
     let inspected: serde_json::Value = serde_json::from_str(&shown).expect("JSON");
 
     assert_eq!(inspected["Id"], WEB);
@@ -480,19 +479,21 @@ async fn start_and_stop_say_when_there_was_nothing_to_do() {
     let (host, daemon) = on_tcp().await;
 
     assert_eq!(
-        succeeded(&docker_cli(&host, &["start", "job"]).await),
+        docker_cli(&host, &["start", "job"]).await.succeeded(),
         "job\n"
     );
     assert_eq!(
-        succeeded(&docker_cli(&host, &["start", "job"]).await),
+        docker_cli(&host, &["start", "job"]).await.succeeded(),
         "job is running already\n"
     );
     assert_eq!(
-        succeeded(&docker_cli(&host, &["stop", "job", "-t", "3"]).await),
+        docker_cli(&host, &["stop", "job", "-t", "3"])
+            .await
+            .succeeded(),
         "job\n"
     );
     assert_eq!(
-        succeeded(&docker_cli(&host, &["stop", "job"]).await),
+        docker_cli(&host, &["stop", "job"]).await.succeeded(),
         "job is stopped already\n"
     );
 
@@ -515,12 +516,12 @@ async fn logs_write_each_stream_to_its_own() {
 
     let output = docker_cli(&host, &["logs", "web"]).await;
 
-    assert_eq!(succeeded(&output), "hello\nbye\n");
+    assert_eq!(output.succeeded(), "hello\nbye\n");
     assert_eq!(String::from_utf8_lossy(&output.stderr), "oops\n");
 
     let followed = docker_cli(&host, &["logs", "-f", "web"]).await;
 
-    assert_eq!(succeeded(&followed), "hello\nbye\n");
+    assert_eq!(followed.succeeded(), "hello\nbye\n");
 
     let follows: Vec<_> = queries(&daemon, "logs")
         .iter()
@@ -574,7 +575,7 @@ async fn the_logs_of_a_tty_are_written_as_they_are() {
 
     let output = docker_cli(&host, &["logs", "shell"]).await;
 
-    assert_eq!(succeeded(&output), "$ ls\r\nbin  etc\r\n");
+    assert_eq!(output.succeeded(), "$ ls\r\nbin  etc\r\n");
     assert!(output.stderr.is_empty());
 }
 
@@ -586,7 +587,7 @@ async fn events_are_written_one_a_line_and_one_not_read_is_skipped() {
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert_eq!(
-        succeeded(&output).lines().collect::<Vec<_>>(),
+        output.succeeded().lines().collect::<Vec<_>>(),
         [
             "1763632800 container start c0ffee000000 web",
             "1763632801 network connect 5e7000000000 bridge",
@@ -595,7 +596,9 @@ async fn events_are_written_one_a_line_and_one_not_read_is_skipped() {
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     assert!(stderr.starts_with("warning: an event is skipped: the call `system_events` got an item that does not read as its type: missing field"), "{stderr}");
 
-    succeeded(&docker_cli(&host, &["events", "--since", "1763632700"]).await);
+    docker_cli(&host, &["events", "--since", "1763632700"])
+        .await
+        .succeeded();
 
     let since: Vec<_> = queries(&daemon, "events")
         .iter()
@@ -611,12 +614,12 @@ async fn exec_runs_a_command_on_its_input_and_writes_each_stream_to_its_own() {
 
     let output = docker_cli_with_input(&host, &["exec", "web", "cat", "-u"], b"hello\n").await;
 
-    assert_eq!(succeeded(&output), "hello\n");
+    assert_eq!(output.succeeded(), "hello\n");
     assert_eq!(String::from_utf8_lossy(&output.stderr), "bye\n");
 
     let tty = docker_cli_with_input(&host, &["exec", "-t", "shell", "sh"], b"ls\n").await;
 
-    assert_eq!(succeeded(&tty), "ls\n");
+    assert_eq!(tty.succeeded(), "ls\n");
     assert!(tty.stderr.is_empty());
 
     let made: Vec<_> = daemon
@@ -675,7 +678,9 @@ async fn the_daemon_is_reached_on_its_unix_socket() {
 
     tokio::spawn(axum::serve(listener, fake(daemon())).into_future());
 
-    let running = succeeded(&docker_cli(&format!("unix://{}", socket.display()), &["ps"]).await);
+    let running = docker_cli(&format!("unix://{}", socket.display()), &["ps"])
+        .await
+        .succeeded();
 
     assert!(running.contains("c0ffee000000"), "{running}");
     let _ = std::fs::remove_dir_all(&directory);
