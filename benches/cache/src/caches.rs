@@ -35,6 +35,22 @@ pub trait Bench: Send + Sync + 'static {
     }
 }
 
+/// The keys `0..n`, made before the time starts.
+pub fn keys<S: Size>(n: u64) -> Vec<S::Key> {
+    (0..n).map(S::key).collect()
+}
+
+/// A cache of `capacity` that holds `keys`.
+pub fn loaded<C: Bench>(capacity: u64, keys: &[<C::S as Size>::Key]) -> C {
+    let cache = C::new(capacity, Loads::default());
+
+    for key in keys {
+        cache.get(key);
+    }
+
+    cache
+}
+
 /// What the loads of a cache count, for its hit ratio. The timed benches count nothing, so that their threads share
 /// no counter.
 #[derive(Debug, Clone, Default)]

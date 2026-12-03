@@ -8,7 +8,7 @@ mod driver;
 mod sizes;
 mod trace;
 
-pub use caches::{Bench, Loads, MiniMoka, MokaFuture, MokaSync, QuickCache, Quoll};
+pub use caches::{Bench, Loads, MiniMoka, MokaFuture, MokaSync, QuickCache, Quoll, keys, loaded};
 pub use driver::{block_on, runtime};
 pub use sizes::{Large, Live, Size, Small, Tracked};
-pub use trace::{Rng, Zipf};
+pub use trace::{Rng, Zipf, pick};

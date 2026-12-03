@@ -1,4 +1,29 @@
-//! A fast generator of random numbers, and a Zipf distribution over it: enough for the benches, with no dependency.
+//! A fast generator of random numbers, one per thread, and a Zipf distribution over it: enough for the benches, with no
+//! dependency.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+thread_local! {
+    /// The generator of each thread, from a seed of its own.
+    static RNG: Cell<Option<Rng>> = const { Cell::new(None) };
+}
+
+/// The seed of the next thread's generator.
+static SEED: AtomicU64 = AtomicU64::new(1);
+
+/// A number in `0..n`, from this thread's generator.
+pub fn pick(n: u64) -> u64 {
+    RNG.with(|cell| {
+        let mut rng = cell
+            .take()
+            .unwrap_or_else(|| Rng::new(SEED.fetch_add(0x9E37_79B9, Ordering::Relaxed)));
+        let picked = rng.below(n);
+
+        cell.set(Some(rng));
+        picked
+    })
+}
 
 /// xorshift64*: fast, and the same numbers for the same seed.
 #[derive(Debug, Clone)]
