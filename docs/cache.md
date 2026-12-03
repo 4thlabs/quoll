@@ -32,6 +32,7 @@ impl<S, X, G> CacheBuilder<S, X, G> {                  // each method gives a ne
 
 impl<V> Cache<V> {                                     // one value
     pub async fn get(&self) -> Result<V, Error>;
+    pub async fn get_with(&self, load: impl Future<Output = Result<V, E>>) -> Result<V, Error>;
     pub fn refresh(&self) -> Refresh<V>;               // await it for the value loaded after the call
     pub fn refresh_after(&self, window: Duration);
     pub fn changes(&self) -> Changes<V>;               // V: PartialEq
@@ -40,6 +41,7 @@ impl<V> Cache<V> {                                     // one value
 
 impl<V, K: Key> Cache<V, K> {                          // a value per key
     pub async fn get(&self, key: K) -> Result<V, Error>;
+    pub async fn get_with(&self, key: K, load: impl Future<Output = Result<V, E>>) -> Result<V, Error>;
     pub fn refresh(&self, key: K) -> Refresh<V>;
     pub fn refresh_after(&self, key: K, window: Duration);
     pub fn changes(&self, key: K) -> Changes<V>;
@@ -110,7 +112,7 @@ them. The sections after this one give examples of that table, and name its rows
 | Part | What it holds |
 | --- | --- |
 | **Value** | none, or the value **kept**: the value, when its load ended, and its policy. It may be **failing**: the last load after it failed. The key then holds that load's error, and the **wait** before a load with no reader. |
-| **Load** | **idle**, **running**, or **asked**. An asked load starts as soon as the key is idle. Each running or asked load has its readers. An **orphan** is the load of a value that was invalidated while it ran. It still counts as the key's load. |
+| **Load** | **idle**, **running**, or **asked**. An asked load starts as soon as the key is idle. Each running or asked load has its readers, and its **own load** when a `get_with` asked it: the `load` that read gave. An **orphan** is the load of a value that was invalidated while it ran. It still counts as the key's load. |
 | **Window** | none, or the end of a `refresh_after` window. |
 | **Followers** | the `Changes` alive, each with what it gave last. |
 | **Worker** | none, or the one task that runs the key's loads, on the runtime of the call that started it. |
@@ -147,10 +149,10 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | # | Call or event | From | The key becomes | Who is told | What loads |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `get` | fresh | as it was | the reader: the value | nothing |
-| 2 | `get` | stale | as it was | the reader: the value | an asked load, if none runs and the value is not failing or its wait is over |
-| 3 | `get` | no usable value, a load running | the reader joins that load | the reader, when it ends | nothing more |
-| 4 | `get` | no usable value, idle, on a runtime or with a worker | a load asked, with the reader | the reader, when it ends | the asked load |
-| 5 | `get` | no usable value, idle, off a runtime, no worker | as it was, with no entry made | the reader: an `Error`, "no runtime" | nothing |
+| 2 | `get` | stale | as it was | the reader: the value | an asked load, if none runs and the value is not failing or its wait is over; for a `get_with`, with its own load, if no load was asked before |
+| 3 | `get` | no usable value, a load running | the reader joins that load | the reader, when it ends | nothing more; a `get_with`'s own load is dropped unpolled |
+| 4 | `get` | no usable value, idle, on a runtime or with a worker | a load asked, with the reader | the reader, when it ends | the asked load; for a `get_with`, with its own load, if no load was asked before |
+| 5 | `get` | no usable value, idle, off a runtime, no worker | as it was, with no entry made | the reader: an `Error`, "no runtime" | nothing; a `get_with`'s own load is dropped unpolled |
 | 6 | `refresh` | any | a load asked, with the awaiter | the awaiter, when that load ends | one load, once the running one ends |
 | 7 | `refresh_after(w)` | any, `w` under 100 years | the window ends at its current end, or at `now + w` if there is none | nobody | one load, at the window's end |
 | 8 | `refresh_after(w)` | `w` of 100 years or more | as it was, with no entry made | nobody | nothing |
@@ -159,7 +161,7 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | 11 | a `Changes` dropped | the last follower | no followers, and absent if nothing is left | nobody | the reloads its following made stop |
 | 12 | `invalidate`, a tag, a predicate | any | absent, but the asked load and the worker stay, with the running load as an orphan | the followers: `None`; the readers of the orphan: its outcome | the asked load, once the orphan ends |
 | 13 | the last `Cache` dropped | any | absent | the followers: `None`; the readers of an asked load: an `Error`, "dropped" | the running loads end, for their readers |
-| 14 | the key is due | a worker, idle | the load runs: the asked one, else the window's, else the warm reload; a window that has ended joins the asked load | nobody | that load |
+| 14 | the key is due | a worker, idle | the load runs: the asked one, else the window's, else the warm reload; a window that has ended joins the asked load | nobody | that load: the asked load's own load if it has one, else the cache's, given the key as the entry stores it |
 | 15 | a load ends with a value | its key's load | the value kept (see Kept), not failing, its last load ended now; then row 19 | its readers: the value; the followers: rule F | what is due next |
 | 16 | a load fails or panics | its key's load, a value kept | failing, with its error and the next wait; its last load ended now; then row 19 | its readers: the error; with no reader, a `WARN` whose `retry_in` is the time until due; the followers: rule F | what is due next |
 | 17 | a load fails or panics | its key's load, no value | as it was, with no wait; its last load ended now; then row 19 | its readers: the error; with no reader, the same `WARN` | what is due next |
@@ -299,6 +301,12 @@ fn main() {
 ## Reads
 
 - `get` gives the value: at once while it is usable, else once a load ends (rows 1 to 5).
+- `get_with` reads as `get` does, and gives the load it asks for: the value of a load it asks, missing, expired or
+  stale, comes from that `load`, not from the cache's (rows 2, 4 and 14). It is what the call knows that the key does
+  not carry, such as the request that asks. A read that asks no load drops its `load` unpolled: it found the value
+  fresh, joined a load that runs or was asked before, or ran off a runtime (rows 1, 3 and 5). The refreshes, the
+  windows and the warm reloads run the cache's load, but a refresh that comes before the asked load starts joins it,
+  and gets its value. An own load is dropped as its load ends, or with the asked load when that goes.
 - A value has at most one load running. The readers that come during it wait for it, and share what it gives.
 - A load runs in a task of its own. A reader that leaves stops nothing: the load ends, and what it loads is kept.
 

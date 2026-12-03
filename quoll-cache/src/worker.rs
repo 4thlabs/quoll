@@ -29,7 +29,7 @@ use tokio::time::Instant;
 
 use crate::Error;
 use crate::family::Inner;
-use crate::table::{Ends, Finished, Kept, Step};
+use crate::table::{Ends, Finished, Kept, Own, Step};
 
 /// A worker to spawn once the lock is released. It owns its guard from the moment its record is written: dropped
 /// unspawned, by a panic before the lock is released, it clears the record. A runtime that is gone drops its future
@@ -139,9 +139,9 @@ where
                 // Woken early by a change that is due sooner, or by its entry dropped.
                 let _ = tokio::time::timeout_at(until, wake.notified()).await;
             }
-            Step::Load { id, ends } => {
+            Step::Load { id, ends, own } => {
                 drop(inner);
-                load(guard, id, ends).await;
+                load(guard, id, ends, own).await;
             }
         }
     }
@@ -149,7 +149,7 @@ where
 
 /// One load: the loader awaited and the policy chosen, a panic of either caught, then the value kept and told, and
 /// given to the readers.
-async fn load<K, V>(guard: &Guard<K, V>, id: u64, ends: Ends<V>)
+async fn load<K, V>(guard: &Guard<K, V>, id: u64, ends: Ends<V>, own: Option<Own<V>>)
 where
     K: Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
@@ -163,7 +163,11 @@ where
 
     let key = &*guard.key;
     let attempt = AssertUnwindSafe(async {
-        let value = loader(key.clone()).await?;
+        // The read's own load, when a read asked it: else the cache's, given the key the entry holds.
+        let value = match own {
+            Some(own) => own.await?,
+            None => loader(key.clone()).await?,
+        };
         let policy = chooser(key, &value);
 
         Ok((value, policy))

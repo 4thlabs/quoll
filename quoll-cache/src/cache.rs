@@ -1,10 +1,12 @@
 //! A cache: one value, or a value per key.
 
+use std::error::Error as StdError;
 use std::fmt;
 use std::hash::Hash;
 use std::time::Duration;
 
 use crate::family::Family;
+use crate::table::Own;
 use crate::{Changes, Error, Refresh};
 
 /// One value, `Cache<V>`, or a value per key, `Cache<V, K>`, each loaded by the cache's load and kept by its policy.
@@ -138,6 +140,22 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
         self.family.get(()).await
     }
 
+    /// As [`get`](Self::get), but the load this read asks for runs `load`, not the cache's: what this call knows
+    /// that the cache's load does not. A read of a value missing, expired or stale asks for a load. A read that finds
+    /// the value fresh, joins a load that runs or is asked already, or runs off a runtime, drops `load` unpolled. A
+    /// [`refresh`](Self::refresh) that comes before the load starts joins it. Every other load runs the cache's.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get): the error of the load this read waited for, `load`'s own or another's, or its panic.
+    pub async fn get_with<F, E>(&self, load: F) -> Result<V, Error>
+    where
+        F: Future<Output = Result<V, E>> + Send + 'static,
+        E: Into<Box<dyn StdError + Send + Sync>>,
+    {
+        self.family.get_with((), Some(own(load))).await
+    }
+
     /// Says that the value changed: a load starts now, or once the running one ends, as that one may have read before
     /// the change. Readers get the kept value meanwhile.
     ///
@@ -189,6 +207,50 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     /// running load, or one the key's worker runs next, gets that load's value.
     pub async fn get(&self, key: K) -> Result<V, Error> {
         self.family.get(key).await
+    }
+
+    /// As [`get`](Self::get), but the load this read asks for runs `load`, not the cache's: what this call knows
+    /// that the key does not carry, such as the request that asks. A read of a value missing, expired or stale, rows 2
+    /// and 4 of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model), asks for a load. A
+    /// read that finds the value fresh, joins a load that runs or is asked already, or runs off a runtime, rows 1, 3
+    /// and 5, drops `load` unpolled. The load runs in the key's worker, not in the caller's task: a caller that leaves
+    /// cancels nothing.
+    ///
+    /// A [`refresh`](Self::refresh) that comes before the load starts joins it, and gets the value `load` gives. Every
+    /// other load runs the cache's: a refresh asked on its own, a window, a warm reload. The policy of the value is
+    /// chosen as for the cache's load.
+    ///
+    /// ```
+    /// use quoll_cache::Cache;
+    ///
+    /// /// A page, loaded for the caller that asks: the caller is not part of the key.
+    /// async fn page(id: u32, caller: &'static str) -> Result<String, std::io::Error> {
+    ///     Ok(format!("page {id}, loaded for {caller}"))
+    /// }
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), quoll_cache::Error> {
+    /// let pages: Cache<String, u32> = Cache::builder().build(|(), id: u32| page(id, "a refresh"));
+    ///
+    /// let first = pages.get_with(7, page(7, "ana")).await?;
+    /// // Still fresh: bob's load is dropped unpolled.
+    /// let second = pages.get_with(7, page(7, "bob")).await?;
+    ///
+    /// assert_eq!(first, "page 7, loaded for ana");
+    /// assert_eq!(second, first);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get): the error of the load this read waited for, `load`'s own or another's, or its panic.
+    pub async fn get_with<F, E>(&self, key: K, load: F) -> Result<V, Error>
+    where
+        F: Future<Output = Result<V, E>> + Send + 'static,
+        E: Into<Box<dyn StdError + Send + Sync>>,
+    {
+        self.family.get_with(key, Some(own(load))).await
     }
 
     /// Says that the value of `key` changed, kept or not: a load starts now, or once the running one ends. Readers get
@@ -262,4 +324,13 @@ impl<V, K: Shape> fmt::Debug for Cache<V, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Cache").finish_non_exhaustive()
     }
+}
+
+/// A read's own load, boxed, its error made the cache's.
+fn own<V, F, E>(load: F) -> Own<V>
+where
+    F: Future<Output = Result<V, E>> + Send + 'static,
+    E: Into<Box<dyn StdError + Send + Sync>>,
+{
+    Box::pin(async move { load.await.map_err(|error| Error::failed(error.into())) })
 }
