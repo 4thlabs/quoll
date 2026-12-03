@@ -98,13 +98,14 @@ impl fmt::Display for Failed {
 }
 
 /// The policy of an outcome: the route's for a success, else none, so that the next reader runs the handler again.
+/// With no outcome, after a failed load, the route's: a route's key has no follower, and only a read loads it again.
 struct Expiring(Policy);
 
 impl<K> Expiry<Outcome, K> for Expiring {
-    fn policy(&self, _: &K, outcome: &Outcome) -> Policy {
+    fn policy(&self, _: &K, outcome: Option<&Outcome>) -> Policy {
         match outcome {
-            Outcome::Kept(_) => self.0,
-            Outcome::Shared(_) | Outcome::Own { .. } => Policy::fresh(Duration::ZERO),
+            Some(Outcome::Kept(_)) | None => self.0,
+            Some(Outcome::Shared(_) | Outcome::Own { .. }) => Policy::fresh(Duration::ZERO),
         }
     }
 }

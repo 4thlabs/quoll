@@ -52,6 +52,10 @@ pub struct Policy {
 const RETRY: Duration = Duration::from_secs(2);
 
 impl Policy {
+    /// The policy of a cache built without `expire_after`: its values are kept until they are invalidated or evicted.
+    /// A key with no value whose `Expiry` panicked waits as this policy says.
+    pub(crate) const FOREVER: Self = Self::fresh(Duration::MAX);
+
     /// A value fresh for `fresh` after its load ends, then expired, and never reloaded with no reader.
     #[must_use]
     pub const fn fresh(fresh: Duration) -> Self {
@@ -147,6 +151,9 @@ impl Policy {
 
 /// The policy of each value of a cache, chosen from its key and the value itself, each time the value is loaded.
 ///
+/// After a load that fails for a key with no value, the cache asks it with `None`: the `retry` and the `fresh` of that
+/// policy give the key's wait before its next load with no reader, which a follower of the key asks for.
+///
 /// [`CacheBuilder::expire_after`](crate::CacheBuilder::expire_after) takes one. A [`Policy`] is an `Expiry` that gives
 /// itself to every value. A duration that the app's config gives per key goes here:
 ///
@@ -160,7 +167,7 @@ impl Policy {
 /// struct Minutes(HashMap<String, u64>);
 ///
 /// impl Expiry<u32, String> for Minutes {
-///     fn policy(&self, city: &String, _: &u32) -> Policy {
+///     fn policy(&self, city: &String, _: Option<&u32>) -> Policy {
 ///         let minutes = self.0.get(city).copied().unwrap_or(10);
 ///
 ///         Policy::fresh(Duration::from_secs(60 * minutes))
@@ -176,12 +183,13 @@ impl Policy {
 ///
 /// A cache of one value, `Cache<V>`, asks it with the key [`One`](crate::One).
 pub trait Expiry<V, K = crate::One> {
-    /// The policy of `value`, just loaded for `key`.
-    fn policy(&self, key: &K, value: &V) -> Policy;
+    /// The policy of `value`, just loaded for `key`. `None` after a load of `key` that failed with no value kept: its
+    /// policy gives the key's wait.
+    fn policy(&self, key: &K, value: Option<&V>) -> Policy;
 }
 
 impl<V, K> Expiry<V, K> for Policy {
-    fn policy(&self, _: &K, _: &V) -> Policy {
+    fn policy(&self, _: &K, _: Option<&V>) -> Policy {
         *self
     }
 }

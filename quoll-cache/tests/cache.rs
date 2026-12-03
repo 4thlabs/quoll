@@ -532,23 +532,40 @@ async fn changes_give_the_latest_value_only() {
 
 // Model: rows 12 and 13.
 #[tokio::test(start_paused = true)]
-async fn changes_end_once_the_value_is_invalidated_or_the_cache_dropped() {
+async fn changes_stay_when_the_value_is_invalidated_and_end_once_the_cache_is_dropped() {
     let source = Source::new(SECOND);
     let cache = keyed(Policy::fresh(60 * SECOND), &source);
 
     cache.get(1).await.unwrap();
     cache.get(2).await.unwrap();
 
-    let mut invalidated = cache.changes(1);
-    let mut dropped = cache.changes(2);
+    let mut one = cache.changes(1);
+    let mut two = cache.changes(2);
 
-    assert_eq!(next(&mut invalidated).await, Some(Ok(1)), "the state first");
-    assert_eq!(next(&mut dropped).await, Some(Ok(2)), "the state first");
+    assert_eq!(next(&mut one).await, Some(Ok(1)), "the state first");
+    assert_eq!(next(&mut two).await, Some(Ok(2)), "the state first");
+
+    let asked = Instant::now();
+
     cache.invalidate(&1);
-    assert_eq!(next(&mut invalidated).await, None);
+    timeout(60 * SECOND, source.ended(3))
+        .await
+        .expect("reloaded within a minute");
+    assert_eq!(asked.elapsed(), SECOND, "followed: reloaded at once");
+    cache.invalidate_all();
+    timeout(60 * SECOND, source.ended(5))
+        .await
+        .expect("reloaded within a minute");
+    assert_eq!(asked.elapsed(), 2 * SECOND, "both reloaded at once");
+
+    let told = timeout(30 * SECOND, one.next()).await;
+
+    assert!(told.is_err(), "the same value again: no change, and no end");
+    assert_eq!(source.loads(), 5, "nothing else loads");
 
     drop(cache);
-    assert_eq!(next(&mut dropped).await, None);
+    assert_eq!(next(&mut one).await, None);
+    assert_eq!(next(&mut two).await, None);
 }
 
 // Model: Warm, rows 9 and 11.
@@ -675,9 +692,14 @@ async fn changes_tell_the_state_first_the_value_or_the_failure_after_it() {
     assert_eq!(asked.elapsed(), Duration::ZERO, "at once");
 
     let unknown = cached(Policy::fresh(60 * SECOND), &source);
-    let told = timeout(60 * SECOND, unknown.changes().next()).await;
+    let asked = Instant::now();
 
-    assert!(told.is_err(), "no value and no load: nothing to tell");
+    assert_eq!(
+        next(&mut unknown.changes()).await,
+        Some(Ok(1)),
+        "no value: the follower asks for it"
+    );
+    assert_eq!(asked.elapsed(), SECOND, "the time of its load");
 }
 
 /// What `changes` tells for `span`, a failure as `failed`.
@@ -958,7 +980,7 @@ async fn a_load_that_panics_is_an_error_and_leaves_the_kept_value() {
 struct Minutes(HashMap<u32, u64>);
 
 impl Expiry<u32, u32> for Minutes {
-    fn policy(&self, city: &u32, _: &u32) -> Policy {
+    fn policy(&self, city: &u32, _: Option<&u32>) -> Policy {
         let minutes = self.0.get(city).copied().unwrap_or(10);
 
         Policy::fresh(Duration::from_secs(60 * minutes))
@@ -990,7 +1012,7 @@ async fn an_expiry_gives_each_key_its_policy() {
 struct Broken(AtomicBool);
 
 impl Expiry<u64> for Broken {
-    fn policy(&self, _: &One, _: &u64) -> Policy {
+    fn policy(&self, _: &One, _: Option<&u64>) -> Policy {
         assert!(!self.0.swap(false, Ordering::SeqCst), "the expiry broke");
 
         Policy::fresh(60 * SECOND)
@@ -1117,30 +1139,32 @@ async fn changes_start_from_the_value_kept() {
     assert_eq!(next(&mut changes).await, Some(Ok(2)));
 }
 
-// Model: row 12, rule F.
+// Model: rows 12 and 18, rule F.
 #[tokio::test(start_paused = true)]
-async fn changes_end_at_once_when_the_value_is_invalidated_during_a_load() {
+async fn changes_of_a_value_invalidated_during_a_load_are_told_the_reload_after_it() {
     let source = Source::new(5 * SECOND);
-    let cache = keyed(Policy::fresh(60 * SECOND), &source);
+    let value = cached(Policy::fresh(60 * SECOND), &source);
 
-    cache.get(1).await.unwrap();
-    cache.get(2).await.unwrap();
+    assert_eq!(value.get().await.ok(), Some(1));
 
-    let (mut one, mut two) = (cache.changes(1), cache.changes(2));
+    let mut changes = value.changes();
 
-    assert_eq!(next(&mut one).await, Some(Ok(1)), "the state first");
-    assert_eq!(next(&mut two).await, Some(Ok(2)), "the state first");
-    drop(cache.refresh(1));
-    drop(cache.refresh(2));
-    source.started(4).await;
+    assert_eq!(next(&mut changes).await, Some(Ok(1)), "the state first");
+    source.change();
+    drop(value.refresh());
+    source.started(2).await;
 
     let asked = Instant::now();
 
-    cache.invalidate(&1);
-    assert_eq!(next(&mut one).await, None);
-    cache.invalidate_all();
-    assert_eq!(next(&mut two).await, None);
-    assert_eq!(asked.elapsed(), Duration::ZERO, "not once the loads end");
+    value.invalidate();
+    source.change();
+    assert_eq!(
+        next(&mut changes).await,
+        Some(Ok(3)),
+        "the reload, not the orphan's 2"
+    );
+    assert_eq!(asked.elapsed(), 10 * SECOND, "once the orphan ends");
+    assert_eq!(source.loads(), 3);
 }
 
 // Model: rows 12 and 18.
@@ -1286,9 +1310,9 @@ async fn a_window_that_ends_during_an_invalidated_load_loads_nothing() {
 struct ByValue;
 
 impl Expiry<u64> for ByValue {
-    fn policy(&self, _: &One, value: &u64) -> Policy {
+    fn policy(&self, _: &One, value: Option<&u64>) -> Policy {
         match value {
-            1 => Policy::fresh(10 * SECOND).warm(),
+            Some(1) => Policy::fresh(10 * SECOND).warm(),
             _ => Policy::fresh(60 * SECOND),
         }
     }

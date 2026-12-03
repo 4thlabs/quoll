@@ -2,7 +2,8 @@
 //! in a `current_thread` runtime, and after each step the cache is compared with a reference model of each key's
 //! state. The comparison covers the loads it started and runs (holds 1 and 8), what each reader got (holds 2), what
 //! each follower was told (rule F, holds 3), and how many worker tasks are alive (holds 5). The capacity (holds 6
-//! and 7) shows through the keys that load again and the followers that end. The model checks holds 7 on itself.
+//! and 7) shows through the keys that load again. The model checks holds 7 on itself. A follower never ends here: its
+//! key is never evicted nor removed while it follows, and the cache is not dropped.
 //!
 //! The loads are the test's: each one waits for the test to end it, with a value, an error, an error whose `Display`
 //! panics, or a panic. A load never ended is a load that stalls. The steps are the calls `get`, `get_with`, whose own
@@ -83,6 +84,10 @@ const POLICIES: [Rules; 10] = [
     rules(millis(50), ZERO, true, RETRY),
     rules(secs(10), Duration::MAX, true, RETRY),
 ];
+
+/// The policy of each key with no value, by index into `POLICIES`: a wait capped at `fresh`, a wait of zero, and a
+/// wait that doubles with no cap.
+const COLD: [usize; KEYS as usize] = [0, 5, 7];
 
 const ADVANCES: [Duration; 11] = [
     millis(1),
@@ -216,7 +221,6 @@ struct Follower {
     key: u8,
     log: Vec<Told>,
     alive: bool,
-    ended: bool,
     seen: Seen,
 }
 
@@ -225,7 +229,7 @@ struct Entry {
     kept: Option<Kept>,
     tried: Option<Duration>,
     failed: Option<Duration>,
-    /// The error of the last load, when it failed after the value kept.
+    /// The error of the last load, when it failed, with or without a value kept.
     failure: Option<Got>,
     loading: Option<u64>,
     /// The load asked for, and the readers that wait for it.
@@ -309,7 +313,19 @@ impl Model {
     }
 
     fn warm_due(&self, entry: &Entry) -> Option<Duration> {
-        let kept = entry.kept?;
+        // Reload time: a followed key with no value loads now when no load of its entry ended, else at the end of its
+        // wait, never under 100 ms.
+        let Some(kept) = entry.kept else {
+            if !self.followed(entry) {
+                return None;
+            }
+
+            let Some(tried) = entry.tried else {
+                return Some(self.now);
+            };
+
+            return after(tried, entry.failed.unwrap_or_default().max(FLOOR));
+        };
         let fresh = kept.policy.fresh;
         let warm = kept.policy.warm || (self.followed(entry) && !fresh.is_zero());
 
@@ -343,9 +359,12 @@ impl Model {
             && !self.followed(entry)
     }
 
-    /// Evictable: no running load, no orphan, and no asked load whose worker exists.
-    fn evictable(entry: &Entry) -> bool {
-        entry.loading.is_none() && !entry.orphan_runs && (entry.asked.is_none() || !entry.worker)
+    /// Evictable: no running load, no orphan, no asked load whose worker exists, and no follower.
+    fn evictable(&self, entry: &Entry) -> bool {
+        entry.loading.is_none()
+            && !entry.orphan_runs
+            && (entry.asked.is_none() || !entry.worker)
+            && !self.followed(entry)
     }
 
     fn remove_entry(&mut self, k: u8) -> Entry {
@@ -353,27 +372,13 @@ impl Model {
         self.entries.remove(&k).expect("an entry")
     }
 
-    fn end_followers(&mut self, followers: &[usize]) {
-        for &f in followers {
-            let follower = &mut self.followers[f];
-
-            if follower.alive && !follower.ended {
-                follower.log.push(Told::End);
-            }
-
-            follower.ended = true;
-        }
-    }
-
     fn evicted(&mut self, k: u8) {
         let entry = self.remove_entry(k);
 
-        // The asked load goes, a read's own load with it.
+        // The asked load goes, a read's own load with it. No follower is alive: a followed key is not evictable.
         for r in entry.asked.unwrap_or_default() {
             self.readers[r] = Some(Got::Dropped);
         }
-
-        self.end_followers(&entry.followers);
     }
 
     fn entry_for(&mut self, k: u8, touch: Touch) {
@@ -398,7 +403,7 @@ impl Model {
                 .order
                 .iter()
                 .copied()
-                .find(|&k| Some(k) != new && Self::evictable(&self.entries[&k]));
+                .find(|&k| Some(k) != new && self.evictable(&self.entries[&k]));
             let Some(oldest) = oldest else { break };
 
             self.evicted(oldest);
@@ -410,7 +415,7 @@ impl Model {
         let evictable = self
             .entries
             .values()
-            .filter(|entry| Self::evictable(entry))
+            .filter(|entry| self.evictable(entry))
             .count();
 
         assert!(
@@ -534,7 +539,7 @@ impl Model {
             .followers
             .iter()
             .copied()
-            .filter(|&f| self.followers[f].alive && !self.followers[f].ended)
+            .filter(|&f| self.followers[f].alive)
             .collect()
     }
 
@@ -600,7 +605,6 @@ impl Model {
                     key,
                     log: Vec::new(),
                     alive: true,
-                    ended: false,
                     seen: Seen::Nothing,
                 });
 
@@ -665,14 +669,18 @@ impl Model {
                 self.lazy.retain(|&l| l != f);
                 self.earlier.retain(|&l| l != f);
 
-                // Row 11: an entry left with nothing goes.
-                if !follower.ended {
-                    let k = follower.key;
-                    let entry = &self.entries[&k];
+                // Row 11: an entry left with nothing goes. With its last follower gone, the key counts toward the
+                // capacity again: row 19.
+                let k = follower.key;
+                let entry = &self.entries[&k];
+                let last = !self.followed(entry);
 
-                    if !entry.worker && self.is_empty(entry) {
-                        self.remove_entry(k);
-                    }
+                if !entry.worker && self.is_empty(entry) {
+                    self.remove_entry(k);
+                }
+
+                if last {
+                    self.evict(None);
                 }
             }
             Op::Invalidate(k) => self.invalidate(k),
@@ -688,7 +696,7 @@ impl Model {
 
     /// The first `next()` of follower `f`: a call of its key, then the state as it is.
     fn first_next(&mut self, f: usize) {
-        if self.followers[f].ended || !self.followers[f].alive {
+        if !self.followers[f].alive {
             return;
         }
 
@@ -749,18 +757,17 @@ impl Model {
         self.settle(k, Rt::Main);
     }
 
+    /// Row 12: the asked load, the worker and the followers stay, the followers told no value, which tells them
+    /// nothing; a followed key loads at once (Reload time).
     fn invalidate(&mut self, k: u8) {
         let Some(old) = self.entries.get_mut(&k).map(std::mem::take) else {
             return;
         };
         let runs = old.loading.is_some() || old.orphan_runs;
         let orphan_runs = runs && old.worker;
-        let followers = self.alive_followers(&old);
+        let followed = self.followed(&old);
 
-        self.end_followers(&followers);
-        self.end_followers(&old.followers);
-
-        if old.asked.is_some() || orphan_runs {
+        if old.asked.is_some() || orphan_runs || followed {
             let entry = self.entries.get_mut(&k).expect("in place");
 
             entry.asked = old.asked;
@@ -768,6 +775,7 @@ impl Model {
             entry.worker = old.worker;
             entry.on_b = old.on_b;
             entry.orphan_runs = orphan_runs;
+            entry.followers = old.followers;
             self.settle(k, Rt::Main);
         } else {
             self.remove_entry(k);
@@ -814,13 +822,18 @@ impl Model {
         entry.loading = None;
         entry.tried = Some(now);
 
-        // Rows 15 to 17: every value is kept; a failure keeps nothing, and waits when a value is kept.
+        let followed = entry.followers.iter().any(|&f| self.followers[f].alive);
+        let entry = self.entries.get_mut(&k).expect("found");
+
+        // Rows 15 to 17: every value is kept; a failure keeps nothing, and the key is failing, its wait from the
+        // policy of its value, else from the policy of no value.
         let told = match end {
             End::Ok { content, policy } => {
                 entry.failed = None;
                 entry.failure = None;
-                // Kept: a cache of capacity zero keeps no value, even for a key past the bound for its asked load.
-                entry.kept = (self.cap > 0).then_some(Kept {
+                // Kept: a cache of capacity zero keeps a followed key's value alone, even for a key past the bound for
+                // its asked load.
+                entry.kept = (self.cap > 0 || followed).then_some(Kept {
                     load: id,
                     content,
                     policy: POLICIES[policy as usize],
@@ -828,16 +841,14 @@ impl Model {
                 });
                 true
             }
-            End::Err | End::ErrBadDisplay | End::Panic => match entry.kept {
-                Some(kept) => {
-                    entry.failed = Some(kept.policy.retry_after(entry.failed));
-                    entry.failure.replace(got).is_none()
-                }
-                None => {
-                    entry.failed = None;
-                    false
-                }
-            },
+            End::Err | End::ErrBadDisplay | End::Panic => {
+                let policy = entry
+                    .kept
+                    .map_or(POLICIES[COLD[k as usize]], |kept| kept.policy);
+
+                entry.failed = Some(policy.retry_after(entry.failed));
+                entry.failure.replace(got).is_none()
+            }
         };
 
         // Row 19: the capacity, at the end of each load. A key evicted tells its followers nothing more.
@@ -1023,8 +1034,11 @@ impl PartialEq for Val {
 struct ByValue;
 
 impl Expiry<Val, u8> for ByValue {
-    fn policy(&self, _: &u8, value: &Val) -> Policy {
-        POLICIES[value.policy as usize].quoll()
+    fn policy(&self, key: &u8, value: Option<&Val>) -> Policy {
+        match value {
+            Some(value) => POLICIES[value.policy as usize].quoll(),
+            None => POLICIES[COLD[*key as usize]].quoll(),
+        }
     }
 }
 

@@ -16,19 +16,20 @@ use crate::table::{Kept, Told};
 /// The values that the loads of one key keep, from [`Cache::changes`](crate::Cache::changes), and their failures.
 ///
 /// The first [`next`](Changes::next) gives the state as it is: the value kept, or the error of the last load when it
-/// failed after it. Then come each value that differs from the one before it, by `PartialEq`, the first failure of a
-/// row of failures, and the first success after it, even with the same value.
+/// failed, with or without a value. Then come each value that differs from the one before it, by `PartialEq`, the
+/// first failure of a row of failures, and the first success after it, even with the same value.
 ///
-/// While a `Changes` of a key lives, the key is reloaded as a [warm](crate::Policy::warm) one is, at 9/10 of its
-/// `fresh`. Once the last one is dropped, it goes back to its policy. Each [`next`](Changes::next) is a call of the
-/// key: a `Changes` made where no Tokio runtime runs, or left on a runtime that stopped, starts the key's reloads at
-/// its next `next`, even one that waits.
+/// A `Changes` is a standing demand for its key's value. While one lives, the key is reloaded as a
+/// [warm](crate::Policy::warm) one is, at 9/10 of its `fresh`. A key with no value loads at once, and after a failure
+/// at the end of its wait, from the policy that the [`Expiry`](crate::Expiry) gives with no value. A followed key is
+/// never evicted, and an invalidated one reloads at once. Once the last `Changes` is dropped, the key goes back to its
+/// policy. Each [`next`](Changes::next) is a call of the key: a `Changes` made where no Tokio runtime runs, or left
+/// on a runtime that stopped, starts the key's loads at its next `next`, even one that waits.
 ///
 /// It gives the latest state, as rule F of
 /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model) says: a value or a failure that came
 /// and went while nothing waited is not seen. Each `Changes` compares, in its own task, the value it is told with the
-/// one it gave last: one `PartialEq` per follower and per change. A followed key is evicted as any other, and its
-/// `Changes` then ends.
+/// one it gave last: one `PartialEq` per follower and per change. It ends once its cache is dropped.
 ///
 /// ```
 /// use quoll_cache::Cache;
@@ -87,18 +88,16 @@ impl<V> Changes<V> {
 
 impl<V: Clone> Changes<V> {
     /// The state as it is at the first call, then the next change: a value that differs from the one before it, the
-    /// first failure of a row, or the first success after it. `None` once the value is gone: the cache dropped, or
-    /// the value invalidated or evicted.
+    /// first failure of a row, or the first success after it. `None` once the cache is dropped.
     ///
     /// # Errors
     ///
-    /// `Some(Err(error))` with the error of the last load, at the first call when that load failed after the value
-    /// kept, and then at the first failure of each row of failures. The value kept stays, and the next success is
-    /// told even when its value is equal.
+    /// `Some(Err(error))` with the error of the last load, at the first call when that load failed, and then at the
+    /// first failure of each row of failures. The value kept stays, and the next success is told even when its value
+    /// is equal.
     pub async fn next(&mut self) -> Option<Result<V, Error>> {
         loop {
-            // The value invalidated, evicted, or its cache dropped: the last state is no longer the key's, and a new
-            // entry of the key is not this follower's to call.
+            // Its cache dropped: the key's entry, which held what this follower is told, is gone.
             if self.told.has_changed().is_err() {
                 return None;
             }

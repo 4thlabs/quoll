@@ -5,7 +5,8 @@
 //! left to do. There is no other task. An idle key costs none, and a warm or followed key one that sleeps.
 //!
 //! The table decides each step, under the lock. The user's code runs out of it, and a panic in it is caught: the
-//! key's `Clone`, the loader and the expiry in one `catch_unwind`, and the `Display` of a failure logged in another.
+//! key's `Clone`, the loader and the expiry in one `catch_unwind`, the expiry of a key with no value after a failed load
+//! in another, and the `Display` of a failure logged in a third.
 //! The `Drop` of what a load replaced runs out of the lock too, and is not caught: a `Drop` that panics is the app's
 //! bug. It ends the worker as a panic does, and the key's work waits for the key's next call. What follows the
 //! changes is told by the table, under the lock, as the load ends: what runs after the lock is the user's code alone,
@@ -27,9 +28,9 @@ use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::Error;
 use crate::family::Inner;
 use crate::table::{Ends, Finished, Kept, Own, Step};
+use crate::{Error, Policy};
 
 /// A worker to spawn once the lock is released. It owns its guard from the moment its record is written: dropped
 /// unspawned, by a panic before the lock is released, it clears the record. A runtime that is gone drops its future
@@ -139,17 +140,22 @@ where
                 // Woken early by a change that is due sooner, or by its entry dropped.
                 let _ = tokio::time::timeout_at(until, wake.notified()).await;
             }
-            Step::Load { id, ends, own } => {
+            Step::Load {
+                id,
+                ends,
+                own,
+                valued,
+            } => {
                 drop(inner);
-                load(guard, id, ends, own).await;
+                load(guard, id, ends, own, valued).await;
             }
         }
     }
 }
 
 /// One load: the loader awaited and the policy chosen, a panic of either caught, then the value kept and told, and
-/// given to the readers.
-async fn load<K, V>(guard: &Guard<K, V>, id: u64, ends: Ends<V>, own: Option<Own<V>>)
+/// given to the readers. `valued`: the key keeps a value, which no other load can change while this one runs.
+async fn load<K, V>(guard: &Guard<K, V>, id: u64, ends: Ends<V>, own: Option<Own<V>>, valued: bool)
 where
     K: Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
@@ -171,7 +177,7 @@ where
             Some(own) => own.await?,
             None => loader(key.clone()).await?,
         };
-        let policy = chooser(key, &value);
+        let policy = chooser(key, Some(&value));
 
         Ok((value, policy))
     });
@@ -180,6 +186,19 @@ where
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(Error::panicked()));
+    // A key with no value that fails waits as its policy with no value says. An `Expiry` that panics there makes the
+    // load's answer a panic, and the key waits as a cache with no `expire_after` does.
+    let (loaded, cold) = match loaded {
+        Err(error) if !valued => {
+            let cold = panic::catch_unwind(AssertUnwindSafe(|| chooser(key, None)));
+
+            match cold {
+                Ok(policy) => (Err(error), Some(policy)),
+                Err(_) => (Err(Error::panicked()), Some(Policy::FOREVER)),
+            }
+        }
+        loaded => (loaded, None),
+    };
     let now = Instant::now();
     let outcome = loaded.map(|(value, policy)| Arc::new(Kept::new(value, now, policy)));
     let mut removed = Vec::new();
@@ -189,6 +208,7 @@ where
             &guard.key,
             id,
             outcome.clone(),
+            cold,
             now,
             &mut removed,
         ),
