@@ -155,6 +155,7 @@ fn paused() -> Runtime {
 }
 
 // A success kept for no time, after a failure.
+// Model: row 15, rule F.
 #[tokio::test(start_paused = true)]
 async fn a_success_kept_for_no_time_ends_the_failure() {
     let source = Source::new();
@@ -181,6 +182,7 @@ async fn a_success_kept_for_no_time_ends_the_failure() {
 }
 
 // A value kept for no time, with no failure before it.
+// Model: Kept, row 15, rule F.
 #[tokio::test(start_paused = true)]
 async fn a_value_kept_for_no_time_is_told() {
     let source = Source::new();
@@ -203,6 +205,7 @@ async fn a_value_kept_for_no_time_is_told() {
 }
 
 // The `Display` of the WARN panics.
+// Model: row 16, holds 4.
 #[tokio::test(start_paused = true)]
 async fn a_display_that_panics_in_the_warn_still_tells_the_failure_and_its_end() {
     let subscriber = tracing_subscriber::fmt()
@@ -230,6 +233,7 @@ async fn a_display_that_panics_in_the_warn_still_tells_the_failure_and_its_end()
 }
 
 // A follower made on a thread with no runtime.
+// Model: a call of the key, rows 9 and 10.
 #[test]
 fn a_follower_made_with_no_runtime_keeps_its_value_warm() {
     let source = Source::new();
@@ -251,6 +255,7 @@ fn a_follower_made_with_no_runtime_keeps_its_value_warm() {
 }
 
 // The worker of a key no longer followed.
+// Model: row 11, holds 5.
 #[tokio::test(start_paused = true)]
 async fn a_key_no_longer_followed_has_no_task() {
     let source = Source::new();
@@ -292,9 +297,10 @@ async fn tasks_reach(count: usize) -> bool {
     reached.await.is_ok()
 }
 
-// A value kept for the followers alone goes with the last of them.
+// A value usable for no time stays once its last follower is dropped, as an expired value does.
+// Model: Kept, rows 11 and 19.
 #[tokio::test(start_paused = true)]
-async fn a_value_kept_for_its_followers_alone_goes_with_the_last_one() {
+async fn a_value_usable_for_no_time_stays_after_its_last_follower_and_counts_toward_the_bound() {
     let source = Source::new();
     let cache = keyed(LONG, 2, &source);
 
@@ -308,10 +314,15 @@ async fn a_value_kept_for_its_followers_alone_goes_with_the_last_one() {
     source.zero.store(false, SeqCst);
     cache.get(2).await.unwrap();
     cache.get(1).await.unwrap();
-    assert_eq!(source.loads(), 3, "key 9 left no entry to evict key 1 for");
+    assert_eq!(
+        source.loads(),
+        4,
+        "key 9 kept its entry, which key 2 evicted key 1 for"
+    );
 }
 
 // A follower of a key invalidated or evicted before its first `next`.
+// Model: rows 12 and 19, rule F.
 #[tokio::test(start_paused = true)]
 async fn a_follower_of_a_key_gone_before_its_first_next_ends_at_once() {
     let source = Source::new();
@@ -333,43 +344,10 @@ async fn a_follower_of_a_key_gone_before_its_first_next_ends_at_once() {
     assert_eq!(next(&mut evicted).await, "end", "not the value evicted");
 }
 
-/// A value whose `Drop` panics once `breaks` is set, at the first of its clones dropped then.
-#[derive(Debug, Clone)]
-struct Fragile(Arc<AtomicBool>);
-
-impl PartialEq for Fragile {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Drop for Fragile {
-    fn drop(&mut self) {
-        assert!(!self.0.swap(false, SeqCst), "the value's Drop panicked");
-    }
-}
-
-// The last value of a key gone, which only its follower's channel still holds.
+// A cache of capacity zero keeps nothing, for its reads and its followers alike.
+// Model: row 19, `max_capacity(0)`.
 #[tokio::test(start_paused = true)]
-async fn a_follower_dropped_after_its_key_drops_the_last_value_with_its_panic_caught() {
-    let breaks = Arc::new(AtomicBool::new(false));
-    let value: Cache<Fragile> = Cache::builder()
-        .source(&breaks)
-        .build(|breaks: Arc<AtomicBool>, _| async move { Ok::<_, String>(Fragile(breaks)) });
-
-    value.get().await.unwrap();
-
-    let tab = value.changes();
-
-    value.invalidate();
-    breaks.store(true, SeqCst);
-    drop(tab);
-    assert!(!breaks.load(SeqCst), "dropped there, its panic caught");
-}
-
-// A cache of capacity zero keeps nothing for its reads, and tells its followers each value.
-#[tokio::test(start_paused = true)]
-async fn a_cache_of_capacity_zero_tells_its_followers_and_keeps_nothing_for_its_reads() {
+async fn a_cache_of_capacity_zero_keeps_nothing_and_its_followers_end_at_the_first_load() {
     let source = Source::new();
     let value: Cache<Value> = Cache::builder()
         .source(&source)
@@ -379,7 +357,7 @@ async fn a_cache_of_capacity_zero_tells_its_followers_and_keeps_nothing_for_its_
     let mut tab = value.changes();
 
     assert_eq!(value.get().await.map(|value| value.version).ok(), Some(1));
-    assert_eq!(next(&mut tab).await, "ok(1)", "told to its follower");
+    assert_eq!(next(&mut tab).await, "end", "evicted as its load ended");
     source.version.store(2, SeqCst);
     assert_eq!(
         value.get().await.map(|value| value.version).ok(),
@@ -387,11 +365,11 @@ async fn a_cache_of_capacity_zero_tells_its_followers_and_keeps_nothing_for_its_
         "not kept for the read: it loads again"
     );
     assert_eq!(source.loads(), 2);
-    assert_eq!(next(&mut tab).await, "ok(2)");
 }
 
 // A follower that waits while its key's worker panics at each step: on a runtime without timers, the worker panics as
 // it goes to sleep until its warm reload.
+// Model: row 10, and the limit of a runtime without timers.
 #[test]
 fn a_waiting_follower_starts_no_worker_again_after_one_that_panicked() {
     let value: Cache<u64> = Cache::builder()
@@ -435,12 +413,14 @@ fn a_waiting_follower_starts_no_worker_again_after_one_that_panicked() {
 }
 
 // A follower that waits while its key's worker runs on a runtime that stops.
+// Model: rows 10 and 20.
 #[test]
 fn a_waiting_follower_restarts_the_reloads_once_its_keys_runtime_stops() {
     restarts_once_stopped(drop);
 }
 
 // The same, the runtime dropped while its thread unwinds from a panic of its own: no worker panicked.
+// Model: rows 10 and 20.
 #[test]
 fn a_waiting_follower_restarts_the_reloads_once_its_keys_runtime_stops_in_a_panic() {
     restarts_once_stopped(|runtime| {
@@ -517,6 +497,7 @@ fn real_time() -> Runtime {
 }
 
 // A runtime that stops while a key is followed.
+// Model: rows 10 and 20.
 #[test]
 fn a_followed_key_whose_runtime_stopped_is_warm_again_at_its_followers_next_call() {
     let source = Source::new();
@@ -542,6 +523,7 @@ fn a_followed_key_whose_runtime_stopped_is_warm_again_at_its_followers_next_call
 }
 
 // An entry that a follower made and left empty.
+// Model: row 11, holds 6.
 #[tokio::test(start_paused = true)]
 async fn a_follower_that_leaves_a_key_with_nothing_removes_its_entry() {
     let source = Source::new();
@@ -555,6 +537,7 @@ async fn a_follower_that_leaves_a_key_with_nothing_removes_its_entry() {
 }
 
 // A failure that came and went while the follower did not wait.
+// Model: rule F, holds 3.
 #[tokio::test(start_paused = true)]
 async fn a_failure_that_came_and_went_unseen_tells_nothing() {
     let source = Source::new();
@@ -577,6 +560,7 @@ async fn a_failure_that_came_and_went_unseen_tells_nothing() {
 }
 
 // A follower made during a load.
+// Model: row 9.
 #[tokio::test(start_paused = true)]
 async fn a_follower_made_during_a_load_starts_from_the_value_kept() {
     let source = Source::new();
@@ -597,6 +581,7 @@ async fn a_follower_made_during_a_load_starts_from_the_value_kept() {
 }
 
 // A follower made before any value, then a read.
+// Model: Warm, rows 9 and 15.
 #[tokio::test(start_paused = true)]
 async fn a_follower_made_before_any_value_is_told_the_first_and_keeps_it_warm() {
     let source = Source::new();
@@ -611,6 +596,7 @@ async fn a_follower_made_before_any_value_is_told_the_first_and_keeps_it_warm() 
 }
 
 // A followed key evicted, invalidated, or its cache dropped.
+// Model: rows 12, 13 and 19.
 #[tokio::test(start_paused = true)]
 async fn a_followed_key_evicted_invalidated_or_dropped_ends_its_followers() {
     let source = Source::new();
@@ -640,6 +626,7 @@ async fn a_followed_key_evicted_invalidated_or_dropped_ends_its_followers() {
 }
 
 // A load that fails with no value kept tells nothing.
+// Model: row 17.
 #[tokio::test(start_paused = true)]
 async fn a_failure_with_no_value_kept_tells_nothing() {
     let source = Source::new();
@@ -655,6 +642,7 @@ async fn a_failure_with_no_value_kept_tells_nothing() {
 }
 
 // Each follower compares each value it is told with the one it gave last: 3 values that differ and 3 that do not.
+// Model: rule F.
 #[tokio::test(start_paused = true)]
 async fn each_follower_compares_each_new_value_once() {
     let source = Source::new();
@@ -697,6 +685,7 @@ async fn each_follower_compares_each_new_value_once() {
 }
 
 // Followers come and go on several threads while the key loads.
+// Model: rows 9 and 11, holds 5 and 6.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn followers_that_come_and_go_while_the_key_loads_leave_it_consistent() {
     let version = Arc::new(AtomicU64::new(0));

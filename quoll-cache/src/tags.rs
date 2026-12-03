@@ -126,9 +126,6 @@ where
     fn invalidate_where(&self, predicate: &dyn Fn(&T) -> bool) {
         if let Some(family) = self.family.upgrade() {
             family.invalidate_where(|key: &K| predicate(key.tag()));
-            // The last cache, dropped meanwhile, leaves this handle the last: the values go with it, and their `Drop`
-            // is caught.
-            crate::worker::dropped(family);
         }
     }
 }

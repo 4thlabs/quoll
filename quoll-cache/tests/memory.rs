@@ -12,6 +12,7 @@ static ALLOCATOR: Cap<System> = Cap::new(System, usize::MAX);
 /// Far below the room of 10 000 keys, and above what one key takes.
 const ONE_KEY: usize = 4 * 1024;
 
+// Model: holds 6.
 #[tokio::test]
 async fn a_cache_of_one_value_holds_one_keys_room() {
     let before = ALLOCATOR.allocated();

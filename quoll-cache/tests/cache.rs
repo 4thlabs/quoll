@@ -106,6 +106,7 @@ fn keyed(policy: Policy, source: &Arc<Source>) -> Cache<u32, u32> {
         .build(|source: Arc<Source>, key: u32| async move { source.load().await.map(|_| key) })
 }
 
+// Model: holds 8.
 #[tokio::test(start_paused = true)]
 async fn nothing_loads_before_the_first_read() {
     let source = Source::new(Duration::ZERO);
@@ -117,6 +118,7 @@ async fn nothing_loads_before_the_first_read() {
     assert_eq!(source.loads(), 1);
 }
 
+// Model: rows 1 and 4.
 #[tokio::test(start_paused = true)]
 async fn a_fresh_value_is_read_without_a_load_and_an_expired_one_waits() {
     let source = Source::new(SECOND);
@@ -137,6 +139,7 @@ async fn a_fresh_value_is_read_without_a_load_and_an_expired_one_waits() {
     assert_eq!(source.loads(), 2);
 }
 
+// Model: Age, rows 1 and 12.
 #[tokio::test(start_paused = true)]
 async fn without_a_policy_a_value_is_kept_until_it_is_invalidated() {
     let source = Source::new(Duration::ZERO);
@@ -153,6 +156,7 @@ async fn without_a_policy_a_value_is_kept_until_it_is_invalidated() {
     assert_eq!(value.get().await.ok(), Some(2));
 }
 
+// Model: row 2.
 #[tokio::test(start_paused = true)]
 async fn a_stale_value_is_read_at_once_while_it_reloads() {
     let source = Source::new(SECOND);
@@ -172,6 +176,7 @@ async fn a_stale_value_is_read_at_once_while_it_reloads() {
     assert_eq!(source.loads(), 2);
 }
 
+// Model: row 3, holds 1.
 #[tokio::test(start_paused = true)]
 async fn readers_of_one_key_share_one_load() {
     let source = Source::new(SECOND);
@@ -193,6 +198,7 @@ async fn readers_of_one_key_share_one_load() {
     assert_eq!(source.loads(), 2);
 }
 
+// Model: rows 3 and 15.
 #[tokio::test(start_paused = true)]
 async fn a_reader_that_leaves_stops_nothing() {
     let source = Source::new(10 * SECOND);
@@ -206,6 +212,7 @@ async fn a_reader_that_leaves_stops_nothing() {
     assert_eq!(source.loads(), 1);
 }
 
+// Model: rows 3 and 4, a `fresh` of zero.
 #[tokio::test(start_paused = true)]
 async fn coalescing_alone_is_a_fresh_of_zero() {
     let source = Source::new(SECOND);
@@ -219,6 +226,7 @@ async fn coalescing_alone_is_a_fresh_of_zero() {
     assert_eq!(source.loads(), 2, "nothing kept once the load ended");
 }
 
+// Outside the model: A cache.
 #[tokio::test(start_paused = true)]
 async fn each_load_is_given_its_own_clone_of_the_source() {
     let clones = Arc::new(AtomicU64::new(0));
@@ -237,6 +245,7 @@ async fn each_load_is_given_its_own_clone_of_the_source() {
     );
 }
 
+// Outside the model: A cache.
 #[tokio::test(start_paused = true)]
 async fn a_builder_is_left_as_it_was_by_each_method() {
     let source = Source::new(Duration::ZERO);
@@ -261,6 +270,7 @@ async fn a_builder_is_left_as_it_was_by_each_method() {
     );
 }
 
+// Model: Reload time, row 14.
 #[tokio::test(start_paused = true)]
 async fn a_warm_value_reloads_with_no_reader() {
     let source = Source::new(SECOND);
@@ -289,6 +299,7 @@ async fn a_warm_value_reloads_with_no_reader() {
     assert_eq!(source.loads(), 4, "dropped: no more loads");
 }
 
+// Model: Wait, rows 14 and 16.
 #[tokio::test(start_paused = true)]
 async fn a_warm_value_that_fails_is_tried_again_after_a_wait_that_doubles_up_to_fresh() {
     let source = Source::new(SECOND);
@@ -317,6 +328,7 @@ async fn a_warm_value_that_fails_is_tried_again_after_a_wait_that_doubles_up_to_
     );
 }
 
+// Model: row 12.
 #[tokio::test(start_paused = true)]
 async fn an_invalidated_key_stops_its_warm_reloads() {
     let source = Source::new(SECOND);
@@ -334,6 +346,7 @@ async fn an_invalidated_key_stops_its_warm_reloads() {
     assert_eq!(asked.elapsed(), SECOND, "the next read waits for a load");
 }
 
+// Model: row 6.
 #[tokio::test(start_paused = true)]
 async fn a_refresh_gives_the_value_loaded_after_it() {
     let source = Source::new(5 * SECOND);
@@ -360,6 +373,7 @@ async fn a_refresh_gives_the_value_loaded_after_it() {
     assert_eq!(value.get().await.ok(), Some(2));
 }
 
+// Model: rows 1 and 6.
 #[tokio::test(start_paused = true)]
 async fn a_refresh_lets_readers_read_the_kept_value_meanwhile() {
     let source = Source::new(5 * SECOND);
@@ -376,6 +390,7 @@ async fn a_refresh_lets_readers_read_the_kept_value_meanwhile() {
     assert_eq!(refreshed.await.ok(), Some(2));
 }
 
+// Model: row 6.
 #[tokio::test(start_paused = true)]
 async fn a_dropped_refresh_loads_all_the_same() {
     let source = Source::new(SECOND);
@@ -388,6 +403,7 @@ async fn a_dropped_refresh_loads_all_the_same() {
     assert_eq!(value.get().await.ok(), Some(2));
 }
 
+// Model: row 6.
 #[tokio::test(start_paused = true)]
 async fn a_refresh_of_a_key_not_kept_loads_it() {
     let source = Source::new(SECOND);
@@ -398,6 +414,7 @@ async fn a_refresh_of_a_key_not_kept_loads_it() {
     assert_eq!(source.loads(), 1);
 }
 
+// Model: row 6.
 #[tokio::test(start_paused = true)]
 async fn the_refreshes_during_a_load_share_one_load_after_it() {
     let source = Source::new(5 * SECOND);
@@ -426,6 +443,7 @@ async fn the_refreshes_during_a_load_share_one_load_after_it() {
     );
 }
 
+// Model: rows 7 and 14.
 #[tokio::test(start_paused = true)]
 async fn the_events_of_a_burst_gather_into_one_load() {
     let source = Source::new(SECOND);
@@ -454,6 +472,7 @@ async fn the_events_of_a_burst_gather_into_one_load() {
     assert_eq!(source.loads(), 4, "and the window gives its own load");
 }
 
+// Model: row 12.
 #[tokio::test(start_paused = true)]
 async fn a_key_invalidated_during_its_window_is_not_loaded() {
     let source = Source::new(SECOND);
@@ -468,6 +487,7 @@ async fn a_key_invalidated_during_its_window_is_not_loaded() {
     );
 }
 
+// Model: row 10, rule F.
 #[tokio::test(start_paused = true)]
 async fn changes_give_each_value_that_differs_from_the_one_before() {
     let source = Source::new(SECOND);
@@ -491,6 +511,7 @@ async fn changes_give_each_value_that_differs_from_the_one_before() {
     assert!(told.is_err(), "the next reloads keep 2: nothing told");
 }
 
+// Model: rule F, holds 3.
 #[tokio::test(start_paused = true)]
 async fn changes_give_the_latest_value_only() {
     let source = Source::new(SECOND);
@@ -509,6 +530,7 @@ async fn changes_give_the_latest_value_only() {
     );
 }
 
+// Model: rows 12 and 13.
 #[tokio::test(start_paused = true)]
 async fn changes_end_once_the_value_is_invalidated_or_the_cache_dropped() {
     let source = Source::new(SECOND);
@@ -529,6 +551,7 @@ async fn changes_end_once_the_value_is_invalidated_or_the_cache_dropped() {
     assert_eq!(next(&mut dropped).await, None);
 }
 
+// Model: Warm, rows 9 and 11.
 #[tokio::test(start_paused = true)]
 async fn a_followed_value_is_reloaded_as_a_warm_one_until_its_last_follower_is_dropped() {
     let source = Source::new(SECOND);
@@ -555,6 +578,7 @@ async fn a_followed_value_is_reloaded_as_a_warm_one_until_its_last_follower_is_d
     assert_eq!(value.get().await.ok(), Some(2));
 }
 
+// Model: rows 9 and 14, holds 1.
 #[tokio::test(start_paused = true)]
 async fn the_followers_of_a_value_make_one_load() {
     let source = Source::new(SECOND);
@@ -579,6 +603,7 @@ async fn the_followers_of_a_value_make_one_load() {
     assert_eq!(source.loads(), 4, "no follower: no reload with no reader");
 }
 
+// Model: Warm, row 14.
 #[tokio::test(start_paused = true)]
 async fn a_warm_value_loads_as_often_followed_or_not() {
     let (alone, followed) = (Source::new(SECOND), Source::new(SECOND));
@@ -618,6 +643,7 @@ async fn a_warm_value_loads_as_often_followed_or_not() {
     }
 }
 
+// Model: row 9, rule F.
 #[tokio::test(start_paused = true)]
 async fn changes_tell_the_state_first_the_value_or_the_failure_after_it() {
     let source = Source::new(SECOND);
@@ -669,6 +695,7 @@ async fn told(changes: &mut Changes<u64>, span: Duration) -> Vec<String> {
     seen
 }
 
+// Model: rows 15 and 16, rule F.
 #[tokio::test(start_paused = true)]
 async fn a_failing_source_is_told_once_and_its_recovery_once_even_with_the_same_value() {
     const HOUR: Duration = Duration::from_secs(3600);
@@ -706,6 +733,7 @@ async fn a_failing_source_is_told_once_and_its_recovery_once_even_with_the_same_
     assert_eq!(told(&mut late, Duration::ZERO).await, ["ok(1)"]);
 }
 
+// Model: rows 12 and 18.
 #[tokio::test(start_paused = true)]
 async fn a_load_running_at_an_invalidation_keeps_nothing() {
     let source = Source::new(5 * SECOND);
@@ -730,6 +758,7 @@ async fn a_load_running_at_an_invalidation_keeps_nothing() {
     assert_eq!(source.loads(), 2);
 }
 
+// Model: row 12.
 #[tokio::test(start_paused = true)]
 async fn invalidate_entries_if_and_invalidate_all() {
     let source = Source::new(Duration::ZERO);
@@ -758,6 +787,7 @@ async fn invalidate_entries_if_and_invalidate_all() {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Service(&'static str);
 
+// Model: row 12.
 #[tokio::test(start_paused = true)]
 async fn tags_invalidate_a_tag_across_caches() {
     let source = Source::new(Duration::ZERO);
@@ -793,6 +823,7 @@ async fn tags_invalidate_a_tag_across_caches() {
     assert_eq!(source.loads(), 8);
 }
 
+// Outside the model: Tags.
 #[tokio::test(start_paused = true)]
 async fn tags_hold_no_cache_alive() {
     let source = Source::new(Duration::ZERO);
@@ -814,6 +845,7 @@ async fn tags_hold_no_cache_alive() {
     );
 }
 
+// Model: row 17.
 #[tokio::test(start_paused = true)]
 async fn a_failed_load_goes_to_its_readers_and_is_not_kept() {
     let source = Source::new(SECOND);
@@ -835,6 +867,7 @@ async fn a_failed_load_goes_to_its_readers_and_is_not_kept() {
     assert_eq!(value.get().await.ok(), Some(1), "the next read loads again");
 }
 
+// Model: rows 2 and 16.
 #[tokio::test(start_paused = true)]
 async fn a_failed_reload_keeps_the_stale_value_and_the_next_one_waits() {
     let source = Source::new(SECOND);
@@ -885,6 +918,7 @@ async fn a_failed_reload_keeps_the_stale_value_and_the_next_one_waits() {
     assert_eq!(source.loads(), 4);
 }
 
+// Outside the model: Errors and panics.
 #[tokio::test(start_paused = true)]
 async fn the_error_gives_back_the_loaders_error() {
     let value: Cache<u64> = Cache::builder()
@@ -901,6 +935,7 @@ async fn the_error_gives_back_the_loaders_error() {
     assert!(!error.is_panic());
 }
 
+// Model: row 16.
 #[tokio::test(start_paused = true)]
 async fn a_load_that_panics_is_an_error_and_leaves_the_kept_value() {
     let source = Source::new(SECOND);
@@ -930,6 +965,7 @@ impl Expiry<u32, u32> for Minutes {
     }
 }
 
+// Model: Age, row 15.
 #[tokio::test(start_paused = true)]
 async fn an_expiry_gives_each_key_its_policy() {
     let source = Source::new(Duration::ZERO);
@@ -961,6 +997,7 @@ impl Expiry<u64> for Broken {
     }
 }
 
+// Model: rows 16 and 17.
 #[tokio::test(start_paused = true)]
 async fn an_expiry_that_panics_is_an_error_and_leaves_nothing_stuck() {
     let source = Source::new(SECOND);
@@ -973,6 +1010,7 @@ async fn an_expiry_that_panics_is_an_error_and_leaves_nothing_stuck() {
     assert_eq!(value.get().await.ok(), Some(1), "the next read loads again");
 }
 
+// Model: row 19.
 #[tokio::test(start_paused = true)]
 async fn a_new_key_past_the_capacity_evicts_the_least_recently_read() {
     let source = Source::new(Duration::ZERO);
@@ -994,6 +1032,7 @@ async fn a_new_key_past_the_capacity_evicts_the_least_recently_read() {
     assert_eq!(source.loads(), 4, "2 was evicted");
 }
 
+// Model: row 19.
 #[tokio::test(start_paused = true)]
 async fn an_evicted_key_stops_its_warm_reloads() {
     let source = Source::new(Duration::ZERO);
@@ -1013,6 +1052,7 @@ async fn an_evicted_key_stops_its_warm_reloads() {
 }
 
 /// An informer: loaded at the start, refreshed at each event, warm as the net for an event lost.
+// Model: rows 2, 6 and 14.
 #[tokio::test(start_paused = true)]
 async fn an_informer() {
     let source = Source::new(SECOND);
@@ -1053,6 +1093,7 @@ async fn an_informer() {
     assert_eq!(source.loads(), 3);
 }
 
+// Model: row 9.
 #[tokio::test(start_paused = true)]
 async fn changes_start_from_the_value_kept() {
     let source = Source::new(SECOND);
@@ -1076,6 +1117,7 @@ async fn changes_start_from_the_value_kept() {
     assert_eq!(next(&mut changes).await, Some(Ok(2)));
 }
 
+// Model: row 12, rule F.
 #[tokio::test(start_paused = true)]
 async fn changes_end_at_once_when_the_value_is_invalidated_during_a_load() {
     let source = Source::new(5 * SECOND);
@@ -1101,6 +1143,7 @@ async fn changes_end_at_once_when_the_value_is_invalidated_during_a_load() {
     assert_eq!(asked.elapsed(), Duration::ZERO, "not once the loads end");
 }
 
+// Model: rows 12 and 18.
 #[tokio::test(start_paused = true)]
 async fn a_refresh_queued_at_an_invalidation_loads_after_the_running_one_and_is_kept() {
     let source = Source::new(5 * SECOND);
@@ -1159,12 +1202,14 @@ where
     assert_eq!(source.loads(), 2, "{case}");
 }
 
+// Model: rows 12 and 18, holds 1.
 #[tokio::test(start_paused = true)]
 async fn a_read_after_an_invalidation_loads_once_the_running_load_ends() {
     read_after_an_invalidation("get", |value| async move { value.get().await }).await;
     read_after_an_invalidation("refresh", |value| async move { value.refresh().await }).await;
 }
 
+// Model: Evictable, row 19, holds 1.
 #[tokio::test(start_paused = true)]
 async fn a_key_whose_invalidated_load_runs_is_not_evicted() {
     let source = Source::new(5 * SECOND);
@@ -1194,6 +1239,7 @@ async fn a_key_whose_invalidated_load_runs_is_not_evicted() {
     assert_eq!(source.loads(), 3);
 }
 
+// Model: rows 18 and 19.
 #[tokio::test(start_paused = true)]
 async fn the_keys_invalidated_during_their_loads_evict_no_value_once_their_loads_end() {
     let source = Source::new(5 * SECOND);
@@ -1219,6 +1265,7 @@ async fn the_keys_invalidated_during_their_loads_evict_no_value_once_their_loads
     assert_eq!(source.loads(), 6, "1 and 2 were not evicted");
 }
 
+// Model: rows 12 and 18.
 #[tokio::test(start_paused = true)]
 async fn a_window_that_ends_during_an_invalidated_load_loads_nothing() {
     let source = Source::new(5 * SECOND);
@@ -1247,6 +1294,7 @@ impl Expiry<u64> for ByValue {
     }
 }
 
+// Model: row 15.
 #[tokio::test(start_paused = true)]
 async fn an_expiry_is_asked_again_at_each_load() {
     let source = Source::new(SECOND);
@@ -1280,6 +1328,7 @@ impl std::error::Error for Down {
     }
 }
 
+// Outside the model: Errors and panics.
 #[tokio::test(start_paused = true)]
 async fn the_error_keeps_the_source_of_the_loaders_error() {
     let value: Cache<u64> = Cache::builder()
@@ -1293,6 +1342,7 @@ async fn the_error_keeps_the_source_of_the_loaders_error() {
     );
 }
 
+// Model: row 19, holds 7.
 #[tokio::test(start_paused = true)]
 async fn a_cache_holds_10_000_keys_by_default() {
     let source = Source::new(Duration::ZERO);
@@ -1308,6 +1358,32 @@ async fn a_cache_holds_10_000_keys_by_default() {
     assert_eq!(source.loads(), 10_002, "0 was evicted");
 }
 
+// Model: row 19, holds 7.
+#[tokio::test(start_paused = true)]
+async fn keys_that_load_together_are_evicted_to_the_bound_as_their_loads_end() {
+    let source = Source::new(Duration::ZERO);
+    let cache: Cache<u32, u32> = Cache::builder()
+        .source(&source)
+        .expire_after(Policy::fresh(60 * SECOND))
+        .max_capacity(1)
+        .build(|source: Arc<Source>, key: u32| async move {
+            sleep(SECOND * key).await;
+            source.load().await.map(|_| key)
+        });
+    let (one, two) = tokio::join!(cache.get(1), cache.get(2));
+
+    assert_eq!((one.ok(), two.ok()), (Some(1), Some(2)));
+    cache.get(2).await.unwrap();
+    assert_eq!(source.loads(), 2, "2 kept");
+    cache.get(1).await.unwrap();
+    assert_eq!(
+        source.loads(),
+        3,
+        "1 evicted as its load ended, while 2 loaded"
+    );
+}
+
+// Model: Evictable, row 19, holds 1.
 #[tokio::test(start_paused = true)]
 async fn a_key_whose_load_runs_is_not_evicted() {
     let source = Source::new(SECOND);
@@ -1344,6 +1420,7 @@ async fn check_settings(cache: &Cache<u64, Service>, source: &Source, tags: &Tag
     assert_eq!(source.loads(), 5, "the tags invalidate it");
 }
 
+// Outside the model: A cache.
 #[tokio::test(start_paused = true)]
 async fn each_builder_method_keeps_the_other_settings() {
     let ten_seconds = Policy::fresh(10 * SECOND);
@@ -1369,6 +1446,7 @@ async fn each_builder_method_keeps_the_other_settings() {
     check_settings(&cache, &source, &tags).await;
 }
 
+// Model: row 20.
 #[test]
 fn a_load_dropped_with_its_runtime_frees_its_key() {
     let paused = || {
@@ -1414,6 +1492,7 @@ impl Clone for Fragile {
     }
 }
 
+// Model: holds 4.
 #[tokio::test(start_paused = true)]
 async fn a_refresh_clones_no_key_for_its_worker() {
     let source = Source::new(Duration::ZERO);
@@ -1443,7 +1522,7 @@ async fn a_refresh_clones_no_key_for_its_worker() {
     );
 }
 
-/// A value whose `PartialEq`, and whose `Drop` of the version 1, panic once `breaks` is set.
+/// A value whose `PartialEq` panics once `breaks` is set.
 #[derive(Debug, Clone)]
 struct Touchy {
     version: u64,
@@ -1454,14 +1533,6 @@ impl PartialEq for Touchy {
     fn eq(&self, other: &Self) -> bool {
         assert!(!self.breaks.load(Ordering::SeqCst), "the comparison broke");
         self.version == other.version
-    }
-}
-
-impl Drop for Touchy {
-    fn drop(&mut self) {
-        if self.version == 1 && self.breaks.load(Ordering::SeqCst) && !std::thread::panicking() {
-            panic!("the drop broke");
-        }
     }
 }
 
@@ -1477,22 +1548,7 @@ fn touchy(source: &Arc<(AtomicU64, Arc<AtomicBool>)>) -> Cache<Touchy> {
     )
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_drop_that_panics_leaves_the_load_answered() {
-    let breaks = Arc::new(AtomicBool::new(false));
-    let source = Arc::new((AtomicU64::new(1), Arc::clone(&breaks)));
-    let value = touchy(&source);
-
-    value.get().await.unwrap();
-    breaks.store(true, Ordering::SeqCst);
-    source.0.store(2, Ordering::SeqCst);
-    assert_eq!(
-        value.refresh().await.map(|value| value.version).ok(),
-        Some(2),
-        "the value 1 it replaced panicked as it was dropped"
-    );
-}
-
+// Model: rule F, holds 4.
 #[tokio::test(start_paused = true)]
 async fn a_comparison_that_panics_still_tells_the_change() {
     let breaks = Arc::new(AtomicBool::new(false));
@@ -1520,45 +1576,27 @@ async fn a_comparison_that_panics_still_tells_the_change() {
     );
 }
 
+// Model: Kept, rows 4 and 9.
 #[tokio::test(start_paused = true)]
-async fn a_fresh_of_zero_keeps_nothing() {
-    let marker = Arc::new(());
-    let value: Cache<Arc<()>> = Cache::builder()
-        .source(&marker)
-        .expire_after(Policy::fresh(Duration::ZERO))
-        .build(|marker: Arc<()>, _| async move { Ok::<_, String>(marker) });
+async fn a_value_usable_for_no_time_is_kept_expired_and_each_read_loads_again() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(Duration::ZERO), &source);
 
-    drop(value.get().await.unwrap());
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.change();
+    assert_eq!(value.get().await.ok(), Some(2), "expired: the read loads");
+
+    let mut changes = value.changes();
+
     assert_eq!(
-        Arc::strong_count(&marker),
-        2,
-        "the test's and the cache's source"
+        next(&mut changes).await,
+        Some(Ok(2)),
+        "kept, as an expired value is"
     );
+    assert_eq!(source.loads(), 2);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_drop_that_panics_leaves_an_eviction_or_an_invalidation_returning() {
-    let breaks = Arc::new(AtomicBool::new(false));
-    let keys: Cache<Touchy, u64> = Cache::builder().source(&breaks).max_capacity(1).build(
-        |breaks: Arc<AtomicBool>, version: u64| async move {
-            Ok::<_, String>(Touchy { version, breaks })
-        },
-    );
-
-    keys.get(1).await.unwrap();
-    breaks.store(true, Ordering::SeqCst);
-    assert_eq!(
-        keys.get(2).await.map(|value| value.version).ok(),
-        Some(2),
-        "the value 1 it evicted panicked as it was dropped"
-    );
-
-    breaks.store(false, Ordering::SeqCst);
-    keys.get(1).await.unwrap();
-    breaks.store(true, Ordering::SeqCst);
-    keys.invalidate(&1);
-}
-
+// Model: Reload time, rows 1 and 14.
 #[tokio::test(start_paused = true)]
 async fn a_warm_value_is_read_at_once_at_each_instant_around_its_reload() {
     let source = Source::new(SECOND);
@@ -1596,6 +1634,7 @@ async fn failing(policy: Policy) -> (Arc<Source>, Cache<u64>) {
     (source, value)
 }
 
+// Model: Wait, rows 6, 7 and 14.
 #[tokio::test(start_paused = true)]
 async fn a_refresh_and_the_end_of_a_window_load_at_once_during_the_wait() {
     let (source, value) = failing(Policy::fresh(10 * SECOND).stale(60 * SECOND)).await;
@@ -1615,6 +1654,7 @@ async fn a_refresh_and_the_end_of_a_window_load_at_once_during_the_wait() {
     assert_eq!(asked.elapsed(), SECOND, "its own load, at once");
 }
 
+// Model: Wait, row 15.
 #[tokio::test(start_paused = true)]
 async fn a_success_ends_the_wait() {
     let source = Source::new(SECOND);
@@ -1645,6 +1685,7 @@ async fn a_success_ends_the_wait() {
     );
 }
 
+// Model: Wait, row 12.
 #[tokio::test(start_paused = true)]
 async fn an_invalidation_ends_the_wait() {
     let (source, value) = failing(Policy::fresh(10 * SECOND).stale(60 * SECOND)).await;
@@ -1671,6 +1712,7 @@ async fn an_invalidation_ends_the_wait() {
     );
 }
 
+// Model: Wait, row 2.
 #[tokio::test(start_paused = true)]
 async fn a_retry_of_zero_tries_again_at_the_next_read() {
     let (source, value) = failing(
@@ -1713,6 +1755,7 @@ impl Clone for Brittle {
     }
 }
 
+// Model: row 12, holds 4.
 #[tokio::test(start_paused = true)]
 async fn an_invalidation_clones_no_key_and_keeps_the_loads_asked_for() {
     let source = Source::new(Duration::ZERO);
@@ -1741,6 +1784,7 @@ async fn an_invalidation_clones_no_key_and_keeps_the_loads_asked_for() {
     assert!(read.is_ok_and(|read| read.is_ok()), "1 gets a worker again");
 }
 
+// Model: row 14.
 #[tokio::test(start_paused = true)]
 async fn a_window_that_ends_during_a_load_joins_the_refresh_queued_after_it() {
     let source = Source::new(SECOND);

@@ -36,6 +36,8 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.12.0" }
   a warm reload waits 100 ms at least, `get` with no runtime is an `Error` ([#161](https://github.com/4thlabs/quoll/issues/161)).
 - **A followed value is warm, and `Changes` tells failures**: `Changes::next()` gives `Option<Result<V, Error>>`, the
   state first, then each change, the first failure of a row and the recovery ([#163](https://github.com/4thlabs/quoll/issues/163)).
+- **`quoll-cache` follows one model**, in `docs/cache.md`: a value usable for no time is kept expired, the bound holds
+  as each load ends, a warm `retry(ZERO)` waits 100 ms, and no `Drop` is caught ([#167](https://github.com/4thlabs/quoll/issues/167)).
 
 ## [0.12.0] - 2026-11-26
 

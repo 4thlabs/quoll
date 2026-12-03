@@ -1,6 +1,7 @@
-//! A panic in the user's code, wherever the cache runs it: the `Clone`, `Hash`, `Eq` and `Drop` of a key, the `Clone`
-//! and `Drop` of a value, and a predicate. None leaves a key without its loads, a reader waiting for ever, or the
-//! cache stuck. Each test makes its own runtime, as some call the cache from a thread with no runtime.
+//! A panic in the user's code that the cache calls: the `Clone`, `Hash` and `Eq` of a key, the `Clone` of a value, a
+//! predicate, and the load. None leaves a key without its loads, a reader waiting for ever, or the cache stuck. A
+//! `Drop` that panics is the app's bug, and is not caught. Each test makes its own runtime, as some call the cache
+//! from a thread with no runtime.
 
 use std::hash::{Hash, Hasher};
 use std::panic::{self, AssertUnwindSafe};
@@ -68,10 +69,9 @@ struct Arms {
     clone: Arm,
     hash: Arm,
     eq: Arm,
-    drop: Arm,
 }
 
-/// A key whose `Clone`, `Hash`, `Eq` and `Drop` panic when its test arms them. Its id alone makes it.
+/// A key whose `Clone`, `Hash` and `Eq` panic when its test arms them. Its id alone makes it.
 struct Key(u32, Arc<Arms>);
 
 impl Clone for Key {
@@ -96,12 +96,6 @@ impl PartialEq for Key {
 }
 
 impl Eq for Key {}
-
-impl Drop for Key {
-    fn drop(&mut self) {
-        self.1.drop.check(self.0, "drop");
-    }
-}
 
 /// The loads of a test: each one gives its key's id times 100, plus its rank among the loads of the cache.
 struct Loads {
@@ -162,6 +156,7 @@ async fn within<T>(
         .map(|read| read.map_err(|error| format!("{error} (panic: {})", error.is_panic())))
 }
 
+// Model: row 12, holds 4.
 #[test]
 fn an_invalidation_of_a_key_whose_refresh_waits_for_a_runtime_clones_no_key() {
     let (arms, loads, cache) = keyed(Policy::fresh(600 * SECOND), 100, Duration::ZERO);
@@ -194,6 +189,7 @@ fn an_invalidation_of_a_key_whose_refresh_waits_for_a_runtime_clones_no_key() {
     assert_eq!(loads.count(), 2);
 }
 
+// Model: rows 12 and 18, holds 4.
 #[test]
 fn an_invalidation_while_a_load_runs_and_a_refresh_waits_clones_no_key() {
     let (arms, loads, cache) = keyed(Policy::fresh(600 * SECOND), 100, 5 * SECOND);
@@ -223,6 +219,7 @@ fn an_invalidation_while_a_load_runs_and_a_refresh_waits_clones_no_key() {
     assert_eq!(loads.count(), 2);
 }
 
+// Model: holds 4.
 #[test]
 fn the_hash_of_a_key_that_panics_while_the_table_grows_leaves_the_cache_working() {
     let (arms, _, cache) = keyed(Policy::fresh(600 * SECOND), 3, Duration::ZERO);
@@ -260,6 +257,7 @@ fn the_hash_of_a_key_that_panics_while_the_table_grows_leaves_the_cache_working(
     arms.hash.off();
 }
 
+// Model: row 14, holds 4.
 #[test]
 fn a_warm_key_whose_hash_panics_at_every_call_goes_on_reloading() {
     let (arms, loads, cache) = keyed(Policy::fresh(10 * SECOND).warm(), 100, Duration::ZERO);
@@ -277,6 +275,7 @@ fn a_warm_key_whose_hash_panics_at_every_call_goes_on_reloading() {
     });
 }
 
+// Model: row 14, holds 4.
 #[test]
 fn a_warm_key_whose_hash_panics_once_goes_on_reloading() {
     let (arms, loads, cache) = keyed(Policy::fresh(10 * SECOND).warm(), 100, Duration::ZERO);
@@ -294,39 +293,7 @@ fn a_warm_key_whose_hash_panics_once_goes_on_reloading() {
     });
 }
 
-#[test]
-fn a_key_whose_drop_panics_as_it_is_evicted_ends_its_refresh() {
-    let (arms, _, cache) = keyed(Policy::fresh(600 * SECOND), 1, Duration::ZERO);
-    let key = |id| Key(id, Arc::clone(&arms));
-    let rt = paused();
-    let off = cache.clone();
-    let off_key = key(1);
-    // Asked for from a thread with no runtime: it waits in the entry of 1, which can be evicted.
-    let queued = std::thread::spawn(move || off.refresh(off_key))
-        .join()
-        .unwrap();
-
-    arms.drop.set(1, 0, false);
-
-    let evicting = rt.block_on(AssertUnwindSafe(cache.get(key(2))).catch_unwind());
-
-    arms.drop.off();
-    assert_eq!(
-        evicting.ok().and_then(Result::ok),
-        Some(201),
-        "the drop is caught"
-    );
-
-    let ended = rt.block_on(within(queued.into_future()));
-
-    assert!(
-        ended.as_ref().is_some_and(|ended| ended
-            .as_ref()
-            .is_err_and(|error| error.ends_with("(panic: false)"))),
-        "dropped with its entry: {ended:?}"
-    );
-}
-
+// Model: row 15, holds 4.
 #[test]
 fn a_key_whose_eq_panics_as_its_load_ends_keeps_the_value() {
     let (arms, loads, cache) = keyed(Policy::fresh(600 * SECOND), 100, SECOND);
@@ -351,53 +318,6 @@ fn a_key_whose_eq_panics_as_its_load_ends_keeps_the_value() {
     assert_eq!(loads.count(), 1);
 }
 
-/// A value whose `Drop` panics for the key 1, once `breaks` is set.
-#[derive(Debug, Clone)]
-struct Loud(u32, Arc<AtomicBool>);
-
-impl Drop for Loud {
-    fn drop(&mut self) {
-        if self.0 == 1 && self.1.swap(false, SeqCst) {
-            panic!("the value's drop broke");
-        }
-    }
-}
-
-#[test]
-fn a_value_whose_drop_panics_as_the_cache_is_dropped_leaves_no_refresh_waiting() {
-    let breaks = Arc::new(AtomicBool::new(false));
-    let cache: Cache<Loud, u32> =
-        Cache::builder()
-            .source(&breaks)
-            .build(|breaks: Arc<AtomicBool>, key: u32| async move {
-                Ok::<_, String>(Loud(key, breaks))
-            });
-    let rt = paused();
-
-    rt.block_on(cache.get(1)).unwrap();
-
-    // Asked for from a thread with no runtime: each one waits in its entry.
-    let off = cache.clone();
-    let queued: Vec<_> = std::thread::spawn(move || (2..=50).map(|key| off.refresh(key)).collect())
-        .join()
-        .unwrap();
-
-    breaks.store(true, SeqCst);
-
-    let dropped = panic::catch_unwind(AssertUnwindSafe(|| drop(cache)));
-
-    assert!(dropped.is_ok(), "the drop of the value is caught");
-
-    for refresh in queued {
-        let ended = rt.block_on(within(refresh.into_future()));
-
-        assert!(
-            ended.is_some_and(|ended| ended.is_err()),
-            "ended with its cache"
-        );
-    }
-}
-
 /// A value whose `Clone` panics once `breaks` is set.
 #[derive(Debug)]
 struct Fussy(Arc<AtomicBool>);
@@ -409,6 +329,7 @@ impl Clone for Fussy {
     }
 }
 
+// Model: holds 4.
 #[test]
 fn a_value_whose_clone_panics_panics_in_its_reader_alone() {
     let breaks = Arc::new(AtomicBool::new(false));
@@ -429,6 +350,7 @@ fn a_value_whose_clone_panics_panics_in_its_reader_alone() {
     );
 }
 
+// Model: row 12, holds 4.
 #[test]
 fn a_predicate_that_panics_invalidates_nothing() {
     let (arms, loads, cache) = keyed(Policy::fresh(600 * SECOND), 100, Duration::ZERO);
@@ -458,26 +380,7 @@ fn a_predicate_that_panics_invalidates_nothing() {
     assert_eq!(loads.count(), 4, "every key kept");
 }
 
-#[test]
-fn a_read_that_evicts_a_value_whose_drop_panics_clones_no_key_for_its_worker() {
-    let breaks = Arc::new(AtomicBool::new(false));
-    let arms = Arc::new(Arms::default());
-    let cache: Cache<Loud, Key> = Cache::builder().source(&breaks).max_capacity(1).build(
-        |breaks: Arc<AtomicBool>, key: Key| async move { Ok::<_, String>(Loud(key.0, breaks)) },
-    );
-    let rt = paused();
-
-    rt.block_on(cache.get(Key(1, Arc::clone(&arms)))).unwrap();
-    breaks.store(true, SeqCst);
-    // The first clone of 2 is the one for its load; a second would be for its worker.
-    arms.clone.set(2, 1, false);
-
-    let read = rt.block_on(AssertUnwindSafe(cache.get(Key(2, Arc::clone(&arms)))).catch_unwind());
-
-    arms.clone.off();
-    assert!(read.is_ok_and(|read| read.is_ok_and(|value| value.0 == 2)));
-}
-
+// Model: holds 4.
 #[test]
 fn a_key_whose_hash_or_eq_panics_in_a_read_leaves_the_cache_as_it_was() {
     let (arms, loads, cache) = keyed(Policy::fresh(600 * SECOND), 100, Duration::ZERO);
@@ -507,6 +410,7 @@ fn a_key_whose_hash_or_eq_panics_in_a_read_leaves_the_cache_as_it_was() {
     assert_eq!(loads.count(), 2);
 }
 
+// Model: row 17.
 #[test]
 fn a_key_whose_clone_panics_in_its_load_gives_the_loads_panic() {
     let (arms, loads, cache) = keyed(Policy::fresh(600 * SECOND), 100, Duration::ZERO);
@@ -539,111 +443,6 @@ fn a_key_whose_clone_panics_in_its_load_gives_the_loads_panic() {
     assert_eq!(loads.count(), 1, "the panic came before the loader");
 }
 
-/// A panic's payload whose own `Drop` panics: dropped where the cache caught it, it would panic again, out of the catch.
-struct Bomb;
-
-impl Drop for Bomb {
-    fn drop(&mut self) {
-        panic!("the payload's drop broke");
-    }
-}
-
-/// A value whose `Drop` panics with a [`Bomb`] once `breaks` is set.
-#[derive(Debug)]
-struct Dud(Arc<AtomicBool>);
-
-impl Drop for Dud {
-    fn drop(&mut self) {
-        if self.0.swap(false, SeqCst) {
-            panic::panic_any(Bomb);
-        }
-    }
-}
-
-#[test]
-fn an_invalidation_that_drops_a_value_whose_drop_panics_with_a_payload_that_panics_returns() {
-    let breaks = Arc::new(AtomicBool::new(false));
-    let value: Cache<Arc<Dud>> = Cache::builder()
-        .source(&breaks)
-        .build(|breaks: Arc<AtomicBool>, _| async move { Ok::<_, String>(Arc::new(Dud(breaks))) });
-
-    drop(paused().block_on(value.get()).unwrap());
-    breaks.store(true, SeqCst);
-
-    let invalidated = panic::catch_unwind(AssertUnwindSafe(|| value.invalidate()));
-
-    assert!(invalidated.is_ok(), "the payload is not dropped");
-}
-
-#[test]
-fn a_load_that_panics_with_a_payload_that_panics_on_drop_gives_its_readers_the_panic() {
-    let loads = Arc::new(AtomicU32::new(0));
-    let value: Cache<u32> =
-        Cache::builder()
-            .source(&loads)
-            .build(|loads: Arc<AtomicU32>, _| async move {
-                if loads.fetch_add(1, SeqCst) == 0 {
-                    panic::panic_any(Bomb);
-                }
-
-                Ok::<_, String>(7)
-            });
-    let rt = paused();
-
-    assert_eq!(
-        rt.block_on(within(value.get())),
-        Some(Err(
-            "the load of a cached value panicked (panic: true)".to_owned()
-        ))
-    );
-    assert_eq!(
-        rt.block_on(within(value.get())),
-        Some(Ok(7)),
-        "the next read loads"
-    );
-}
-
-/// A value whose `PartialEq` panics with a [`Bomb`] once `breaks` is set.
-#[derive(Debug, Clone)]
-struct Touchy(u32, Arc<AtomicBool>);
-
-impl PartialEq for Touchy {
-    fn eq(&self, other: &Self) -> bool {
-        if self.1.swap(false, SeqCst) {
-            panic::panic_any(Bomb);
-        }
-
-        self.0 == other.0
-    }
-}
-
-#[test]
-fn a_comparison_that_panics_with_a_payload_that_panics_on_drop_counts_as_a_change() {
-    let breaks = Arc::new(AtomicBool::new(false));
-    let loads = Arc::new(AtomicU32::new(0));
-    let value: Cache<Touchy> = Cache::builder()
-        .source(&(Arc::clone(&breaks), loads))
-        .build(
-            |(breaks, loads): (Arc<AtomicBool>, Arc<AtomicU32>), _| async move {
-                Ok::<_, String>(Touchy(loads.fetch_add(1, SeqCst), breaks))
-            },
-        );
-    let rt = paused();
-    let mut changes = value.changes();
-
-    let seen = rt.block_on(async {
-        value.get().await.unwrap();
-        breaks.store(true, SeqCst);
-
-        let refreshed = within(value.refresh().into_future()).await;
-
-        (refreshed, timeout(SECOND, changes.next()).await)
-    });
-
-    assert!(matches!(seen.0, Some(Ok(Touchy(1, _)))), "{seen:?}");
-    assert!(matches!(seen.1, Ok(Some(Ok(Touchy(1, _))))), "{seen:?}");
-}
-
 /// A panic's payload that counts its drops.
 struct Counted(Arc<AtomicU32>);
 
@@ -653,6 +452,7 @@ impl Drop for Counted {
     }
 }
 
+// Model: row 17.
 #[test]
 fn the_payload_of_each_load_that_panics_is_dropped_once() {
     let drops = Arc::new(AtomicU32::new(0));
@@ -677,35 +477,4 @@ fn the_payload_of_each_load_that_panics_is_dropped_once() {
 
     assert_eq!(drops.load(SeqCst), 3, "none leaks");
     assert_eq!(rt.block_on(within(value.get())), Some(Ok(7)));
-}
-
-/// A value whose `Drop` panics with a [`Counted`] once `breaks` is set.
-#[derive(Debug)]
-struct Noisy(Arc<AtomicBool>, Arc<AtomicU32>);
-
-impl Drop for Noisy {
-    fn drop(&mut self) {
-        if self.0.swap(false, SeqCst) {
-            panic::panic_any(Counted(Arc::clone(&self.1)));
-        }
-    }
-}
-
-#[test]
-fn the_payload_of_a_drop_that_panics_is_dropped_once() {
-    let breaks = Arc::new(AtomicBool::new(false));
-    let drops = Arc::new(AtomicU32::new(0));
-    let value: Cache<Arc<Noisy>> = Cache::builder()
-        .source(&(Arc::clone(&breaks), Arc::clone(&drops)))
-        .build(
-            |(breaks, drops): (Arc<AtomicBool>, Arc<AtomicU32>), _| async move {
-                Ok::<_, String>(Arc::new(Noisy(breaks, drops)))
-            },
-        );
-
-    drop(paused().block_on(value.get()).unwrap());
-    breaks.store(true, SeqCst);
-    value.invalidate();
-
-    assert_eq!(drops.load(SeqCst), 1, "it does not leak");
 }

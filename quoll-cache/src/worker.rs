@@ -5,9 +5,10 @@
 //! left to do. There is no other task. An idle key costs none, and a warm or followed key one that sleeps.
 //!
 //! The table decides each step, under the lock. The user's code runs out of it, and a panic in it is caught: the
-//! key's `Clone`, the loader and the expiry in one `catch_unwind`, and what comes after a load in another, the `Drop`
-//! of what it replaced and the `Display` of its error. What follows the changes is told by the table, under the lock,
-//! as the load ends: what runs after the lock is the user's code alone, and nothing of the key's state waits for it.
+//! key's `Clone`, the loader and the expiry in one `catch_unwind`, and the `Display` of a failure logged in another.
+//! The `Drop` of what a load replaced runs out of the lock too, and is not caught: a `Drop` that panics is the app's
+//! bug. What follows the changes is told by the table, under the lock, as the load ends: what runs after the lock is
+//! the user's code alone, and nothing of the key's state waits for it.
 //! The worker finds its entry by the key's stored hash and as the same `Arc`, with no `Hash` or `Eq` of the user's. It
 //! then goes on to the key's next load. As the loads of a key run in turn, a key's values are kept and told in the
 //! order its loads start.
@@ -17,8 +18,6 @@
 //! clears the worker's record, and ends the running load and the load asked for. The key keeps its value, and its
 //! next call starts a new worker. The guard never spawns.
 
-use std::any::Any;
-use std::mem;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Weak};
 
@@ -29,7 +28,7 @@ use tokio::time::Instant;
 
 use crate::Error;
 use crate::family::Inner;
-use crate::table::{Ends, Finished, Kept, Outcome, Step};
+use crate::table::{Ends, Finished, Kept, Step};
 
 /// A worker to spawn once the lock is released. It owns its guard from the moment its record is written: dropped
 /// unspawned, by a panic before the lock is released, it clears the record. A runtime that is gone drops its future
@@ -44,9 +43,8 @@ pub(crate) struct Spawn<K, V> {
 /// What clears a worker's record when the worker is dropped before its end, spawned or not, whatever the reason.
 struct Guard<K, V> {
     inner: Weak<Inner<K, V>>,
-    /// The key as its entry stores it, found again by its stored hash and as the same `Arc`, with no user code. Taken
-    /// as the guard drops, where its `Drop`, the user's, is caught.
-    key: Option<Arc<K>>,
+    /// The key as its entry stores it, found again by its stored hash and as the same `Arc`, with no user code.
+    key: Arc<K>,
     hash: u64,
     id: u64,
     /// Whether the worker ran to its end: then there is nothing to clear.
@@ -67,7 +65,7 @@ impl<K, V> Spawn<K, V> {
     ) -> Self {
         let guard = Guard {
             inner: Arc::downgrade(inner),
-            key: Some(key),
+            key,
             hash,
             id,
             ended: false,
@@ -128,9 +126,10 @@ where
         let mut removed = Vec::new();
         let step = inner
             .lock()
-            .step(guard.hash, guard.key(), guard.id, &mut removed);
+            .step(guard.hash, &guard.key, guard.id, &mut removed);
 
-        dropped(removed);
+        // Out of the lock.
+        drop(removed);
 
         match step {
             Step::Exit => return,
@@ -161,23 +160,30 @@ where
 
     drop(inner);
 
-    let key = &**guard.key();
+    let key = &*guard.key;
     let attempt = AssertUnwindSafe(async {
         let value = loader(key.clone()).await?;
         let policy = chooser(key, &value);
 
         Ok((value, policy))
     });
-    let loaded = attempt.catch_unwind().await.unwrap_or_else(|payload| {
-        discard(payload);
-        Err(Error::panicked())
-    });
+    // The payload is dropped the plain way: a payload whose `Drop` panics is the app's bug, as any `Drop` that panics.
+    let loaded = attempt
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err(Error::panicked()));
     let now = Instant::now();
     let outcome = loaded.map(|(value, policy)| Arc::new(Kept::new(value, now, policy)));
+    let mut removed = Vec::new();
     let finished = match guard.inner.upgrade() {
-        Some(inner) => inner
-            .lock()
-            .finish(guard.hash, guard.key(), id, outcome.clone(), now),
+        Some(inner) => inner.lock().finish(
+            guard.hash,
+            &guard.key,
+            id,
+            outcome.clone(),
+            now,
+            &mut removed,
+        ),
         None => Finished::orphan(),
     };
 
@@ -188,85 +194,53 @@ where
     // The readers have their answer at once: no user code runs in it.
     ends.send_replace(Some(outcome.clone()));
 
-    // From here on, the code that runs is the user's: `Drop`, `Display`. A panic in it is caught, so that the worker
-    // goes on to the key's next load. Nothing after it is left to do.
-    let tail = AssertUnwindSafe(|| deliver(finished, &outcome, unread));
-
-    if let Err(payload) = panic::catch_unwind(tail) {
-        discard(payload);
-        tracing::warn!("the end of a cached value's load panicked");
-    }
-}
-
-/// What comes after a load, its state told and its readers answered: the `Drop` of what it replaced, then the
-/// `WARN` of a failure no reader waited for.
-fn deliver<V>(finished: Finished<V>, outcome: &Outcome<V>, unread: bool) {
-    // Each part on its own, as two panics at once would abort.
-    let (value, error, told) = finished.replaced;
-
-    dropped(value);
-    dropped(error);
-    dropped(told);
+    // From here on, the code that runs is the user's, out of the lock: the `Drop` of what the load replaced and of the
+    // keys it evicted, then the `Display` of its error.
+    drop((finished.replaced, removed));
 
     if let Err(error) = outcome
         && unread
     {
-        // An orphan's key waits for nothing: the field is left out.
-        let retry_in = finished.retry_in.map(tracing::field::debug);
+        warn(&error, finished.retry_in);
+    }
+}
 
-        // With its sources, as the load gave it: the app's writer scrubs what the logs show of it.
+/// Logs the failure of a load that no reader waited for. The `Display` of its error is the user's: a panic in it is
+/// caught, so that the worker goes on to the key's next load.
+fn warn(error: &Error, retry_in: Option<std::time::Duration>) {
+    // An orphan's key, or a key that only a read loads again, waits for nothing: the field is left out.
+    let retry_in = retry_in.map(tracing::field::debug);
+    // With its sources, as the load gave it: the app's writer scrubs what the logs show of it.
+    let log = || {
         tracing::warn!(
             error = error as &dyn std::error::Error,
             retry_in,
             "a cached value failed to load, and no reader waited for it"
         );
-    }
-}
+    };
 
-/// Drops `value`, which holds the user's values, out of every lock. Their `Drop` may panic: it is caught and logged,
-/// so that a worker keeps running, and a call that evicts or invalidates keys returns.
-pub(crate) fn dropped<T>(value: T) {
-    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| drop(value))) {
-        discard(payload);
-        tracing::warn!("the drop of a cached key or value panicked");
-    }
-}
-
-/// Drops the payload of a panic caught. Its `Drop`, the user's, may panic too: that second payload is leaked, never
-/// dropped, so that nothing panics out of the catch. Only a payload whose `Drop` panics leaks.
-pub(crate) fn discard(payload: Box<dyn Any + Send>) {
-    if let Err(again) = panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-        mem::forget(again);
-    }
-}
-
-impl<K, V> Guard<K, V> {
-    fn key(&self) -> &Arc<K> {
-        self.key.as_ref().expect("the key, until its guard drops")
+    if panic::catch_unwind(AssertUnwindSafe(log)).is_err() {
+        tracing::warn!("the log of a cached value's failure panicked");
     }
 }
 
 impl<K, V> Drop for Guard<K, V> {
     fn drop(&mut self) {
-        let Some(key) = self.key.take() else {
+        if self.ended {
             return;
-        };
-
-        if !self.ended
-            && let Some(inner) = self.inner.upgrade()
-        {
-            // Taken out of the lock first, so that its awaiters are told out of it, and what it held dropped there. A
-            // worker that panics would panic again in the worker a follower starts: its followers are not woken.
-            let stopped = !self.panicked;
-            let mut removed = Vec::new();
-            let next = inner
-                .lock()
-                .forget(self.hash, &key, self.id, stopped, &mut removed);
-
-            dropped((next, removed));
         }
 
-        // The last `Arc` of a key removed from its table may be this one.
-        dropped(key);
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        // Taken out of the lock first, so that its awaiters are told out of it, and what it held dropped there. A
+        // worker that panics would panic again in the worker a follower starts: its followers are not woken.
+        let stopped = !self.panicked;
+        let mut removed = Vec::new();
+        let next = inner
+            .lock()
+            .forget(self.hash, &self.key, self.id, stopped, &mut removed);
+
+        drop((next, removed));
     }
 }

@@ -20,6 +20,9 @@ tracing = "0.1"
 [dev-dependencies]
 # The bytes a cache allocates, which a test counts through the global allocator.
 cap = "0.1"
+# The model-based test: random sequences of calls and events, checked against a reference model after each step.
+proptest = "1.12"
+proptest-state-machine = "0.9"
 # Readers of one key, run together.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # `test-util` pauses the time of the tests; `rt-multi-thread` runs loads side by side.

@@ -34,6 +34,7 @@ impl Write for Logs {
     }
 }
 
+// Model: row 16.
 #[tokio::test(start_paused = true)]
 async fn a_failure_no_reader_waits_for_is_logged_at_warn() {
     let logs = Logs::default();
@@ -96,6 +97,7 @@ fn logging(logs: &Logs) -> tracing::subscriber::DefaultGuard {
         .set_default()
 }
 
+// Model: Wait, rows 2 and 16.
 #[tokio::test(start_paused = true)]
 async fn a_source_that_fails_at_once_is_asked_five_times_in_its_first_minute_whatever_the_reads() {
     let logs = Logs::default();
@@ -142,6 +144,7 @@ async fn a_source_that_fails_at_once_is_asked_five_times_in_its_first_minute_wha
     );
 }
 
+// Model: row 17.
 #[tokio::test(start_paused = true)]
 async fn the_failure_of_a_key_that_keeps_no_value_has_no_retry_in() {
     let logs = Logs::default();
@@ -170,6 +173,7 @@ async fn the_failure_of_a_key_that_keeps_no_value_has_no_retry_in() {
     assert!(!logs.text().contains("retry_in"), "{}", logs.text());
 }
 
+// Model: row 16.
 #[tokio::test(start_paused = true)]
 async fn the_failure_of_a_value_that_nothing_reloads_alone_has_no_retry_in() {
     let logs = Logs::default();
@@ -216,6 +220,7 @@ fn first_then_down(ended: &Arc<watch::Sender<u32>>, policy: Policy) -> Cache<u32
     )
 }
 
+// Model: Reload time, row 16.
 #[tokio::test(start_paused = true)]
 async fn a_warm_value_with_a_retry_of_zero_logs_the_wait_of_its_warm_reload() {
     let logs = Logs::default();
@@ -227,15 +232,16 @@ async fn a_warm_value_with_a_retry_of_zero_logs_the_wait_of_its_warm_reload() {
     );
 
     value.get().await.unwrap();
-    // The warm reload at 9 s fails: the next one waits 9/10 of `fresh` again.
+    // The warm reload at 9 s fails: the next one waits its wait of zero, raised to the 100 ms of every warm reload.
     ended
         .subscribe()
         .wait_for(|count| *count >= 2)
         .await
         .unwrap();
-    assert!(logs.text().contains("retry_in=9s"), "{}", logs.text());
+    assert!(logs.text().contains("retry_in=100ms"), "{}", logs.text());
 }
 
+// Model: row 16.
 #[tokio::test(start_paused = true)]
 async fn the_failure_of_a_value_past_its_stale_window_has_no_retry_in() {
     let logs = Logs::default();
@@ -258,56 +264,6 @@ async fn the_failure_of_a_value_past_its_stale_window_has_no_retry_in() {
         logs.text()
     );
     assert!(!logs.text().contains("retry_in"), "{}", logs.text());
-}
-
-/// A key whose `Drop` panics once its flag is set. Its id alone makes it.
-#[derive(Clone)]
-struct Loud(u32, Arc<std::sync::atomic::AtomicBool>);
-
-impl PartialEq for Loud {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl Eq for Loud {}
-
-impl std::hash::Hash for Loud {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
-
-impl Drop for Loud {
-    fn drop(&mut self) {
-        if self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            panic!("the key's drop broke");
-        }
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_drop_of_an_evicted_key_that_panics_is_logged_at_warn() {
-    let logs = Logs::default();
-    let _logging = logging(&logs);
-    let breaks = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let cache: Cache<u32, Loud> = Cache::builder()
-        .max_capacity(1)
-        .build(|(), key: Loud| async move { Ok::<_, String>(key.0) });
-
-    cache.get(Loud(1, Arc::clone(&breaks))).await.unwrap();
-    breaks.store(true, std::sync::atomic::Ordering::SeqCst);
-
-    // The key 2 evicts the key 1, whose last copy the cache drops.
-    assert_eq!(cache.get(Loud(2, Arc::default())).await.ok(), Some(2));
-    assert!(
-        logs.text().contains("WARN")
-            && logs
-                .text()
-                .contains("the drop of a cached key or value panicked"),
-        "{}",
-        logs.text()
-    );
 }
 
 /// What makes a value load with no reader, after its first load.
@@ -437,6 +393,7 @@ async fn run(policy: Policy, trigger: Trigger, reads: Option<Duration>, horizon:
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(3600);
 
+// Model: Wait, row 16.
 #[tokio::test(start_paused = true)]
 async fn a_warm_value_that_fails_with_no_reader_logs_each_wait_of_its_warm_reload() {
     for policy in [
@@ -454,6 +411,7 @@ async fn a_warm_value_that_fails_with_no_reader_logs_each_wait_of_its_warm_reloa
     }
 }
 
+// Model: rows 4 and 16.
 #[tokio::test(start_paused = true)]
 async fn a_warm_value_read_each_second_logs_the_waits_of_its_warm_reloads_alone() {
     let seen = run(
@@ -471,21 +429,21 @@ async fn a_warm_value_read_each_second_logs_the_waits_of_its_warm_reloads_alone(
     assert_eq!(seen.read_errors, 60);
 }
 
+// Model: Reload time, row 16.
 #[tokio::test(start_paused = true)]
-async fn a_warm_value_with_a_retry_of_zero_logs_its_warm_reloads_at_nine_tenths_of_fresh() {
+async fn a_warm_value_with_a_retry_of_zero_retries_ten_times_a_second() {
     let policy = Policy::fresh(MINUTE).warm().retry(Duration::ZERO);
     let alone = run(policy, Trigger::None, None, 2 * MINUTE).await;
 
-    assert_eq!(alone.retry_in(4), [Some("54s"), Some("54s")]);
-    assert_eq!(alone.failing, [54, 108]);
-
-    let read = run(policy, Trigger::None, Some(SECOND), 2 * MINUTE).await;
-
-    assert_eq!(read.retry_in(4), [Some("54s")]);
-    assert_eq!(read.failing.len(), 61);
-    assert_eq!(read.read_errors, 60);
+    assert_eq!(alone.retry_in(3), [Some("100ms"); 3]);
+    assert_eq!(
+        alone.failing(11),
+        [54, 54, 54, 54, 54, 54, 54, 54, 54, 54, 55]
+    );
+    assert_eq!(alone.failing.len(), 661, "every 100 ms from 54 s to 2 min");
 }
 
+// Model: rows 6 and 16.
 #[tokio::test(start_paused = true)]
 async fn a_stale_value_whose_refresh_fails_with_no_read_logs_no_retry_in() {
     let policy = Policy::fresh(MINUTE).stale(HOUR);
@@ -502,6 +460,7 @@ async fn a_stale_value_whose_refresh_fails_with_no_read_logs_no_retry_in() {
     }
 }
 
+// Model: Wait, rows 2 and 16.
 #[tokio::test(start_paused = true)]
 async fn a_stale_value_read_each_second_logs_no_retry_in_while_its_stale_reads_back_off() {
     let policy = Policy::fresh(MINUTE).stale(HOUR);
@@ -524,6 +483,7 @@ async fn a_stale_value_read_each_second_logs_no_retry_in_while_its_stale_reads_b
     assert_eq!(read.failing(6), [60, 62, 66, 74, 90, 122]);
 }
 
+// Model: rows 2 and 16.
 #[tokio::test(start_paused = true)]
 async fn a_stale_value_read_every_ten_minutes_logs_no_retry_in() {
     let seen = run(
@@ -541,6 +501,7 @@ async fn a_stale_value_read_every_ten_minutes_logs_no_retry_in() {
     assert_eq!(seen.read_errors, 5);
 }
 
+// Model: Wait, rows 2 and 16.
 #[tokio::test(start_paused = true)]
 async fn a_stale_value_with_a_retry_of_zero_logs_no_retry_in() {
     let policy = Policy::fresh(MINUTE).stale(HOUR).retry(Duration::ZERO);
@@ -562,6 +523,7 @@ async fn a_stale_value_with_a_retry_of_zero_logs_no_retry_in() {
     assert_eq!(read.failing(6), [60, 61, 62, 63, 64, 65]);
 }
 
+// Model: rows 7 and 16.
 #[tokio::test(start_paused = true)]
 async fn a_window_logs_the_wait_until_its_end() {
     for (policy, at) in [
@@ -581,6 +543,7 @@ async fn a_window_logs_the_wait_until_its_end() {
     }
 }
 
+// Model: row 16.
 #[tokio::test(start_paused = true)]
 async fn a_value_past_its_stale_window_or_fresh_only_logs_no_retry_in() {
     let past = run(
@@ -618,6 +581,7 @@ async fn a_value_past_its_stale_window_or_fresh_only_logs_no_retry_in() {
     assert_eq!(read.read_errors, 240);
 }
 
+// Model: Wait, row 2.
 #[tokio::test(start_paused = true)]
 async fn a_value_fresh_for_no_time_waits_two_seconds_between_its_stale_reloads() {
     let millisecond = Some(Duration::from_millis(1));
@@ -644,6 +608,7 @@ async fn a_value_fresh_for_no_time_waits_two_seconds_between_its_stale_reloads()
     assert_eq!(alone.failing, [10]);
 }
 
+// Model: Wait.
 #[tokio::test(start_paused = true)]
 async fn a_value_fresh_for_less_than_its_retry_waits_its_retry() {
     let millisecond = Some(Duration::from_millis(1));
@@ -675,6 +640,7 @@ async fn a_value_fresh_for_less_than_its_retry_waits_its_retry() {
     assert_eq!(long.failing, [60, 660, 1260]);
 }
 
+// Model: rows 6 and 16.
 #[tokio::test(start_paused = true)]
 async fn a_failure_with_a_refresh_asked_during_its_load_logs_a_retry_in_of_zero() {
     let logs = Logs::default();
@@ -705,6 +671,7 @@ async fn a_failure_with_a_refresh_asked_during_its_load_logs_a_retry_in_of_zero(
     assert!(logs.text().contains("retry_in=0ns"), "{}", logs.text());
 }
 
+// Model: `max_capacity(0)`.
 #[test]
 fn a_cache_of_no_key_is_logged_at_warn_as_it_is_built() {
     let logs = Logs::default();
