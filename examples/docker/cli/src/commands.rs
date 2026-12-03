@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::args::Command;
 use crate::frames::{Demux, Output, Piece};
-use crate::utils::{error_chain, short_id};
+use crate::utils::short_id;
 
 /// The content type of the output of a TTY, the logs of a container or a command run in it: its bytes as they are, in
 /// no frame.
@@ -102,24 +102,50 @@ async fn logs(docker: &DockerClient, container: String, follow: bool) -> anyhow:
         .containers()
         .logs(&container, follow, true, true)
         .await?;
-    let framed = !logs.has_type(RAW_STREAM);
-    let mut demux = Demux::default();
-    let mut stdout = tokio::io::stdout();
-    let mut stderr = tokio::io::stderr();
+    let mut shown = Shown::new(!logs.has_type(RAW_STREAM));
 
     while let Some(chunk) = logs.next().await {
-        let chunk = chunk?;
-
-        if !framed {
-            stdout.write_all(&chunk).await?;
-            stdout.flush().await?;
-            continue;
-        }
-
-        write(demux.push(&chunk), &mut stdout, &mut stderr).await?;
+        shown.push(&chunk?).await?;
     }
 
-    Ok(demux.finish()?)
+    shown.finish()
+}
+
+/// The output of a container or of a command run in it, shown as it comes: in Docker's frames, each to its own
+/// stream, or raw, all to the standard output.
+struct Shown {
+    framed: bool,
+    demux: Demux,
+    stdout: tokio::io::Stdout,
+    stderr: tokio::io::Stderr,
+}
+
+impl Shown {
+    /// The output, `framed` unless Docker says it is raw.
+    fn new(framed: bool) -> Self {
+        Self {
+            framed,
+            demux: Demux::default(),
+            stdout: tokio::io::stdout(),
+            stderr: tokio::io::stderr(),
+        }
+    }
+
+    /// Shows the next `chunk` of the output.
+    async fn push(&mut self, chunk: &[u8]) -> anyhow::Result<()> {
+        if !self.framed {
+            self.stdout.write_all(chunk).await?;
+            self.stdout.flush().await?;
+            return Ok(());
+        }
+
+        write(self.demux.push(chunk), &mut self.stdout, &mut self.stderr).await
+    }
+
+    /// The end of the output: an error when its last frame was cut short.
+    fn finish(self) -> anyhow::Result<()> {
+        Ok(self.demux.finish()?)
+    }
 }
 
 /// Writes the output of `pieces` each to its own stream, and shows it at once, as a followed container writes for
@@ -183,9 +209,7 @@ async fn exec(
         copied.map(drop).and(closed)
     });
 
-    let mut demux = Demux::default();
-    let mut stdout = tokio::io::stdout();
-    let mut stderr = tokio::io::stderr();
+    let mut shown = Shown::new(framed);
     let mut chunk = vec![0; 8192];
 
     loop {
@@ -195,16 +219,10 @@ async fn exec(
             break;
         }
 
-        if !framed {
-            stdout.write_all(&chunk[..read]).await?;
-            stdout.flush().await?;
-            continue;
-        }
-
-        write(demux.push(&chunk[..read]), &mut stdout, &mut stderr).await?;
+        shown.push(&chunk[..read]).await?;
     }
 
-    demux.finish()?;
+    shown.finish()?;
 
     // The command has ended: what is left of the input goes nowhere. An input that failed is said, the command's own
     // code still the one the command line exits with.
@@ -233,7 +251,10 @@ async fn events(docker: &DockerClient, since: Option<i64>) -> anyhow::Result<()>
             Ok(event) => event,
             // An event this command line does not read, of a kind newer than it: the stream goes on.
             Err(error) if error.kind() == ErrorKind::Decode => {
-                eprintln!("warning: an event is skipped: {}", error_chain(&error));
+                eprintln!(
+                    "warning: an event is skipped: {:#}",
+                    anyhow::Error::new(error)
+                );
                 continue;
             }
             Err(error) => return Err(error.into()),
