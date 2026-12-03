@@ -226,7 +226,7 @@ quoll::api! {
 
 An argument is matched to the string by its name, not its position. Each one is:
 
-- **a path parameter**: its name is a `{name}` of the path, read from text through serde as axum's `Path` reads it (integers, strings, UUIDs, unit enums);
+- **a path parameter**: its name is a `{name}` of the path, read by name from its text once percent-decoded, by quoll's text reader through serde, as a header's value is (integers, strings, UUIDs, unit enums);
 - **a query parameter**: its name is a `key={name}` of the query; an `Option` may be missing, a `Vec` repeats the key, or is joined into its one value by `#[join(sep)]`;
 - **a query struct**: `query filter: NoteFilter`, whose fields are the keys as serde names them; not with a query in the string; a `Vec` field repeats its key;
 - **a header**: `header("Last-Event-ID") last: Option<String>`;
