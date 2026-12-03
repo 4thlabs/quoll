@@ -51,8 +51,8 @@ use crate::{Changes, Error, Refresh};
 ///
 /// A cache holds 10 000 keys at most, or the bound of [`max_capacity`](crate::CacheBuilder::max_capacity), but for the
 /// keys whose load runs or is about to start, the keys whose load still runs after an invalidation, and the key just
-/// made. A new key past the bound, and the end of each load past it, evict the key least recently read, with its value
-/// and its warm reloads.
+/// made. A new key past the bound, and the end of each load past it, evict the key least recently read of its shard,
+/// with its value and its warm reloads: a cache has one shard per 64 keys of its bound, 16 at most.
 ///
 /// [The model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model) gives the state of a key, and the
 /// row of each call and each event.

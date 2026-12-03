@@ -68,7 +68,7 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
 
     /// Each cache holds `keys` keys at most, but for the keys whose load runs or is about to start, the keys whose
     /// load still runs after an invalidation, and the key just made. A new key past the bound, and the end of each load
-    /// past it, evict the keys least recently read, with their values and their warm reloads (row 19 of
+    /// past it, evict the keys least recently read of their shard, with their values and their warm reloads (row 19 of
     /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model)). The bound counts keys, not
     /// bytes. With fewer keys than the loads that run at once, a key whose load ends is evicted at once, even one read
     /// more recently: with `max_capacity(1)` and a long load of one key running, each read of another key loads it.
