@@ -16,7 +16,7 @@ use std::borrow::Cow;
 
 use http::{HeaderMap, HeaderValue, header};
 
-use crate::__private::headers;
+use crate::grammar;
 
 /// A JSON body.
 pub const JSON: &str = "application/json";
@@ -79,19 +79,12 @@ pub(crate) fn is(headers: &HeaderMap, expected: &str, utf8: bool) -> bool {
     }
 
     params(value.as_bytes()).all(|param| {
-        let param = param.trim_ascii();
-
-        if param.is_empty() {
+        // An empty parameter is skipped.
+        if grammar::trim(param).is_empty() {
             return true;
         }
 
-        let Some(at) = param.iter().position(|&byte| byte == b'=') else {
-            return false;
-        };
-        let (name, value) = param.split_at(at);
-        let (name, value) = (name.trim_ascii(), value[1..].trim_ascii());
-        let Some(text) = headers::unquoted(value).filter(|_| !name.is_empty() && !value.is_empty())
-        else {
+        let Some((name, text)) = grammar::parameter(param) else {
             return false;
         };
 
@@ -120,10 +113,10 @@ pub(crate) fn is_json(headers: &HeaderMap) -> bool {
 /// The parameters of a content type, each cut at a `;` outside a quoted string, as the macro reads a fixed one:
 /// `profile="a;b"` is one.
 fn params(value: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let (_, mut rest) = headers::split_param(value);
+    let (_, mut rest) = grammar::split_param(value);
 
     std::iter::from_fn(move || {
-        let (param, after) = headers::split_param(rest?);
+        let (param, after) = grammar::split_param(rest?);
 
         rest = after;
         Some(param)
@@ -182,7 +175,7 @@ pub(crate) fn is_media_type(value: &str) -> bool {
 
         rest = blanks(after);
 
-        if rest.first().is_some_and(|&byte| is_tchar(byte)) {
+        if rest.first().is_some_and(|&byte| grammar::is_tchar(byte)) {
             let Some(after) = token(rest).and_then(|rest| rest.strip_prefix(b"=")) else {
                 return false;
             };
@@ -197,7 +190,7 @@ pub(crate) fn is_media_type(value: &str) -> bool {
 
 /// What follows the token `input` starts with, when it starts with one.
 fn token(input: &[u8]) -> Option<&[u8]> {
-    let len = input.iter().take_while(|&&byte| is_tchar(byte)).count();
+    let len = grammar::token_len(input);
 
     (len > 0).then(|| &input[len..])
 }
@@ -205,25 +198,11 @@ fn token(input: &[u8]) -> Option<&[u8]> {
 /// What follows the quoted string `input` starts with, when it starts with one: printable ASCII, spaces and tabs,
 /// with `"` and `\` escaped by a `\`.
 fn quoted_string(input: &[u8]) -> Option<&[u8]> {
-    let is_text = |byte: u8| byte == b'\t' || (b' '..=b'~').contains(&byte);
-    let mut rest = input.strip_prefix(b"\"")?;
+    let is_text = |byte: &u8| *byte == b'\t' || (b' '..=b'~').contains(byte);
+    let inner = input.strip_prefix(b"\"")?;
+    let (held, after) = inner.split_at(grammar::closing_quote(inner)?);
 
-    loop {
-        match rest.split_first()? {
-            (b'"', after) => return Some(after),
-            (b'\\', after) => {
-                let (&escaped, after) = after.split_first()?;
-
-                if !is_text(escaped) {
-                    return None;
-                }
-
-                rest = after;
-            }
-            (&byte, after) if is_text(byte) => rest = after,
-            _ => return None,
-        }
-    }
+    held.iter().all(is_text).then(|| &after[1..])
 }
 
 /// `input` without the spaces and tabs it starts with.
@@ -234,11 +213,6 @@ fn blanks(input: &[u8]) -> &[u8] {
         .count();
 
     &input[len..]
-}
-
-/// Whether `byte` may be in a token, RFC 9110.
-fn is_tchar(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
 #[cfg(test)]

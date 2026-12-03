@@ -4,24 +4,14 @@ use std::time::Duration;
 
 use http::{HeaderName, HeaderValue};
 
+use crate::grammar;
+
 /// The headers that describe the body of the problem quoll writes: an error does not give them.
 const WRITTEN: [&str; 4] = [
     "content-encoding",
     "content-length",
     "content-range",
     "content-type",
-];
-
-/// The hop-by-hop headers, of RFC 9110's section 7.6.1, which say how a connection carries an answer and belong to
-/// that connection alone: an error does not give them.
-const HOP_BY_HOP: [&str; 7] = [
-    "connection",
-    "keep-alive",
-    "proxy-connection",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
 ];
 
 /// The header `name` with `value`, or why an error cannot give it, which names it and never shows its value.
@@ -40,7 +30,8 @@ where
         ));
     }
 
-    if HOP_BY_HOP.contains(&name.as_str()) {
+    // A hop-by-hop header belongs to the connection that carries the answer.
+    if grammar::HOP_BY_HOP.contains(&name.as_str()) {
         return Err(format!(
             "the header `{name}` is hop-by-hop: it belongs to a connection, not to an answer"
         ));

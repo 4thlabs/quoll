@@ -618,7 +618,7 @@ impl<E> Error<E> {
     /// The first header given to [`with_header`](Error::with_header) that was refused, which says why: the server
     /// answers the error with a 500.
     #[cfg_attr(
-        not(feature = "server"),
+        not(any(test, feature = "server")),
         expect(dead_code, reason = "only the server answers an error")
     )]
     pub(crate) fn refused_header(&self) -> Option<&str> {

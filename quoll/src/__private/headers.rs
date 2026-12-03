@@ -2,6 +2,8 @@
 //! code names them by, whatever the features, and the checks of their values at compile time, which a constant's
 //! value reaches only there.
 
+use crate::grammar;
+
 /// A fixed header: its name, as the contract writes it, and its value, a literal or a constant's, which the
 /// generated code has checked at compile time with [`is_value`].
 #[derive(Debug, Clone, Copy)]
@@ -70,29 +72,17 @@ pub const fn is_value(text: &str) -> bool {
 /// other parameters: what a fixed `Content-Type` may say of the body's, `application/json; charset=utf-8` of
 /// `application/json`, and not `charset=iso-8859-1`. Media types and charsets are compared ignoring case.
 pub const fn keeps_media_type(value: &str, media_type: &str) -> bool {
-    let (essence, mut rest) = split_param(value.as_bytes());
+    let (essence, mut rest) = grammar::split_param(value.as_bytes());
 
-    if !trim(essence).eq_ignore_ascii_case(media_type.as_bytes()) {
+    if !grammar::trim(essence).eq_ignore_ascii_case(media_type.as_bytes()) {
         return false;
     }
 
     while let Some(params) = rest {
-        let (param, after) = split_param(params);
-        let (name, value) = split(param, b'=');
-        let (name, value) = (
-            trim(name),
-            trim(match value {
-                Some(value) => value,
-                None => &[],
-            }),
-        );
+        let (param, after) = grammar::split_param(params);
 
-        // A parameter is `name=value`, neither of them empty.
-        if name.is_empty() || value.is_empty() {
-            return false;
-        }
-
-        let Some(value) = unquoted(value) else {
+        // A parameter is `name=value`, neither of them empty: an empty one is refused.
+        let Some((name, value)) = grammar::parameter(param) else {
             return false;
         };
 
@@ -103,90 +93,6 @@ pub const fn keeps_media_type(value: &str, media_type: &str) -> bool {
     }
 
     true
-}
-
-/// The text of a parameter's value: a token, which holds no quote, or what a quoted string holds, whose last quote
-/// closes it and whose quotes inside are escaped, `"a \" b"`. `None` for any other, a quoted string left open, or
-/// closed by an escaped quote, `"\"`, or a token with a quote in it.
-pub(crate) const fn unquoted(value: &[u8]) -> Option<&[u8]> {
-    let [b'"', inner @ ..] = value else {
-        let mut i = 0;
-        while i < value.len() {
-            if value[i] == b'"' {
-                return None;
-            }
-            i += 1;
-        }
-
-        return Some(value);
-    };
-
-    let mut i = 0;
-    while i < inner.len() {
-        match inner[i] {
-            // A quoted pair, `\"`, is one character of the string.
-            b'\\' => i += 1,
-            b'"' if i == inner.len() - 1 => return Some(inner.split_at(i).0),
-            b'"' => return None,
-            _ => {}
-        }
-        i += 1;
-    }
-
-    None
-}
-
-/// `bytes` up to the first `;` outside a quoted string, as in `profile="a;b"`, and what follows it, `None` when there
-/// is none.
-pub(crate) const fn split_param(bytes: &[u8]) -> (&[u8], Option<&[u8]>) {
-    let mut quoted = false;
-    let mut i = 0;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            // A quoted pair, `\"`, is one character of the string.
-            b'\\' if quoted => i += 1,
-            b'"' => quoted = !quoted,
-            b';' if !quoted => break,
-            _ => {}
-        }
-        i += 1;
-    }
-
-    if i >= bytes.len() {
-        return (bytes, None);
-    }
-
-    let (before, after) = bytes.split_at(i);
-    let (_, rest) = after.split_at(1);
-
-    (before, Some(rest))
-}
-
-/// `bytes` up to the first `separator`, and what follows it, `None` when there is no separator.
-const fn split(bytes: &[u8], separator: u8) -> (&[u8], Option<&[u8]>) {
-    let mut i = 0;
-    while i < bytes.len() && bytes[i] != separator {
-        i += 1;
-    }
-
-    let (before, after) = bytes.split_at(i);
-    match after {
-        [_, rest @ ..] => (before, Some(rest)),
-        [] => (before, None),
-    }
-}
-
-/// `bytes` without the spaces and tabs at either end.
-const fn trim(mut bytes: &[u8]) -> &[u8] {
-    while let [b' ' | b'\t', rest @ ..] = bytes {
-        bytes = rest;
-    }
-    while let [rest @ .., b' ' | b'\t'] = bytes {
-        bytes = rest;
-    }
-
-    bytes
 }
 
 #[cfg(test)]
@@ -257,18 +163,6 @@ mod tests {
             r#"application/json; x="a"b""#,
             "application/json"
         ));
-    }
-
-    #[test]
-    fn a_value_is_a_token_or_a_closed_quoted_string() {
-        assert_eq!(unquoted(b"utf-8"), Some(&b"utf-8"[..]));
-        assert_eq!(unquoted(br#""utf-8""#), Some(&b"utf-8"[..]));
-        assert_eq!(unquoted(br#""a \" ; b""#), Some(&br#"a \" ; b"#[..]));
-        assert_eq!(unquoted(br#""""#), Some(&b""[..]));
-        assert_eq!(unquoted(br#""open"#), None);
-        assert_eq!(unquoted(br#""\""#), None, "closed by an escaped quote");
-        assert_eq!(unquoted(br#""a"b""#), None, "a quote inside");
-        assert_eq!(unquoted(br#"a"b"#), None, "a quote in a token");
     }
 
     #[test]
