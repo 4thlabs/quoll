@@ -8,6 +8,7 @@ use syn::LitStr;
 use syn::spanned::Spanned;
 
 use crate::descriptor::Cx;
+use crate::expand::wrap;
 use crate::model::headers::{RouteHeaders, VALUE_MESSAGE};
 use crate::model::{Fixed, Group, Headers, Route, Value};
 
@@ -131,17 +132,4 @@ fn value_check(header: &Fixed) -> Option<TokenStream> {
 /// A constant's path, as a message shows it.
 fn shown(path: &syn::Path) -> String {
     path.to_token_stream().to_string().replace(' ', "")
-}
-
-/// The checks in one constant, or nothing.
-fn wrap(checks: Vec<TokenStream>) -> TokenStream {
-    if checks.is_empty() {
-        return TokenStream::new();
-    }
-
-    quote! {
-        const _: () = {
-            #(#checks)*
-        };
-    }
 }

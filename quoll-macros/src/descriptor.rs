@@ -7,6 +7,7 @@ use proc_macro2::{Literal, Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{Ident, LitStr, ext::IdentExt};
 
+use crate::expand::wrap;
 use crate::fields::route_fields;
 use crate::headers::{api_headers, route_headers};
 use crate::model::{Api, Group, Method, Route, Scheme, SchemeKind, reach, shown_vis, snake_case};
@@ -301,15 +302,7 @@ pub(crate) fn alone_checks(cx: &Cx) -> TokenStream {
         }
     }
 
-    if checks.is_empty() {
-        return TokenStream::new();
-    }
-
-    quote! {
-        const _: () = {
-            #(#checks)*
-        };
-    }
+    wrap(checks)
 }
 
 /// A group of an api, as the api's generators name its items: one its block writes, by its name, or one it lists,

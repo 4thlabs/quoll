@@ -13,6 +13,7 @@ use syn::{Ident, ext::IdentExt, spanned::Spanned};
 use crate::borrowed;
 use crate::descriptor::{Cx, GroupRef, descriptor_name, info, table};
 use crate::docs::{doc_attrs, route_docs};
+use crate::expand::wrap;
 use crate::model::{Api, Bounds, Param, Route, is_vec};
 use crate::scheme::{scheme_type, schemes_type};
 
@@ -62,15 +63,7 @@ fn sized_types(cx: &Cx) -> TokenStream {
         .filter(|param| param.refused.is_none())
         .flat_map(|param| borrowed::sized_checks(&param.written))
         .collect();
-    if checks.is_empty() {
-        return TokenStream::new();
-    }
-
-    quote! {
-        const _: () = {
-            #(#checks)*
-        };
-    }
+    wrap(checks)
 }
 
 /// The server's code of the api, behind the feature `server` of `quoll`: `ApiServices` and `Api::router`.

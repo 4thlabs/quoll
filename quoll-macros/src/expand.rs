@@ -116,15 +116,7 @@ fn known_types(cx: &Cx) -> TokenStream {
         }
     }
 
-    if checks.is_empty() {
-        return TokenStream::new();
-    }
-
-    quote! {
-        const _: () = {
-            #(#checks)*
-        };
-    }
+    wrap(checks)
 }
 
 /// Names each type of the group's arguments and results, as the contract writes them, in a function nothing calls,
@@ -199,6 +191,19 @@ fn api_type(api: &Api) -> TokenStream {
             ::core::default::Default,
         )]
         #vis struct #name;
+    }
+}
+
+/// Compile-time checks, in one constant, or nothing when there are none.
+pub(crate) fn wrap(checks: Vec<TokenStream>) -> TokenStream {
+    if checks.is_empty() {
+        return TokenStream::new();
+    }
+
+    quote! {
+        const _: () = {
+            #(#checks)*
+        };
     }
 }
 

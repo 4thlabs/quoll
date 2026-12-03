@@ -4,7 +4,7 @@
 use proc_macro2::Span;
 use syn::{Error, LitStr, Path, Result, ext::IdentExt};
 
-use super::{Api, ErrorList, Group, Location, RESERVED_HEADERS, Route, is_token};
+use super::{Api, ErrorList, Group, Location, Route};
 
 /// A fixed header's value, as the contract writes it.
 #[derive(Debug, Clone)]
@@ -152,30 +152,12 @@ impl Headers {
 /// A header's name in `#[header(...)]` is one HTTP takes, and that quoll leaves to the contract: `Content-Type` is
 /// the body's, which a fixed one keeps.
 pub(crate) fn check_name(name: &LitStr) -> Result<()> {
-    let text = name.value();
-
-    if !is_token(&text) {
-        return Err(Error::new(
-            name.span(),
-            format!(
-                "`{text}` is not the name of a header: a name is ASCII letters, digits and the signs ! # $ % & ' * + - . ^ _ ` | ~, as in \"X-GitHub-Api-Version\""
-            ),
-        ));
-    }
-    if let Some(reserved) = RESERVED_HEADERS
-        .iter()
-        .filter(|reserved| !reserved.eq_ignore_ascii_case("Content-Type"))
-        .find(|reserved| reserved.eq_ignore_ascii_case(&text))
-    {
-        return Err(Error::new(
-            name.span(),
-            format!(
-                "the header `{reserved}` is written by quoll or by HTTP itself, so a contract does not fix it"
-            ),
-        ));
-    }
-
-    Ok(())
+    super::check_name(
+        name,
+        "X-GitHub-Api-Version",
+        &["Content-Type"],
+        "so a contract does not fix it",
+    )
 }
 
 /// A fixed header's value written as a string is visible ASCII, with spaces and tabs inside it only, as the generated

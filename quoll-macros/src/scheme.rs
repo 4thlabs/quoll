@@ -7,6 +7,7 @@ use quote::{quote, quote_spanned};
 use syn::ext::IdentExt;
 
 use crate::docs::doc_attrs;
+use crate::expand::wrap;
 use crate::model::{Api, DeclaredKind, DeclaredScheme, Group, Scheme, SchemeKind, reach};
 
 /// The types of the schemes the api declares.
@@ -211,15 +212,7 @@ pub(crate) fn challenge_checks(group: &Group) -> TokenStream {
         });
     }
 
-    if checks.is_empty() {
-        return TokenStream::new();
-    }
-
-    quote! {
-        const _: () = {
-            #(#checks)*
-        };
-    }
+    wrap(checks)
 }
 
 /// The checks that each scheme of the application's that a route of a group that is called takes is a `ClientScheme`,
@@ -244,13 +237,5 @@ pub(crate) fn client_checks(group: &Group) -> TokenStream {
         });
     }
 
-    if checks.is_empty() {
-        return TokenStream::new();
-    }
-
-    quote! {
-        const _: () = {
-            #(#checks)*
-        };
-    }
+    wrap(checks)
 }
