@@ -1,0 +1,5 @@
+error: a capacity is a number of keys, with no unit: `capacity = 1000`
+ --> tests/compile_fail/cache_capacity_with_unit.rs:5:41
+  |
+5 |         #[cache(fresh = 30s, capacity = 10s)]
+  |                                         ^^^

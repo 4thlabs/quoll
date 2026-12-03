@@ -44,6 +44,15 @@ impl RequestId {
         CURRENT.try_with(Clone::clone).ok()
     }
 
+    /// Runs `future` with `id` as the current id, or with none: the load of a cached route, in a task of its own,
+    /// keeps the id of the request that asks it.
+    pub(crate) async fn scope<F: Future>(id: Option<RequestId>, future: F) -> F::Output {
+        match id {
+            Some(id) => CURRENT.scope(id, future).await,
+            None => future.await,
+        }
+    }
+
     /// The id, as it travels in `X-Request-Id`.
     pub fn as_str(&self) -> &str {
         self.0

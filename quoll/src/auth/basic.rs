@@ -35,7 +35,7 @@ use crate::{ClientScheme, Error, Result, Scheme, ServerScheme};
 pub struct Basic;
 
 /// The credential of [`Basic`]: a user and a password. Its `Debug` does not show the password.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct BasicCredential {
     /// The user, which holds no `:`.
     pub user: String,

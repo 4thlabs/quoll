@@ -40,6 +40,11 @@ pub struct TimeoutLayer {
     duration: Duration,
 }
 
+/// The deadline of a request, which the layer leaves in its extensions: the load of a cached route, which runs
+/// apart from the request, keeps it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Deadline(pub(crate) Duration);
+
 /// The service of [`TimeoutLayer`].
 #[derive(Debug, Clone)]
 pub struct TimeoutService<S> {
@@ -62,8 +67,11 @@ layer_and_service! {
         }
     }
 
-    fn call(&mut self, request) {
+    fn call(&mut self, mut request) {
         let duration = self.duration;
+
+        request.extensions_mut().insert(Deadline(duration));
+
         let answer = self.inner.call(request);
 
         Box::pin(async move {

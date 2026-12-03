@@ -24,9 +24,9 @@ use syn::{
 };
 
 use crate::model::{
-    Api, ArgDecl, Auth, BodyField, DeclaredScheme, Docs, ErrorList, FieldValue, Fixed, Group,
-    HeaderAttr, Headers, Join, JoinAttr, MAX_ALTERNATIVES, Method, Route, RouteAuth, RouteDecl,
-    Scheme, Sides, Source, Value, fields, headers,
+    Api, ArgDecl, Auth, BodyField, CacheAttr, DeclaredScheme, Docs, ErrorList, FieldValue, Fixed,
+    Group, HeaderAttr, Headers, Join, JoinAttr, MAX_ALTERNATIVES, Method, Route, RouteAuth,
+    RouteDecl, Scheme, Sides, Source, Value, fields, headers,
 };
 
 /// What the macro is given: one api, with its groups.
@@ -74,7 +74,9 @@ fn read_group(input: ParseStream, errors: &mut ErrorList) -> Result<Api> {
             error,
             headers,
             body,
+            cache,
         } = parse_attrs(input)?;
+        refuse_cache(&cache)?;
         refuse_body(errors, &body, "a group");
         let vis: Visibility = input.parse()?;
         let keyword = input.call(Ident::parse_any).map_err(|error| {
@@ -151,7 +153,9 @@ fn read_items(input: ParseStream, errors: &mut ErrorList) -> Result<Api> {
             error,
             headers,
             body,
+            cache,
         } = parse_attrs(input)?;
+        refuse_cache(&cache)?;
         let vis: Visibility = input.parse()?;
         let keyword = input.call(Ident::parse_any).map_err(|error| {
             Error::new(
@@ -400,6 +404,17 @@ fn refuse_sides(errors: &mut ErrorList, attrs: [Option<&Attribute>; 3], what: &s
     }
 }
 
+/// Refuses a `#[cache(...)]` on an item that is not a route.
+fn refuse_cache(cache: &Option<(Attribute, Result<CacheAttr>)>) -> Result<()> {
+    match cache {
+        Some((attr, _)) => Err(Error::new_spanned(
+            attr,
+            "`#[cache(...)]` goes on a `GET` route",
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The error of an `#[openapi(...)]`, a `#[server(...)]` or a `#[client(...)]` on `what`, which is not the api.
 fn elsewhere(attr: &Attribute, what: &str) -> Error {
     let (name, part) = if attr.path().is_ident("openapi") {
@@ -600,6 +615,7 @@ fn parse_route(input: ParseStream, group_auth: Option<&Auth>) -> Result<Result<R
         error,
         headers,
         body,
+        cache,
     } = parse_attrs(input)?;
     let method = parse_method(input)?;
     let path: LitStr = input.parse().map_err(|error| {
@@ -694,6 +710,7 @@ fn parse_route(input: ParseStream, group_auth: Option<&Auth>) -> Result<Result<R
             error,
             headers,
             fields,
+            cache: cache.map(|(_, cache)| cache).transpose()?,
         },
         group_auth,
     );
@@ -835,6 +852,7 @@ struct Attrs {
     error: Option<(Attribute, Result<Type>)>,
     headers: Result<Headers>,
     body: Vec<Attribute>,
+    cache: Option<(Attribute, Result<CacheAttr>)>,
 }
 
 /// The attributes before an item. Any attribute other than a comment, `#[auth(...)]`, `#[openapi(...)]`,
@@ -852,8 +870,19 @@ fn parse_attrs(input: ParseStream) -> Result<Attrs> {
     let mut headers: Vec<HeaderAttr> = Vec::new();
     let mut header_errors = ErrorList::default();
     let mut body = Vec::new();
+    let mut cache: Option<(Attribute, Result<CacheAttr>)> = None;
 
     for attr in attrs {
+        if attr.path().is_ident("cache") {
+            once(
+                &mut cache,
+                attr,
+                parse_cache,
+                "a route takes one `#[cache(...)]`: remove this one",
+            );
+            continue;
+        }
+
         if attr.path().is_ident("body") {
             body.push(attr);
             continue;
@@ -951,7 +980,88 @@ fn parse_attrs(input: ParseStream) -> Result<Attrs> {
         error,
         headers,
         body,
+        cache,
     })
+}
+
+/// What a `#[cache(fresh = 30s, stale = 5min, capacity = 1000)]` says: durations of an integer and a unit, `ms`, `s`,
+/// `min`, `h` or `d`, and a number of keys.
+fn parse_cache(attr: &Attribute) -> Result<CacheAttr> {
+    const WRITE: &str =
+        "write `#[cache(fresh = 30s)]`, then `stale = 5min` or `capacity = 1000` if needed";
+    let mut fresh = None;
+    let mut stale = None;
+    let mut capacity = None;
+
+    attr.parse_nested_meta(|meta| {
+        if !["fresh", "stale", "capacity"]
+            .iter()
+            .any(|name| meta.path.is_ident(name))
+        {
+            return Err(meta.error(WRITE));
+        }
+
+        let value: syn::LitInt = meta.value()?.parse()?;
+
+        if meta.path.is_ident("capacity") {
+            if !value.suffix().is_empty() {
+                return Err(Error::new(
+                    value.span(),
+                    "a capacity is a number of keys, with no unit: `capacity = 1000`",
+                ));
+            }
+
+            set_once(&mut capacity, value.base10_parse::<usize>()?, &meta)?;
+            return Ok(());
+        }
+
+        let unit_ms: u64 = match value.suffix() {
+            "ms" => 1,
+            "s" => 1_000,
+            "min" => 60_000,
+            "h" => 3_600_000,
+            "d" => 86_400_000,
+            _ => {
+                return Err(Error::new(
+                    value.span(),
+                    "a duration is an integer and its unit: `500ms`, `30s`, `5min`, `1h` or `1d`",
+                ));
+            }
+        };
+        let ms = value
+            .base10_parse::<u64>()?
+            .checked_mul(unit_ms)
+            .ok_or_else(|| Error::new(value.span(), "this duration is too long"))?;
+
+        if meta.path.is_ident("fresh") {
+            set_once(&mut fresh, ms, &meta)
+        } else {
+            set_once(&mut stale, ms, &meta)
+        }
+    })?;
+
+    let fresh = fresh.ok_or_else(|| Error::new_spanned(attr, WRITE))?;
+
+    Ok(CacheAttr {
+        fresh_ms: fresh,
+        stale_ms: stale.unwrap_or(0),
+        capacity,
+        tokens: quote::ToTokens::to_token_stream(attr),
+    })
+}
+
+/// A setting of a `#[cache(...)]`, which is given once.
+fn set_once<T>(
+    slot: &mut Option<T>,
+    value: T,
+    meta: &syn::meta::ParseNestedMeta<'_>,
+) -> Result<()> {
+    if slot.is_some() {
+        return Err(meta.error("this setting is given once: remove this one"));
+    }
+
+    *slot = Some(value);
+    Ok(())
 }
 
 /// Reads `attr` into `slot` with `read`, or, when the item already has one, keeps the first and adds `twice` to its

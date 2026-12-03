@@ -5,7 +5,7 @@
 //! Every constructor checks what a spelling cannot get wrong without the mistake being a contract's: names matched,
 //! one body, no route twice.
 
-use proc_macro2::Span;
+use proc_macro2::{Span, TokenStream};
 use syn::{Attribute, Error, Ident, LitStr, Result, Type, Visibility, ext::IdentExt};
 
 use crate::known::{BodyKind, Known, ResultKind};
@@ -169,6 +169,8 @@ pub(crate) struct Route {
     pub(crate) headers: Headers,
     /// The fixed fields of its body, `#[body("name" = value)]`, in the order they are written.
     pub(crate) fields: Vec<BodyField>,
+    /// Its `#[cache(...)]`: the server keeps its answers.
+    pub(crate) cache: Option<CacheAttr>,
     /// The span of the route's string, where a mistake about the route as a whole is pointed.
     pub(crate) span: Span,
 }
@@ -369,6 +371,16 @@ impl Returned {
     }
 }
 
+/// A route's `#[cache(...)]`: how long the server keeps its answers, and for how many keys at most.
+#[derive(Debug, Clone)]
+pub(crate) struct CacheAttr {
+    pub(crate) fresh_ms: u64,
+    pub(crate) stale_ms: u64,
+    pub(crate) capacity: Option<usize>,
+    /// The attribute's tokens, which an error on the attribute spans from its `#` to its `]`.
+    pub(crate) tokens: TokenStream,
+}
+
 /// An argument as a spelling writes it.
 #[derive(Debug)]
 pub(crate) struct ArgDecl {
@@ -420,6 +432,8 @@ pub(crate) struct RouteDecl {
     pub(crate) headers: Headers,
     /// Its `#[body(...)]`s, each name once.
     pub(crate) fields: Vec<BodyField>,
+    /// Its `#[cache(...)]`, if it has one.
+    pub(crate) cache: Option<CacheAttr>,
 }
 
 impl Route {
@@ -446,8 +460,18 @@ impl Route {
             error,
             headers,
             fields,
+            cache,
         } = decl;
         let template = Template::parse(&path)?;
+
+        if let Some(cache) = &cache
+            && method != Method::Get
+        {
+            return Err(Error::new_spanned(
+                &cache.tokens,
+                "only a `GET` route is cached: a write of the group forgets the group's cached answers",
+            ));
+        }
 
         // A route's attribute replaces its group's.
         let auth = match auth.as_ref().or(group_auth) {
@@ -473,6 +497,22 @@ impl Route {
         });
         fields::check_body(&fields, body)?;
 
+        let streams = [
+            ResultKind::EVENTS,
+            ResultKind::JSON_LINES,
+            ResultKind::BYTE_STREAM,
+            ResultKind::TCP_TUNNEL,
+        ];
+
+        if let (Some(cache), Some(reply)) = (&cache, &reply)
+            && streams.contains(&reply.kind())
+        {
+            return Err(Error::new_spanned(
+                &cache.tokens,
+                "a stream is not cached: `#[cache(...)]` goes on a route whose result is a value, a `Text` or `Bytes`",
+            ));
+        }
+
         Ok(Self {
             docs,
             method,
@@ -485,6 +525,7 @@ impl Route {
             error,
             headers,
             fields,
+            cache,
             span: path.span(),
         })
     }

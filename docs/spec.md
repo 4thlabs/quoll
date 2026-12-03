@@ -141,6 +141,7 @@ Decided by the maintainer:
   - a key has one load at a time across an invalidation too: the asked load is kept by the key's new entry and starts once the orphan ends, on the key's worker, which stays with the new entry, not evicted while the orphan runs (row 12);
   - the policy is `fresh`, `stale`, `warm()` and `retry(first)` (Age, Wait and Reload time): a warm value reloads at 9/10 of `fresh`, so that a reload that ends within the last tenth leaves no reader waiting; after a failure, a load with no reader waits `retry`, 2 s by default, doubled at each failure in a row up to `fresh`, or up to `retry` when that is longer; a read with no usable value, a `refresh` and the end of a `refresh_after` window load at once; a success, an invalidation or an eviction end the wait; rejected: a fixed wait of `fresh`, which sees a source back only `fresh` later, a cap of 60 s, which asks a rate-limited source more than when it answers, and log throttling alone, which leaves the loads;
   - the `WARN` of a failure no reader waits for gives `retry_in`, the time until the key is due, and leaves it out when only a read loads the value again (rows 16 and 17).
+- **2026-12-01**, `#[cache(...)]` on a `GET` route keeps its answers on the server, on quoll-cache's engine ([#155](https://github.com/4thlabs/quoll/issues/155)), as [A route's answer](#a-routes-answer-cache) says: authenticated first, keyed by the credential as its scheme reads it and the arguments as the handler gets them, a `2xx` kept and any other answer given to its load's readers, an answer with a `Set-Cookie` to its own request alone, one run per key in a task of its own with the span, the `RequestId` and the deadline of the request that asks it, and the group's writes that succeed forgetting the group's cached answers; the macro, which knows the route's scheme, its arguments and the group's writes, makes it safe where the handler or a layer would have to remember to; rejected: the plan of 2026-11-30, `max_age`, `server(..)` and `client(..)`, `given`, `ETag` and 304, the handler reading a cache of its state, safe only if each route remembers to be, and a tower layer keyed by the request, which does not know the route, its scheme nor the group's writes; refused at compile time: `#[cache(...)]` on a write, a stream, a group or the api, a duration with no unit, and an argument or a credential with no `Hash` or `Eq`; decided with it on 2026-12-03: the run of the request that asks a load is the one that runs, through `get_with`, so that a stale reload runs with the request that found the answer stale.
 - **2026-12-02**, quoll-cache never panics on what a caller does, each value a caller can give having a meaning, with no public signature changed ([#161](https://github.com/4thlabs/quoll/issues/161)), each one an odd input of the model: `max_capacity(0)` keeps nothing, each `build` of such a cache logging "max_capacity(0): this cache keeps nothing" at `WARN`; `warm()` on a `fresh` of zero is not warm, `Policy::fresh(ZERO).warm() == Policy::fresh(ZERO)`, from a `const`, from config or from an `Expiry`, with no `WARN`, as `build` cannot tell it from `Policy::fresh(ZERO)`; a `get` that must start a load where no Tokio runtime runs returns an `Error` that is not a panic, "a cached value must load within a Tokio runtime, and none runs here", with no predicate of its own, as `Handle::try_current` does beside `tokio::spawn`; a wait of 100 years or more never ends, a warm reload, a `refresh_after` window or a wait after a failure, as tokio's timer adds a millisecond to each deadline, which the end of its clock cannot hold; a warm reload never starts sooner than 100 ms after the load before it ends, after a success as after a failure, so that a tiny `fresh`, `fresh(1ns).warm()`, loads 10 times a second at most with no reader and does not starve a `current_thread` runtime, a `fresh` of 112 ms or more being not changed, with no `WARN`; rejected for it: the policy's `retry` as the floor, which slows a sane `fresh(1s).warm()` and leaves `retry(ZERO)` no floor at all, where the 100 ms floor bounds it too, as decided in [#167](https://github.com/4thlabs/quoll/issues/167), a floor of 1 s, Kubernetes' `minimumResyncPeriod`, which delays the reload of a `fresh` up to 1.11 s to its expiry, so that its readers wait for it, and a `fresh` under a threshold made not warm, a cliff that takes the reloads of a `fresh` read in the wrong unit away; documented and kept: a runtime without timers, which panics the worker of a warm key or of a window in tokio and which tokio gives no way to check, a key's `Eq` that calls its own cache, which takes the cache's lock again, on which std's `Mutex` may deadlock or panic, and an inner `Write` of `Scrubbed` that reports more bytes than it was given, which breaks `Write`'s contract and panics in std's `write_all`; internal invariants keep their `expect`; rejected: `max_capacity(NonZeroUsize)`, `warm() -> Option<Policy>` and `build() -> Result`, which add noise at every call site, move the panic into the caller's `unwrap`, and leave an `Expiry` uncovered.
 - **2026-12-02**, a followed value is warm, and `Changes` tells the state first, then its failures ([#163](https://github.com/4thlabs/quoll/issues/163), rows 9 to 11 and rule F): while a `Changes` of a key lives, the key is reloaded as a warm value is, its followers sharing each load, and once the last one is dropped it goes back to its policy; `Changes::next()` gives `Option<Result<V, Error>>`: first the state as it is, the value kept or the error of the last load when it failed after it, then each value that differs, the first failure of a row and the first success after it, even with an equal value, `None` staying the end; the followers' state is the entry's, written by the table under its lock where the value kept or the failure changes, and each follower decides in its own task from what it gave last, with one `PartialEq` per follower and per change, so that the latest state is told and a failure that came and went unseen is not; a `next()` is a call of its key; a followed key is evicted as any other, its followers ending with `None`, and a value past `fresh + stale` is told first, then its reload; rejected for the followers' state: a copy told by hand on each path after the lock, whose user code between the change and the copy lost a recovery and a failure, one comparison per load in the worker, which needs a second write and an order between loads, and a hash of each value, 2.5 to 5 times a comparison and with no `Hash` for `f64`; rejected: a periodic reload per follower, kept by the app, which calls when nothing changed, an explicit `Policy::warm_while_followed()`, additive and possible later, the failure in each read's answer or in a header, which still needs the stream, and a table of failures kept by the app.
 - **2026-12-02**, the secrets of the logs:
@@ -533,6 +534,68 @@ A server trait's method returns `impl Future<Output = quoll::Result<quoll::Respo
   - An api with no prefix has no such 404: every path that is no route goes to the page.
   - Two apis of one prefix can no longer be merged with `Router::merge`, as they could before this 404: axum panics on their two fallbacks, which the generated router's rustdoc and the guide say. Apis of different prefixes merge, and so does a router with a fallback of its own.
   - A router nested with `Router::nest` loses the 404 of its prefix: its unknown paths get the outer router's fallback.
+
+### A route's answer, `#[cache(...)]`
+
+```rust
+use quoll::{Bearer, Created};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Note {
+    pub id: i64,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NewNote {
+    pub title: String,
+}
+
+quoll::api! {
+    pub api Api = "/api";
+
+    #[auth(Bearer)]
+    pub group Notes {
+        #[cache(fresh = 30s, stale = 5min)]
+        GET "/notes/{id}" => get(id: i64) -> Note;
+
+        #[cache(fresh = 10s, capacity = 1000)]
+        GET "/notes?contains={contains}" => list(contains: Option<String>) -> Vec<Note>;
+
+        POST "/notes" => create(note: NewNote) -> Created<Note>;
+    }
+}
+
+fn main() {}
+```
+
+- `#[cache(fresh = 30s)]` on a `GET` route keeps its answers on the server, by the rules of quoll-cache's `Policy` ([Caching](cache.md)).
+  - `stale` and `capacity` are optional. `capacity` bounds the route's keys, 10 000 by default.
+  - A duration is an integer and its unit: `ms`, `s`, `min`, `h` or `d`.
+  - The durations are the contract's: a deployment changes them with a new build.
+- The handler, the client and the OpenAPI document do not change.
+- The request is authenticated first, at each request, as on any route. A credential refused never reads the cache.
+- The key is the request's credential, as its scheme reads it, and the route's arguments, as the handler gets them.
+  - Two credentials never share an answer, even when they belong to one caller.
+  - A route with no authentication shares its answers between all callers.
+  - The key is a struct the macro derives `Clone`, `Eq` and `Hash` for: each argument, and the credential of each scheme of the route, implements them.
+- A success, `2xx`, is kept, with its status, its headers and its body. Any other answer is not kept: the readers of that load get it.
+- An answer with a `Set-Cookie` is never kept, and goes to its own request alone. The other readers of that load each run their own handler. The key is not marked: the next reader starts a load again.
+- The readers of one key share one run of the handler. Each request gives the cache its own run, with its caller, its arguments, its span, its `RequestId` and its deadline, through quoll-cache's `get_with`: the run of the request that asks the load is the one that runs.
+  - A request that finds no answer asks a load, which its readers share. A request that finds the answer stale gets it at once, and its run reloads it in the background. A request that finds the answer fresh, or joins a load, drops its run unpolled.
+  - A cookie set by the run of a stale reload has no reader, and is not kept.
+- The run happens in a task of its own, the key's worker:
+  - in the span of the request that asks it, and with its `RequestId`;
+  - not cancelled when that request is;
+  - bounded by `server::timeout`, which leaves its deadline in the request's extensions, or by 60 s without it. Past the deadline it answers 503, and nothing is kept.
+- A route of the group with another method is a write. Once its handler returns a success, every kept answer of the group's cached routes is forgotten, for every caller. A write refused, with a 4xx or a 5xx, forgets nothing. There is no other way to forget a route's answers.
+- A route's answers are never warm, nor loaded before a request, nor refreshed.
+- A `HEAD` reads the answer of its `GET`.
+- Each router has its own caches, which `Api::router` makes empty.
+- The server's layers run before the cache. A request served from it is traced, has its id, its deadline and its limits. An answer a layer makes, a 413 or a 503, never reaches the cache.
+- What the macro calls lives in `quoll::__private`: the route's cache, the credential read apart from its caller, and `Credentials`, which names the credential of a route's schemes without the service.
 
 ## The client
 
@@ -1691,6 +1754,9 @@ function NoteText({ note, error, onEdit, onRemove }: NoteTextProps) {
 - In `#[auth(...)]`: `none` beside a scheme or an option; a scheme twice in an alternative, or more than four; in the api's block, a path to a declared scheme, `self::Key`, and anywhere, a path through `quoll` to the crate's, `quoll::Bearer`, which are named alone; two schemes of an alternative of one `NAME`, as `Key | crate::Key` in a `quoll::group!`; two schemes of an alternative that read one place, `Bearer | Login` for an `openid` scheme or two header schemes of one header; `optional` or `scopes` twice, or an option it does not take; `scopes()` empty, a scope written twice or that is not an OAuth `scope-token`; `optional` with `scopes`.
 - A declared scheme of a kind other than `header`, `cookie`, `query` and `openid`; named `Bearer`, `Basic` or `none`, with a name that is not ASCII, or with the name of another scheme or of an item the macro writes; a header that quoll or HTTP writes, `Authorization` or `Cookie`; a header or a cookie whose name is not a token, a query key other than letters, digits and `-._~`; an `openid` URL that is not `http(s)://`; a scheme less visible than a group that takes it; `#[auth(...)]` on a scheme.
 - An argument that reads the credential of a scheme its route takes: the header of a header scheme, `Cookie` beside a cookie scheme, the query key of a query scheme.
+- `#[cache(...)]` on a write: "only a `GET` route is cached: a write of the group forgets the group's cached answers"; on a stream or a `TcpTunnel`: "a stream is not cached: `#[cache(...)]` goes on a route whose result is a value, a `Text` or `Bytes`"; on a group or on the api: "`#[cache(...)]` goes on a `GET` route"; twice on a route.
+- In `#[cache(...)]`: a duration with no unit, `fresh = 30`: "a duration is an integer and its unit: `500ms`, `30s`, `5min`, `1h` or `1d`"; no `fresh`; a setting other than `fresh`, `stale` and `capacity`, or one twice; a `capacity` with a unit.
+- With the server, a route argument of a cached route, or the credential of one of its schemes, with no `Hash`, `Eq` or `Clone`: rustc's error on the argument's type or on the scheme, one per missing trait.
 
 Each message the macro writes points at the token at fault and says what it expected, and has a test (trybuild).
 

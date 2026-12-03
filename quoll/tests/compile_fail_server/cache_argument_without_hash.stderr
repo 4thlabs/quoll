@@ -1,0 +1,12 @@
+error[E0277]: the trait bound `Tag: Hash` is not satisfied
+  --> tests/compile_fail_server/cache_argument_without_hash.rs:14:41
+   |
+14 |         GET "/notes/{tag}" => list(tag: Tag) -> Vec<String>;
+   |                                         ^^^ the trait `Hash` is not implemented for `Tag`
+   |
+   = note: this error originates in the derive macro `::core::hash::Hash` which comes from the expansion of the macro `quoll::api` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider annotating `Tag` with `#[derive(Hash)]`
+   |
+ 7 + #[derive(Hash)]
+ 8 | pub struct Tag(pub String);
+   |

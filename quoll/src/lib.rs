@@ -409,6 +409,49 @@
 //! }
 //! ```
 //!
+//! # Answers kept on the server
+//!
+//! `#[cache(fresh = 30s, stale = 5min, capacity = 1000)]` on a `GET` route keeps its answers on the server, with
+//! [quoll-cache](https://github.com/4thlabs/quoll/blob/main/docs/cache.md)'s rules: an answer is read at once while it
+//! is fresh, and while it is stale, which starts a run of the handler that replaces it. `stale` and `capacity` are
+//! optional: `capacity` bounds the route's keys, 10 000 by default. A duration is an integer and its unit, `ms`, `s`,
+//! `min`, `h` or `d`. The handler, the client and the OpenAPI document do not change.
+//!
+//! ```
+//! use quoll::{Bearer, Created};
+//! # use schemars::JsonSchema;
+//! # use serde::{Deserialize, Serialize};
+//! # #[derive(Serialize, Deserialize, JsonSchema)]
+//! # pub struct Note { pub id: i64, pub title: String }
+//! # #[derive(Serialize, Deserialize, JsonSchema)]
+//! # pub struct NewNote { pub title: String }
+//!
+//! quoll::api! {
+//!     pub api Api = "/api";
+//!
+//!     #[auth(Bearer)]
+//!     pub group Notes {
+//!         #[cache(fresh = 30s, stale = 5min)]
+//!         GET "/notes/{id}" => get(id: i64) -> Note;
+//!
+//!         POST "/notes" => create(note: NewNote) -> Created<Note>;
+//!     }
+//! }
+//! ```
+//!
+//! - The request is authenticated first, at each request: a credential refused never reads the cache.
+//! - The key is the credential the request carries and the route's arguments: two credentials never share an answer.
+//!   A route with no authentication shares its answers between all its callers. Each argument, and the credential of
+//!   each scheme of the route, implements `Clone`, `Eq` and `Hash`.
+//! - The readers of one key share one run of the handler, in a task of its own: the request that cancels does not stop
+//!   it. The run has the caller, the arguments, the span and the [`RequestId`] of the request that
+//!   asks it, and the deadline of its [`server::timeout`], or 60 s: past it, it answers 503.
+//! - A success, `2xx`, is kept with its status, its headers and its body. Any other answer goes to the readers of its
+//!   run and is not kept. An answer with a `Set-Cookie` goes to its own request alone, and is never kept.
+//! - A write of the group, a route of another method, forgets every kept answer of the group's cached routes once its
+//!   handler succeeds, for every caller. A write refused forgets nothing.
+//! - A `HEAD` reads the answer of its `GET`. Each router, which `Api::router` makes, has its own caches.
+//!
 //! # The types a contract names
 //!
 //! The contract names [`Created`], [`Accepted`], [`Form`], [`Text`], [`Bytes`], [`Events`], [`JsonLines`],
@@ -709,6 +752,10 @@
 #![cfg_attr(not(feature = "server"), doc = "[`server`]: crate#features")]
 #![cfg_attr(not(feature = "server"), doc = "[`server::builder()`]: crate#features")]
 #![cfg_attr(not(feature = "server"), doc = "[`test`]: crate#features")]
+#![cfg_attr(feature = "server", doc = "[`server::timeout`]: server::timeout")]
+#![cfg_attr(feature = "server", doc = "[`RequestId`]: server::RequestId")]
+#![cfg_attr(not(feature = "server"), doc = "[`server::timeout`]: crate#features")]
+#![cfg_attr(not(feature = "server"), doc = "[`RequestId`]: crate#features")]
 #![cfg_attr(feature = "client", doc = "[`quoll::client`]: crate::client")]
 #![cfg_attr(feature = "client", doc = "[`client::bearer`]: crate::client::bearer")]
 #![cfg_attr(feature = "client", doc = "[`client::key`]: crate::client::key")]
