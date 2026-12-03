@@ -11,10 +11,9 @@ use axum::extract::Request;
 use axum::response::Response;
 use http::{HeaderName, HeaderValue, Method, Uri, header};
 use tower_http::cors::{AllowHeaders, AllowOrigin, Cors};
-use tower_layer::Layer;
 use tower_service::Service;
 
-use super::layer::ResponseFuture;
+use super::skeleton::layer_and_service;
 
 /// How long a browser keeps the answer of a preflight, rather than asking again before each call.
 const MAX_AGE: Duration = Duration::from_secs(60 * 60);
@@ -236,14 +235,6 @@ impl StdError for InvalidOrigin {}
 #[derive(Debug, Clone)]
 pub struct CorsLayer(tower_http::cors::CorsLayer);
 
-impl<S> Layer<S> for CorsLayer {
-    type Service = CorsService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        CorsService(self.0.layer(RestoreOptions(inner)))
-    }
-}
-
 /// The service of [`CorsLayer`].
 #[derive(Debug, Clone)]
 pub struct CorsService<S>(Cors<RestoreOptions<S>>);
@@ -285,20 +276,18 @@ impl<S: Service<Request>> Service<Request> for RestoreOptions<S> {
     }
 }
 
-impl<S> Service<Request> for CorsService<S>
-where
-    S: Service<Request, Response = Response, Error = Infallible> + Send + 'static,
-    S::Future: Send + 'static,
-{
-    type Response = Response;
-    type Error = Infallible;
-    type Future = ResponseFuture;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-        self.0.poll_ready(cx)
+layer_and_service! {
+    CorsLayer => CorsService, ready when 0 is;
+    where {
+        S: Service<Request, Response = Response, Error = Infallible> + Send + 'static,
+        S::Future: Send + 'static,
     }
 
-    fn call(&mut self, mut request: Request) -> ResponseFuture {
+    fn layer(&self, inner) {
+        CorsService(self.0.layer(RestoreOptions(inner)))
+    }
+
+    fn call(&mut self, mut request) {
         if request.method() == Method::OPTIONS && !is_preflight(&request) {
             *request.method_mut() = Method::GET;
             request.extensions_mut().insert(ActualOptions);

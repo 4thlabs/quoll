@@ -2,7 +2,6 @@
 
 use std::convert::Infallible;
 use std::fmt;
-use std::task::{Context, Poll};
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -10,10 +9,9 @@ use axum::response::Response;
 use http::{Extensions, HeaderMap, StatusCode, Version};
 use tower_http::compression::predicate::{And, DefaultPredicate, NotForContentType, Predicate};
 use tower_http::compression::{Compression, CompressionLayer as Compressed};
-use tower_layer::Layer;
 use tower_service::Service;
 
-use super::layer::ResponseFuture;
+use super::skeleton::layer_and_service;
 use crate::__private::content_type::JSON_LINES;
 use crate::Route;
 
@@ -68,14 +66,6 @@ impl fmt::Debug for CompressionLayer {
     }
 }
 
-impl<S> Layer<S> for CompressionLayer {
-    type Service = CompressionService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        CompressionService(self.0.layer(inner))
-    }
-}
-
 /// The service of [`CompressionLayer`].
 #[derive(Clone)]
 pub struct CompressionService<S>(Compression<S, Compressible>);
@@ -86,20 +76,18 @@ impl<S> fmt::Debug for CompressionService<S> {
     }
 }
 
-impl<S> Service<Request> for CompressionService<S>
-where
-    S: Service<Request, Response = Response, Error = Infallible> + Send + 'static,
-    S::Future: Send + 'static,
-{
-    type Response = Response;
-    type Error = Infallible;
-    type Future = ResponseFuture;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-        self.0.poll_ready(cx)
+layer_and_service! {
+    CompressionLayer => CompressionService, ready when 0 is;
+    where {
+        S: Service<Request, Response = Response, Error = Infallible> + Send + 'static,
+        S::Future: Send + 'static,
     }
 
-    fn call(&mut self, request: Request) -> ResponseFuture {
+    fn layer(&self, inner) {
+        CompressionService(self.0.layer(inner))
+    }
+
+    fn call(&mut self, request) {
         let answer = self.0.call(request);
 
         Box::pin(async move { Ok(answer.await?.map(Body::new)) })

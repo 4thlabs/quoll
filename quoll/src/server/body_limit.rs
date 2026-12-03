@@ -1,15 +1,13 @@
 //! `body_limit(bytes)`: the largest body a route reads, answered 413 past it.
 
 use std::convert::Infallible;
-use std::task::{Context, Poll};
 
 use axum::extract::{DefaultBodyLimit, Request};
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use http::{HeaderMap, StatusCode, header};
-use tower_layer::Layer;
 use tower_service::Service;
 
-use super::layer::ResponseFuture;
+use super::skeleton::layer_and_service;
 use crate::Error;
 
 /// The 413 of a body larger than `limit`, the one enforced, or than a limit the router cannot name: axum's, which
@@ -50,17 +48,6 @@ pub struct BodyLimitLayer {
     limit: usize,
 }
 
-impl<S> Layer<S> for BodyLimitLayer {
-    type Service = BodyLimitService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        BodyLimitService {
-            inner,
-            limit: self.limit,
-        }
-    }
-}
-
 /// The service of [`BodyLimitLayer`].
 #[derive(Debug, Clone)]
 pub struct BodyLimitService<S> {
@@ -68,21 +55,22 @@ pub struct BodyLimitService<S> {
     limit: usize,
 }
 
-impl<S> Service<Request> for BodyLimitService<S>
-where
-    S: Service<Request, Error = Infallible> + Send + 'static,
-    S::Response: IntoResponse,
-    S::Future: Send + 'static,
-{
-    type Response = Response;
-    type Error = Infallible;
-    type Future = ResponseFuture;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-        self.inner.poll_ready(cx)
+layer_and_service! {
+    BodyLimitLayer => BodyLimitService, ready when inner is;
+    where {
+        S: Service<Request, Error = Infallible> + Send + 'static,
+        S::Response: IntoResponse,
+        S::Future: Send + 'static,
     }
 
-    fn call(&mut self, mut request: Request) -> ResponseFuture {
+    fn layer(&self, inner) {
+        BodyLimitService {
+            inner,
+            limit: self.limit,
+        }
+    }
+
+    fn call(&mut self, mut request) {
         if content_length(request.headers()).is_some_and(|length| length > self.limit as u64) {
             let response = too_large(Some(self.limit)).into_response();
 

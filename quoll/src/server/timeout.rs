@@ -1,16 +1,14 @@
 //! `timeout(duration)`: a deadline on each handler, answered 503.
 
 use std::convert::Infallible;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::extract::Request;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use http::StatusCode;
-use tower_layer::Layer;
 use tower_service::Service;
 
-use super::layer::ResponseFuture;
+use super::skeleton::layer_and_service;
 use crate::__private::server::Logged;
 use crate::Error;
 
@@ -42,17 +40,6 @@ pub struct TimeoutLayer {
     duration: Duration,
 }
 
-impl<S> Layer<S> for TimeoutLayer {
-    type Service = TimeoutService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        TimeoutService {
-            inner,
-            duration: self.duration,
-        }
-    }
-}
-
 /// The service of [`TimeoutLayer`].
 #[derive(Debug, Clone)]
 pub struct TimeoutService<S> {
@@ -60,21 +47,22 @@ pub struct TimeoutService<S> {
     duration: Duration,
 }
 
-impl<S> Service<Request> for TimeoutService<S>
-where
-    S: Service<Request, Error = Infallible> + Send + 'static,
-    S::Response: IntoResponse,
-    S::Future: Send + 'static,
-{
-    type Response = Response;
-    type Error = Infallible;
-    type Future = ResponseFuture;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-        self.inner.poll_ready(cx)
+layer_and_service! {
+    TimeoutLayer => TimeoutService, ready when inner is;
+    where {
+        S: Service<Request, Error = Infallible> + Send + 'static,
+        S::Response: IntoResponse,
+        S::Future: Send + 'static,
     }
 
-    fn call(&mut self, request: Request) -> ResponseFuture {
+    fn layer(&self, inner) {
+        TimeoutService {
+            inner,
+            duration: self.duration,
+        }
+    }
+
+    fn call(&mut self, request) {
         let duration = self.duration;
         let answer = self.inner.call(request);
 
