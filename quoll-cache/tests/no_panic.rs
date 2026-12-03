@@ -141,7 +141,7 @@ fn warm_on_a_fresh_of_zero_read_from_config_is_not_warm() {
 struct FromConfig(u64);
 
 impl Expiry<u32> for FromConfig {
-    fn policy(&self, _: &One, _: &u32) -> Policy {
+    fn policy(&self, _: &One, _: Option<&u32>) -> Policy {
         Policy::fresh(Duration::from_secs(self.0)).warm()
     }
 }
@@ -178,7 +178,7 @@ fn a_window_that_ends_at_the_end_of_the_clock_never_loads() {
 struct Warm(Duration);
 
 impl Expiry<u32> for Warm {
-    fn policy(&self, _: &One, _: &u32) -> Policy {
+    fn policy(&self, _: &One, _: Option<&u32>) -> Policy {
         Policy::fresh(self.0).warm()
     }
 }

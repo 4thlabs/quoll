@@ -684,9 +684,9 @@ fn a_cache_of_no_key_is_logged_at_warn_as_it_is_built() {
 
     assert!(
         logs.text().contains("WARN")
-            && logs
-                .text()
-                .contains("max_capacity(0): this cache keeps nothing"),
+            && logs.text().contains(
+                "max_capacity(0): this cache keeps the values of its followed keys alone"
+            ),
         "{}",
         logs.text()
     );

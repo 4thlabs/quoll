@@ -35,7 +35,7 @@ const MAX_SHARDS: usize = 16;
 pub(crate) type Loader<K, V> = Arc<dyn Fn(K) -> BoxFuture<'static, Result<V, Error>> + Send + Sync>;
 
 /// The policy of a value, chosen once it is loaded, from its key and the value.
-pub(crate) type Chooser<K, V> = Arc<dyn Fn(&K, &V) -> Policy + Send + Sync>;
+pub(crate) type Chooser<K, V> = Arc<dyn Fn(&K, Option<&V>) -> Policy + Send + Sync>;
 
 /// The keys `K`, each loaded and kept by the family's loader and chooser.
 pub(crate) struct Family<K, V> {
@@ -234,21 +234,22 @@ where
     }
 
     /// Removes the entries that `chosen` gives, under the lock, then drops what they held and spawns the workers of
-    /// the loads they had asked for, out of it.
+    /// the loads they had asked for, or of the followed keys, out of it.
     fn remove(&self, shard: usize, chosen: impl FnOnce(&Table<K, V>) -> Vec<At>) {
         let mut dropped = Vec::new();
+        let mut told = Vec::new();
         let mut spawns = Vec::new();
 
         {
             let mut table = self.inner.lock_shard(shard);
 
             for at in chosen(&table) {
-                table.remove(at, &self.inner, &mut dropped, &mut spawns);
+                table.remove(at, &self.inner, &mut dropped, &mut told, &mut spawns);
             }
         }
 
-        // What follows the changes of each key removed ends with its entry, out of the lock.
-        drop(dropped);
+        // What each key removed held, and the state its followers were told before, out of the lock.
+        drop((dropped, told));
 
         for spawn in spawns {
             spawn.spawn();
@@ -371,7 +372,7 @@ mod tests {
             Box::pin(async move { Ok(key) })
         });
         let family = Family::new(
-            Arc::new(|_: &u32, _: &u32| Policy::fresh(Duration::from_secs(60))),
+            Arc::new(|_: &u32, _: Option<&u32>| Policy::fresh(Duration::from_secs(60))),
             loader,
             128,
         );

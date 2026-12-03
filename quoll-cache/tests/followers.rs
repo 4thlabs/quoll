@@ -12,11 +12,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::task::Poll;
 use std::time::Duration;
 
-use quoll_cache::{Cache, Changes, Expiry, Policy};
+use quoll_cache::{Cache, Changes, Expiry, One, Policy};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use tokio::task::yield_now;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -103,8 +103,8 @@ impl Source {
 struct ZeroWhenAsked(Policy);
 
 impl<K> Expiry<Value, K> for ZeroWhenAsked {
-    fn policy(&self, _: &K, value: &Value) -> Policy {
-        if value.zero {
+    fn policy(&self, _: &K, value: Option<&Value>) -> Policy {
+        if value.is_some_and(|value| value.zero) {
             Policy::fresh(Duration::ZERO)
         } else {
             self.0
@@ -321,10 +321,11 @@ async fn a_value_usable_for_no_time_stays_after_its_last_follower_and_counts_tow
     );
 }
 
-// A follower of a key invalidated or evicted before its first `next`.
-// Model: rows 12 and 19, rule F.
+// A follower of a key invalidated, or past the bound, before its first `next`.
+// Model: rows 9, 12 and 19, Evictable, rule F.
 #[tokio::test(start_paused = true)]
-async fn a_follower_of_a_key_gone_before_its_first_next_ends_at_once() {
+async fn a_follower_of_a_key_invalidated_or_past_the_bound_before_its_first_next_is_told_its_value()
+{
     let source = Source::new();
     let cache = keyed(LONG, 2, &source);
 
@@ -333,21 +334,22 @@ async fn a_follower_of_a_key_gone_before_its_first_next_ends_at_once() {
     let mut invalidated = cache.changes(1);
 
     cache.invalidate(&1);
-    assert_eq!(next(&mut invalidated).await, "end", "not the value removed");
+    assert_eq!(next(&mut invalidated).await, "ok(1)", "the value reloaded");
+    assert_eq!(source.loads(), 2, "reloaded for its follower");
 
     cache.get(2).await.unwrap();
 
-    let mut evicted = cache.changes(2);
+    let mut past = cache.changes(2);
 
     cache.get(3).await.unwrap();
     cache.get(4).await.unwrap();
-    assert_eq!(next(&mut evicted).await, "end", "not the value evicted");
+    assert_eq!(next(&mut past).await, "ok(2)", "followed: not evicted");
 }
 
-// A cache of capacity zero keeps nothing, for its reads and its followers alike.
-// Model: row 19, `max_capacity(0)`.
+// A cache of capacity zero keeps a followed key's value, and nothing else.
+// Model: Kept, rows 9, 11 and 19, `max_capacity(0)`.
 #[tokio::test(start_paused = true)]
-async fn a_cache_of_capacity_zero_keeps_nothing_and_its_followers_end_at_the_first_load() {
+async fn a_cache_of_capacity_zero_keeps_the_value_of_a_followed_key_alone() {
     let source = Source::new();
     let value: Cache<Value> = Cache::builder()
         .source(&source)
@@ -356,19 +358,30 @@ async fn a_cache_of_capacity_zero_keeps_nothing_and_its_followers_end_at_the_fir
         .build(|source: Arc<Source>, _| source.load());
     let mut tab = value.changes();
 
-    assert_eq!(value.get().await.map(|value| value.version).ok(), Some(1));
-    assert_eq!(next(&mut tab).await, "end", "evicted as its load ended");
+    assert_eq!(next(&mut tab).await, "ok(1)", "loaded for its follower");
+    assert_eq!(
+        value.get().await.map(|value| value.version).ok(),
+        Some(1),
+        "kept while followed"
+    );
+    assert_eq!(source.loads(), 1);
+    drop(tab);
     source.version.store(2, SeqCst);
     assert_eq!(
         value.get().await.map(|value| value.version).ok(),
         Some(2),
-        "not kept for the read: it loads again"
+        "its last follower gone, the key was evicted"
     );
-    assert_eq!(source.loads(), 2);
+    assert_eq!(
+        value.get().await.map(|value| value.version).ok(),
+        Some(2),
+        "not kept for a read"
+    );
+    assert_eq!(source.loads(), 3);
 }
 
 // A refresh asked while a load runs keeps its key past the bound of a cache of capacity zero, until that refresh's
-// load ends: the value of the first load is not kept meanwhile, for the reads nor for the followers.
+// load ends: the value of the first load is not kept meanwhile.
 // Model: Kept, rows 6, 15 and 19, `max_capacity(0)`.
 #[tokio::test(start_paused = true)]
 async fn a_cache_of_capacity_zero_keeps_no_value_while_a_refresh_waits() {
@@ -378,7 +391,6 @@ async fn a_cache_of_capacity_zero_keeps_no_value_while_a_refresh_waits() {
         .max_capacity(0)
         .expire_after(LONG)
         .build(|source: Arc<Source>, _| source.load());
-    let mut tab = value.changes();
     let first = tokio::spawn({
         let value = value.clone();
 
@@ -400,10 +412,11 @@ async fn a_cache_of_capacity_zero_keeps_no_value_while_a_refresh_waits() {
     assert_eq!(source.loads(), 2, "the read joined the refresh's load");
     assert_eq!(refreshed.await.map(|value| value.version).ok(), Some(2));
     assert_eq!(
-        next(&mut tab).await,
-        "end",
-        "told no value, and ended as its key was evicted"
+        value.get().await.map(|value| value.version).ok(),
+        Some(2),
+        "evicted as the refresh's load ended"
     );
+    assert_eq!(source.loads(), 3);
 }
 
 // A follower that waits while its key's worker panics at each step: on a runtime without timers, the worker panics as
@@ -561,18 +574,26 @@ fn a_followed_key_whose_runtime_stopped_is_warm_again_at_its_followers_next_call
     });
 }
 
-// An entry that a follower made and left empty.
-// Model: row 11, holds 6.
+// An entry that a follower made, whose load failed, left with no value.
+// Model: rows 11 and 17, holds 6.
 #[tokio::test(start_paused = true)]
-async fn a_follower_that_leaves_a_key_with_nothing_removes_its_entry() {
+async fn a_follower_that_leaves_a_key_with_no_value_removes_its_entry() {
     let source = Source::new();
     let cache = keyed(LONG, 2, &source);
 
     cache.get(1).await.unwrap();
-    drop(cache.changes(9));
+    source.fail.store(true, SeqCst);
+
+    let mut tab = cache.changes(9);
+
+    assert_eq!(next(&mut tab).await, "failed");
+    drop(tab);
+    // The key's worker wakes, has nothing left to do, and removes the entry: a failure alone holds no key.
+    yield_now().await;
+    source.fail.store(false, SeqCst);
     cache.get(2).await.unwrap();
     cache.get(1).await.unwrap();
-    assert_eq!(source.loads(), 2, "key 9 left no entry to evict key 1 for");
+    assert_eq!(source.loads(), 3, "key 9 left no entry to evict key 1 for");
 }
 
 // A failure that came and went while the follower did not wait.
@@ -619,65 +640,204 @@ async fn a_follower_made_during_a_load_starts_from_the_value_kept() {
     assert_eq!(next(&mut tab).await, "ok(2)");
 }
 
-// A follower made before any value, then a read.
-// Model: Warm, rows 9 and 15.
+// A follower made before any value.
+// Model: Warm, Reload time, rows 9 and 15.
 #[tokio::test(start_paused = true)]
-async fn a_follower_made_before_any_value_is_told_the_first_and_keeps_it_warm() {
+async fn a_follower_made_before_any_value_loads_it_and_keeps_it_warm() {
     let source = Source::new();
     let value = cached(Policy::fresh(10 * SECOND).stale(Duration::MAX), &source);
     let mut tab = value.changes();
 
-    assert_eq!(next(&mut tab).await, "nothing", "no value, no load");
-    value.get().await.unwrap();
-    assert_eq!(next(&mut tab).await, "ok(1)");
+    assert_eq!(next(&mut tab).await, "ok(1)", "loaded with no read");
     source.version.store(2, SeqCst);
     assert_eq!(next(&mut tab).await, "ok(2)", "reloaded at 9 s");
 }
 
-// A followed key evicted, invalidated, or its cache dropped.
-// Model: rows 12, 13 and 19.
+// A followed key past the bound, invalidated, then its cache dropped.
+// Model: Evictable, rows 9, 12, 13 and 19, holds 7.
 #[tokio::test(start_paused = true)]
-async fn a_followed_key_evicted_invalidated_or_dropped_ends_its_followers() {
+async fn a_followed_key_stays_past_the_bound_and_through_an_invalidation_until_its_cache_is_dropped()
+ {
     let source = Source::new();
     let cache = keyed(LONG, 2, &source);
 
     cache.get(1).await.unwrap();
 
-    let (mut evicted, mut invalidated) = (cache.changes(1), cache.changes(2));
+    let (mut one, mut two) = (cache.changes(1), cache.changes(2));
 
-    cache.get(2).await.unwrap();
-    assert_eq!(next(&mut evicted).await, "ok(1)");
+    assert_eq!(next(&mut one).await, "ok(1)");
+    assert_eq!(next(&mut two).await, "ok(2)", "loaded for its follower");
     cache.get(3).await.unwrap();
+    cache.get(4).await.unwrap();
+    assert_eq!(source.loads(), 4);
+    cache.get(1).await.unwrap();
+    cache.get(2).await.unwrap();
     assert_eq!(
-        next(&mut evicted).await,
-        "end",
-        "evicted: key 1 was read least recently"
+        source.loads(),
+        4,
+        "keys 1 and 2 stay past the bound: followed"
     );
-    assert_eq!(next(&mut invalidated).await, "ok(2)");
+    cache.get(3).await.unwrap();
+    assert_eq!(source.loads(), 5, "key 3 was evicted for key 4");
+
     cache.invalidate(&2);
-    assert_eq!(next(&mut invalidated).await, "end");
+    cache.get(2).await.unwrap();
+    assert_eq!(source.loads(), 6, "the read joined its reload");
 
-    let mut dropped = cache.changes(3);
-
-    assert_eq!(next(&mut dropped).await, "ok(3)");
     drop(cache);
-    assert_eq!(next(&mut dropped).await, "end");
+    assert_eq!(next(&mut one).await, "end");
+    assert_eq!(next(&mut two).await, "end");
 }
 
-// A load that fails with no value kept tells nothing.
-// Model: row 17.
+/// A card of an app: fresh for 30 minutes, stale for ever, warm while followed.
+const CARD: Policy = Policy::fresh(Duration::from_secs(1800)).stale(Duration::MAX);
+/// An informer: warm, reloaded at each event.
+const INFORMER: Policy = Policy::fresh(Duration::from_secs(600))
+    .stale(Duration::MAX)
+    .warm();
+
+// Study e1 of #180: a card whose first load fails, then the service comes back.
+// Model: Wait, Reload time, rows 9 and 17, rule F.
 #[tokio::test(start_paused = true)]
-async fn a_failure_with_no_value_kept_tells_nothing() {
+async fn a_followed_key_whose_first_load_fails_is_told_the_failure_then_the_value_once_back() {
     let source = Source::new();
-    let value = cached(LONG, &source);
-    let mut tab = value.changes();
+    let cards = keyed(CARD, 1000, &source);
 
     source.fail.store(true, SeqCst);
-    assert!(value.get().await.is_err());
-    assert_eq!(next(&mut tab).await, "nothing");
+    assert!(cards.get(1).await.is_err(), "the page's read");
+
+    let mut stream = cards.changes(1);
+
+    assert_eq!(next(&mut stream).await, "failed", "at open");
     source.fail.store(false, SeqCst);
-    value.get().await.unwrap();
+    assert_eq!(next(&mut stream).await, "ok(1)", "retried with no read");
+    assert_eq!(source.loads(), 3);
+}
+
+// Study e2 of #180: a followed card past the bound of two other reads.
+// Model: Evictable, rows 6, 15 and 19, holds 7.
+#[tokio::test(start_paused = true)]
+async fn a_followed_key_past_the_bound_stays_and_is_told_its_reloads() {
+    let source = Source::new();
+    let cards: Cache<Value, u32> = Cache::builder()
+        .source(&source)
+        .max_capacity(2)
+        .expire_after(CARD)
+        .build(|source: Arc<Source>, _| source.load());
+
+    cards.get(1).await.unwrap();
+
+    let mut stream = cards.changes(1);
+
+    assert_eq!(next(&mut stream).await, "ok(1)");
+    cards.get(2).await.unwrap();
+    cards.get(3).await.unwrap();
+    source.version.store(2, SeqCst);
+    drop(cards.refresh(1));
+    assert_eq!(next(&mut stream).await, "ok(2)", "not evicted");
+    cards.get(1).await.unwrap();
+    assert_eq!(source.loads(), 4, "key 1 kept its value");
+}
+
+// Study e3 of #180: a warm informer failing at open, whose refreshes fail.
+// Model: rows 6, 9, 16 and 17, rule F.
+#[tokio::test(start_paused = true)]
+async fn a_warm_key_failing_from_the_start_is_told_its_failure_once_then_its_first_success() {
+    let source = Source::new();
+    let apps = cached(INFORMER, &source);
+
+    source.fail.store(true, SeqCst);
+    assert!(apps.get().await.is_err());
+
+    let mut follower = apps.changes();
+
+    assert_eq!(next(&mut follower).await, "failed", "at open");
+
+    for _ in 0..3 {
+        assert!(apps.refresh().await.is_err());
+    }
+
+    assert_eq!(next(&mut follower).await, "nothing", "one failure per row");
+    source.fail.store(false, SeqCst);
+    apps.refresh().await.unwrap();
+    assert_eq!(next(&mut follower).await, "ok(1)", "the first success");
+}
+
+// Study e4 of #180: a key followed and never read.
+// Model: row 9.
+#[tokio::test(start_paused = true)]
+async fn a_key_followed_and_never_read_loads_for_its_follower() {
+    let source = Source::new();
+    let cards = keyed(CARD, 1000, &source);
+    let mut stream = cards.changes(7);
+
+    assert_eq!(next(&mut stream).await, "ok(7)");
+    assert_eq!(source.loads(), 1);
+}
+
+// A followed key that keeps failing with no value: 2 s, 4 s, 8 s, then `fresh`, after each failed load of a second.
+// Model: Wait, Reload time, rows 9 and 17.
+#[tokio::test(start_paused = true)]
+async fn a_followed_key_failing_with_no_value_is_retried_at_its_doubling_wait_up_to_fresh() {
+    let source = Source::new();
+    let value = cached(Policy::fresh(10 * SECOND).stale(Duration::MAX), &source);
+    let start = Instant::now();
+
+    source.fail.store(true, SeqCst);
+
+    let mut tab = value.changes();
+    let mut starts = Vec::new();
+
+    for n in 1..=6 {
+        timeout(60 * SECOND, source.started(n))
+            .await
+            .expect("retried within a minute");
+        starts.push(start.elapsed().as_secs());
+    }
+
+    assert_eq!(starts, [0, 3, 8, 17, 28, 39]);
+    assert_eq!(next(&mut tab).await, "failed");
+    source.fail.store(false, SeqCst);
+    assert_eq!(next(&mut tab).await, "ok(1)", "told the first success");
+}
+
+/// A policy that needs a value: it panics with none.
+struct NeedsValue;
+
+impl Expiry<Value> for NeedsValue {
+    fn policy(&self, _: &One, value: Option<&Value>) -> Policy {
+        assert!(value.is_some(), "the expiry needs a value");
+        LONG
+    }
+}
+
+// An `Expiry` that panics when it is asked with no value.
+// Model: rows 9 and 17, holds 4, an `Expiry` that panics.
+#[tokio::test(start_paused = true)]
+async fn an_expiry_that_panics_with_no_value_makes_the_failure_a_panic_and_the_key_still_retries() {
+    let source = Source::new();
+    let value: Cache<Value> = Cache::builder()
+        .source(&source)
+        .expire_after(NeedsValue)
+        .build(|source: Arc<Source>, _| source.load());
+
+    source.fail.store(true, SeqCst);
+    assert!(value.get().await.unwrap_err().is_panic());
+
+    let mut tab = value.changes();
+    let told = timeout(30 * SECOND, tab.next()).await.unwrap().unwrap();
+
+    assert!(told.unwrap_err().is_panic(), "the follower's own load");
+    source.fail.store(false, SeqCst);
+
+    let asked = Instant::now();
+
     assert_eq!(next(&mut tab).await, "ok(1)");
+    assert_eq!(
+        asked.elapsed(),
+        3 * SECOND,
+        "2 s after the failure, as with no `expire_after`, then its load"
+    );
 }
 
 // Each follower compares each value it is told with the one it gave last: 3 values that differ and 3 that do not.

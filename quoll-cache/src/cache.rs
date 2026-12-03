@@ -52,9 +52,10 @@ use crate::{Changes, Error, Refresh};
 /// goes to sleep, and the read itself still returns. tokio gives no way to check it beforehand.
 ///
 /// A cache holds 10 000 keys at most, or the bound of [`max_capacity`](crate::CacheBuilder::max_capacity), but for the
-/// keys whose load runs or is about to start, the keys whose load still runs after an invalidation, and the key just
-/// made. A new key past the bound, and the end of each load past it, evict the key least recently read of its shard,
-/// with its value and its warm reloads: a cache has one shard per 64 keys of its bound, 16 at most.
+/// keys whose load runs or is about to start, the keys whose load still runs after an invalidation, the followed keys,
+/// and the key just made. A new key past the bound, the end of each load past it, and a key's last follower dropped
+/// past it, evict the key least recently read of its shard, with its value and its warm reloads: a cache has one shard
+/// per 64 keys of its bound, 16 at most.
 ///
 /// [The model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model) gives the state of a key, and the
 /// row of each call and each event.
@@ -174,11 +175,12 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
         self.family.refresh_after((), window);
     }
 
-    /// Follows the value: its state first, the value kept or the failure of the last load after it, then each value
-    /// a load keeps that differs from the one before it, each first failure of a row, and the first success after it.
+    /// Follows the value: its state first, the value kept or the failure of the last load, then each value a load
+    /// keeps that differs from the one before it, each first failure of a row, and the first success after it.
     ///
-    /// While the [`Changes`] lives, the value is reloaded as a [warm](crate::Policy::warm) one is. Rows 9 to 11 and
-    /// rule F of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
+    /// While the [`Changes`] lives, the value is reloaded as a [warm](crate::Policy::warm) one is. With no value, it
+    /// loads at once, and after a failure at the end of its wait. Rows 9 to 11 and rule F of
+    /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
     #[must_use]
     pub fn changes(&self) -> Changes<V>
     where
@@ -189,7 +191,8 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
 
     /// Drops the value and its warm reloads: the next read waits for a new load. A load running now still answers its
     /// readers, and keeps nothing. A refresh queued after that load still loads once it ends, and keeps its value. Any
-    /// load the value needs afterwards also starts once it ends: a key has one load at a time. Rows 12 and 18 of
+    /// load the value needs afterwards also starts once it ends: a key has one load at a time. A followed value keeps
+    /// its [`Changes`], and reloads at once. Rows 12 and 18 of
     /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
     pub fn invalidate(&self) {
         self.family.invalidate_all();
@@ -273,15 +276,15 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
         self.family.refresh_after(key, window);
     }
 
-    /// Follows the value of `key`: its state first, the value kept or the failure of the last load after it, then each
-    /// value a load keeps that differs from the one before it, each first failure of a row, and the first success
-    /// after it.
+    /// Follows the value of `key`: its state first, the value kept or the failure of the last load, then each value a
+    /// load keeps that differs from the one before it, each first failure of a row, and the first success after it.
     ///
-    /// While one of its [`Changes`] lives, the key is reloaded as a [warm](crate::Policy::warm) one is. Rows 9 to 11
-    /// and rule F of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
+    /// While one of its [`Changes`] lives, the key is reloaded as a [warm](crate::Policy::warm) one is. With no value,
+    /// it loads at once, and after a failure at the end of its wait. Rows 9 to 11 and rule F of
+    /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
     ///
-    /// A key with no entry yet gets one, which counts toward [`max_capacity`](crate::CacheBuilder::max_capacity) as a
-    /// read key does: many keys that are never read evict the values that are.
+    /// A followed key is never evicted: it stays past [`max_capacity`](crate::CacheBuilder::max_capacity) until its
+    /// last `Changes` is dropped. The memory of a cache grows with the keys it follows, which the app bounds.
     #[must_use]
     pub fn changes(&self, key: K) -> Changes<V>
     where
@@ -292,8 +295,9 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
 
     /// Drops the value of `key` and its warm reloads: its next read waits for a new load. A load of it running now
     /// still answers its readers, and keeps nothing. A refresh queued after that load still loads once it ends, and
-    /// keeps its value. Any load the key needs afterwards also starts once it ends: a key has one load at a time. Rows
-    /// 12 and 18 of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
+    /// keeps its value. Any load the key needs afterwards also starts once it ends: a key has one load at a time. A
+    /// followed key keeps its [`Changes`], and reloads at once. Rows 12 and 18 of
+    /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
     pub fn invalidate(&self, key: &K) {
         self.family.invalidate(key);
     }

@@ -3,7 +3,6 @@
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 
@@ -35,7 +34,7 @@ impl Cache<()> {
     pub fn builder() -> CacheBuilder<(), Policy, NoTags> {
         CacheBuilder {
             capacity: CAPACITY,
-            expiry: Arc::new(Policy::fresh(Duration::MAX)),
+            expiry: Arc::new(Policy::FOREVER),
             source: (),
             tags: NoTags,
         }
@@ -67,8 +66,9 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
     }
 
     /// Each cache holds `keys` keys at most, but for the keys whose load runs or is about to start, the keys whose
-    /// load still runs after an invalidation, and the key just made. A new key past the bound, and the end of each load
-    /// past it, evict the keys least recently read of their shard, with their values and their warm reloads (row 19 of
+    /// load still runs after an invalidation, the followed keys, and the key just made. A new key past the bound, the
+    /// end of each load past it, and a key's last follower dropped past it, evict the keys least recently read of their
+    /// shard, with their values and their warm reloads (row 19 of
     /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model)). The bound counts keys, not
     /// bytes. With fewer keys in a shard's part than the loads of that shard that run at once, a key whose load ends is
     /// evicted at once, even one read more recently: with `max_capacity(1)` and a long load of one key running, each
@@ -82,10 +82,9 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
     /// ([Capacity](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#capacity)). The fix of this is
     /// [#176](https://github.com/4thlabs/quoll/issues/176).
     ///
-    /// Zero keeps no value: a load answers its readers alone, and each key is evicted as its last load ends. Its
-    /// followers are told no value, and end then. A key that is only followed never loads: its followers wait until
-    /// another key is made or a load ends, which evicts it. Each [`build`](CacheBuilder::build) of such a cache logs it
-    /// at `WARN`.
+    /// Zero keeps the values of the followed keys alone: the bound counts the keys that nobody follows. Any other load
+    /// answers its readers alone, and its key is evicted as that load ends. Each [`build`](CacheBuilder::build) of such
+    /// a cache logs it at `WARN`.
     #[must_use]
     pub fn max_capacity(&self, keys: usize) -> Self {
         let capacity = keys;
@@ -137,7 +136,9 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
 
         // The bound evicts each key as its load ends.
         if self.capacity == 0 {
-            tracing::warn!("max_capacity(0): this cache keeps nothing");
+            tracing::warn!(
+                "max_capacity(0): this cache keeps the values of its followed keys alone"
+            );
         }
         let cache = Cache {
             family: Family::new(chooser, loader, self.capacity),
