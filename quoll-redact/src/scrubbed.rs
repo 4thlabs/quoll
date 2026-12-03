@@ -41,10 +41,11 @@ use crate::text::scrubbed_bytes;
 /// `x-goog-signature`. `key`, `auth` and `sig`, which also name fields that are no secret, `key=user:42`, are masked
 /// only in a query or a fragment. A member of a JSON line whose value is not a string, `"token":12345`, is kept.
 ///
-/// A name is read over letters, digits and `_ - . [ ]`, with blanks before its `=` or `:`, and not after `::`, which
-/// writes a path. It is sensitive when it is listed, or when its last part after a `.` or a `[` is, the indices of an
-/// array aside: `db.password=REDACTED`, `?user[password][0]=REDACTED`, `password = "REDACTED"`. [`with_keys`](Scrubbed::with_keys) adds the app's own, from its config as well, kept once
-/// and shared by each writer [`to`](Scrubbed::to) makes:
+/// A name is parts of letters, digits, `_` and `-`, joined by `.` or `::` or in `[...]`, with blanks before its `=` or
+/// `:`. It is sensitive when it is listed, or when its last part is, the indices of an array aside:
+/// `db.password=REDACTED`, `?user[password][0]=REDACTED`, `password = "REDACTED"`.
+/// [`with_keys`](Scrubbed::with_keys) adds the app's own, from its config as well, kept once and shared by each writer
+/// [`to`](Scrubbed::to) makes:
 ///
 /// ```
 /// # use std::io::Write;
@@ -61,34 +62,43 @@ use crate::text::scrubbed_bytes;
 /// Every other pair of a query stays, so that a log still says what was asked.
 ///
 /// After an `authorization` or a `proxy-authorization` name, a scheme of IANA's registry stays with its blanks, such as
-/// `Basic`, `Bearer`, `Digest` or `Negotiate`, and the credential after it is masked: `authorization: Basic REDACTED`. Any
-/// other word is the credential: `authorization: permission denied` shows as `authorization: REDACTED denied`.
+/// `Basic`, `Bearer`, `Digest` or `Negotiate`, and the credential after it is masked: `authorization: Basic REDACTED`.
+/// Any other word is masked with the credential: `authorization: permission denied` shows as `authorization: REDACTED`.
+/// Parameters that are not quoted, as `Digest` writes them, are masked up to the end of their field:
+/// `authorization: Digest REDACTED`. A cookie that is not quoted is masked whole: `cookie: REDACTED`.
 ///
 /// `Bearer`, written so, masks the word after it, but a `name=value`: `Bearer token expired` shows as
 /// `Bearer REDACTED expired`. A `bearer` written in another case is a token after an `authorization` name, or when it
 /// looks like one: a digit, a sign of RFC 6750's `b64token`, or 16 characters or more. So `bearer token expired` and
 /// `realm="api"` stay.
 ///
-/// A value in quotes is masked whole, up to its closing quote, its blanks and its escapes with it:
+/// The scan reads the strings of a line first, at each level of escaping, so that a JSON line in a JSON string is read
+/// as one. A value in quotes is masked whole, up to its own closing quote, its blanks and its escapes with it:
 /// `password: "REDACTED"`, `{"password":"REDACTED"}` for `{"password":"ab\"cd"}`, and `password='REDACTED'` for
-/// `password='ab\'cd'`. A quote followed by a blank, or that closes the string the name is in, opens no value:
-/// `detail="expected password: " user=ana` and `Foo { hint: "password:", user: "ana" }` stay. Any other value ends at a quote, a backslash, a
-/// space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the scan never eats what follows it.
+/// `password='ab\'cd'`. A quote that closes the string the name is in opens no value:
+/// `detail="expected password: " user=ana` and `Foo { hint: "password:", user: "ana" }` stay. Any other value ends at
+/// a quote, a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the scan never eats what
+/// follows it.
 ///
-/// So the scan masks some text that is no secret: prose with a blank before its `:`, `invalid token : expired` as
-/// `invalid token : REDACTED`, a field whose last part is listed, `?filter[key]=REDACTED`, and the attributes of a
-/// quoted `set-cookie`.
+/// So the scan masks some text that is no secret:
+///
+/// - prose with a blank before its `:`: `invalid token : expired` as `invalid token : REDACTED`;
+/// - a field whose last part is listed, `?filter[key]=REDACTED`, and a tracing target whose last part is listed, which
+///   masks the first word of the message: `oauth2::token: REDACTED the token`;
+/// - a word in quotes before a `:`: `expected "token": got nothing` as `expected "token": REDACTED nothing`;
+/// - after a name, an apostrophe that opens no value: `password: 'til tomorrow, status=500` as `password: 'REDACTED`;
+/// - the fields after parameters that are not quoted, in the same string: `authorization: Digest a="b" status=500` as
+///   `authorization: Digest REDACTED`;
+/// - the attributes of a quoted `set-cookie`.
 ///
 /// # Limits
 ///
 /// In these cases, part of a secret reaches the log:
 ///
 /// - A value that is not quoted shows its part after a byte that ends it: `password=ab,cd` as `password=REDACTED,cd`.
-/// - A cookie that is not quoted shows its pairs after the first: `cookie: a=1; session=xyz` as
-///   `cookie: REDACTED; session=xyz`.
-/// - A `Digest` header that is not quoted shows its parameters after its first word:
-///   `authorization: Digest username="ana", response="…"` as `authorization: Digest REDACTED"ana", response="…"`.
-/// - A quoted value outside a JSON member that begins with a blank is not masked: `password: " hunter2"` stays.
+/// - A value that begins with a blank, after a quote that closes the string its name is in, is not masked:
+///   `detail=say "hi token=" a b" status=1` stays.
+/// - A member of a JSON line whose value is a number is kept: `"token":12345`.
 ///
 /// The app keeps the headers it logs out of these cases when it marks them sensitive, so that their `Debug` shows
 /// `Sensitive`.

@@ -676,30 +676,40 @@ tracing_subscriber::fmt()
   `passwd`, `password`, `proxy-authorization`, `pwd`, `refresh_token`, `secret`, `set-cookie`, `sig`, `signature`,
   `token`, `x-amz-credential`, `x-amz-security-token`, `x-amz-signature`, `x-api-key`, `x-goog-credential` and
   `x-goog-signature`.
-- A name is read over letters, digits and `_ - . [ ]`, with blanks before its `=` or `:`. It is sensitive when it is
-  listed, or when its last part after a `.` or a `[` is, the indices of an array aside: `db.password=REDACTED`,
-  `?user[password][0]=REDACTED`, and `password = "REDACTED"` as TOML writes it. A name after `::` writes a path, as a
-  tracing target does, and is no field. The app's own keys may be compound too: `user.pin`, `filter[token]`.
+- A name is parts of letters, digits, `_` and `-`, joined by `.` or `::` or in `[...]`, with blanks before its `=` or
+  `:`. It is sensitive when it is listed, or when its last part is, the indices of an array aside:
+  `db.password=REDACTED`, `?user[password][0]=REDACTED`, and `password = "REDACTED"` as TOML writes it. The app's own
+  keys may be compound too: `user.pin`, `filter[token]`.
 - `key`, `auth` and `sig` also name fields that are no secret, such as `key=user:42`. They are masked only in a query
   or a fragment. A member of a JSON line whose value is not a string, `"token":12345`, is kept.
 - After an `authorization` or a `proxy-authorization` name, a scheme of IANA's registry stays with its blanks, such as
-  `Basic`, `Bearer`, `Digest` or `Negotiate`, and the credential after it is masked: `authorization: Basic REDACTED`. Any
-  other word is the credential: `authorization: permission denied` shows as `authorization: REDACTED denied`.
+  `Basic`, `Bearer`, `Digest` or `Negotiate`, and the credential after it is masked: `authorization: Basic REDACTED`.
+  Any other word is masked with the credential: `authorization: permission denied` shows as `authorization: REDACTED`.
+  Parameters that are not quoted, as `Digest` writes them, are masked up to the end of their field:
+  `authorization: Digest REDACTED`. A cookie that is not quoted is masked whole: `cookie: REDACTED`.
 - A `Bearer` token shows as `Bearer REDACTED`. `Bearer`, written so, masks the word after it, but a `name=value`:
   `Bearer token expired` shows as `Bearer REDACTED expired`. Written in another case, the token is masked after an
   `authorization` name, as in `"authorization":"bearer …"`. Elsewhere it is masked when it looks like one: it holds a
   digit or one of `-._~+/=`, or is 16 characters long or more. So `bearer token expired`, `realm="api"` and
   `bearer status=500` stay as they are.
-- A value in quotes is masked whole, up to its closing quote, its blanks and its escapes with it:
+- The writer reads the strings of a line first, at each level of escaping, so that a JSON line in a JSON string is
+  read as one. A value in quotes is masked whole, up to its own closing quote, its blanks and its escapes with it:
   `password: "correct horse battery staple"` shows as `password: "REDACTED"`, `{"password":"ab\"cd"}` as
-  `{"password":"REDACTED"}`, and `password='ab\'cd'` as `password='REDACTED'`. A quote followed by a blank, or that
-  closes the string the name is in, opens no value: `detail="expected password: " user=ana` and
-  `Foo { hint: "password:", user: "ana" }` stay as they are.
+  `{"password":"REDACTED"}`, and `password='ab\'cd'` as `password='REDACTED'`. A quote that closes the string the
+  name is in opens no value: `detail="expected password: " user=ana` and `Foo { hint: "password:", user: "ana" }` stay
+  as they are.
 - Any other value ends at a quote, a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that
   the writer never eats the field after it.
-- So the writer masks some text that is no secret: prose with a blank before its `:`, `invalid token : expired` as
-  `invalid token : REDACTED`, a field whose last part is listed, `?filter[key]=REDACTED`, and the attributes of a
-  quoted `set-cookie`.
+- So the writer masks some text that is no secret:
+  - prose with a blank before its `:`: `invalid token : expired` shows as `invalid token : REDACTED`;
+  - a field whose last part is listed, `?filter[key]=REDACTED`, and a tracing target whose last part is listed, which
+    masks the first word of the message: `oauth2::token: REDACTED the token`;
+  - a word in quotes before a `:`: `expected "token": got nothing` shows as `expected "token": REDACTED nothing`;
+  - after a name, an apostrophe that opens no value: `password: 'til tomorrow, status=500` shows as
+    `password: 'REDACTED`;
+  - the fields after parameters that are not quoted, in the same string: `authorization: Digest a="b" status=500`
+    shows as `authorization: Digest REDACTED`;
+  - the attributes of a quoted `set-cookie`.
 - After a port, an `@` in the path reads as the end of a password: `http://localhost:3000/@ana` shows as
   `http://REDACTED:REDACTED@ana`. An `@` in the query, `?email=ana@x.example`, ends no password.
 
@@ -709,11 +719,9 @@ In these cases, part of a secret reaches the log.
 
 - A value that is not quoted shows its part after a byte that ends it: `password=ab,cd` shows as
   `password=REDACTED,cd`.
-- A cookie that is not quoted shows its pairs after the first: `cookie: a=1; session=xyz` shows as
-  `cookie: REDACTED; session=xyz`.
-- A `Digest` header that is not quoted shows its parameters after its first word:
-  `authorization: Digest username="ana", response="…"` shows as `authorization: Digest REDACTED"ana", response="…"`.
-- A quoted value outside a JSON member that begins with a blank is not masked: `password: " hunter2"` stays as it is.
+- A value that begins with a blank, after a quote that closes the string its name is in, is not masked:
+  `detail=say "hi token=" a b" status=1` stays as it is.
+- A member of a JSON line whose value is a number is kept: `"token":12345`.
 
 The app keeps the headers it logs out of these cases when it marks them sensitive with `HeaderValue::set_sensitive`,
 so that their `Debug` shows `Sensitive`. quoll's client marks the ones it adds.
