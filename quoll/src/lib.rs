@@ -731,6 +731,8 @@ pub mod openapi;
 #[cfg(any(feature = "client", feature = "server"))]
 mod order;
 mod problem;
+#[cfg(any(feature = "client", feature = "server"))]
+mod request_id;
 mod response;
 mod route;
 #[cfg(feature = "server")]

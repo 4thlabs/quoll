@@ -8,18 +8,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures_util::future::{Either, select};
+use http::HeaderValue;
 use http::header::USER_AGENT;
-use http::{HeaderName, HeaderValue};
 use reqwest::{Request, Response};
 use reqwest_middleware::Middleware;
 use tokio::time::Instant;
-use uuid::Uuid;
 
 use super::{Failure, Helper, Rank, helper, own_route};
 use crate::Route;
-
-/// The header of [`request_id`].
-const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+use crate::request_id::{X_REQUEST_ID, made};
 
 /// Calls `change` on each request of a contract to its api's own origin, before it leaves.
 ///
@@ -96,8 +93,9 @@ pub fn user_agent(name: impl Into<String>) -> impl Middleware {
     })
 }
 
-/// Sends `X-Request-Id` with a new random UUID on each request that has none, a request of a contract or not, so that
-/// the logs of the client and of the server tell the call by one id.
+/// Sends `X-Request-Id` with a new UUID v4 on each request that has none, a request of a contract or not, so that the
+/// logs of the client and of the server tell the call by one id. The id is made as the server makes one: nothing at a
+/// request can fail to make it.
 ///
 /// The middleware after it see the request with its id: before [`retry`](super::retry), where a
 /// [`Builder`](super::Builder) puts it, it gives every attempt of a call the same id, and after it, each attempt its
@@ -114,11 +112,7 @@ pub fn user_agent(name: impl Into<String>) -> impl Middleware {
 pub fn request_id() -> impl Middleware {
     helper(Rank::RequestId, |mut request, extensions, next| {
         if !request.headers().contains_key(X_REQUEST_ID) {
-            let mut buffer = Uuid::encode_buffer();
-            let id = Uuid::new_v4().hyphenated().encode_lower(&mut buffer);
-            let value = HeaderValue::from_str(id).expect("a UUID is a header's value");
-
-            request.headers_mut().insert(X_REQUEST_ID, value);
+            request.headers_mut().insert(X_REQUEST_ID, made());
         }
 
         next.run(request, extensions)

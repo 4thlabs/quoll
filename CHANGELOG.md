@@ -26,6 +26,8 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.13.0" }
 
 - **`quoll-cache` hits under threads**: the keys are split into shards, one per 64 keys of capacity and 16 at most; a
   new key evicts the least recently read of its shard, row 19 ([#165](https://github.com/4thlabs/quoll/issues/165)).
+- **`client::request_id()`**: its id is made as the server's, which cannot fail, and `uuid` leaves quoll's
+  dependencies ([#173](https://github.com/4thlabs/quoll/issues/173)).
 
 ## [0.13.0] - 2026-12-03
 
