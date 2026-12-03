@@ -18,8 +18,8 @@
 //! answer that sets a cookie is kept for no time too, and goes to its own request alone: the other readers of that
 //! load each run their own handler.
 //!
-//! A write of the group forgets the group's answers once it succeeds, or once it is dropped before it ends: a write cut
-//! after its change, by a client that hangs up or by `server::timeout`, forgets them too.
+//! A write of the group forgets the group's answers as it ends, unless it was refused with a 4xx: a write that fails
+//! with a 5xx, or is cut after its change by a client that hangs up or by `server::timeout`, forgets them too.
 
 use std::fmt;
 use std::sync::Arc;
@@ -143,13 +143,9 @@ impl Detached {
     {
         let Self { span, id, bound } = self.clone();
         // Bounded from its own start: the timer is made as the worker first polls it.
-        let bounded = async move {
-            let run = std::panic::AssertUnwindSafe(answer).catch_unwind();
-            let mut response = match tokio::time::timeout(bound, run).await {
-                Ok(Ok(answer)) => {
-                    answer.unwrap_or_else(|error| challenged::<C>(error.into_response()))
-                }
-                Ok(Err(_)) => Error::internal("the route's handler panicked").into_response(),
+        let run = async move {
+            let response = match tokio::time::timeout(bound, answer).await {
+                Ok(answer) => answer.unwrap_or_else(|error| challenged::<C>(error.into_response())),
                 Err(_) => {
                     let detail = format!("the server took longer than {bound:?} to answer");
 
@@ -157,22 +153,19 @@ impl Detached {
                 }
             };
 
-            // The run's failure, logged once, here, in its span: each reader's `server::trace` logs its answer at INFO.
-            if response.status().is_server_error()
-                && response.extensions().get::<Logged>().is_none()
-            {
-                tracing::error!(
-                    status = response.status().as_u16(),
-                    "a cached route's run failed"
-                );
-                response.extensions_mut().insert(Logged);
-            }
-
-            response
+            read(logged(response)).await
         };
 
         RequestId::scope(id, async move {
-            let answer = read(bounded.await).await;
+            // A panic of the handler, or of the load around it, is a 500 of the server's own, which `Error` logs here.
+            let answer = match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+                Ok(answer) => answer,
+                Err(_) => {
+                    let panicked = Error::internal("a cached route's load panicked");
+
+                    read(panicked.into_response()).await
+                }
+            };
 
             // A cookie is the asking request's own, whatever the status: no other reader gets it.
             if answer.0.headers.contains_key(header::SET_COOKIE) {
@@ -300,9 +293,9 @@ impl<K: Key> Forget for RouteCache<K> {
     }
 }
 
-/// The call of a write of a group with cached routes, which forgets `caches` once it succeeds, or once it is dropped
-/// before it ends: the change may be made then, and forgetting too much only costs a reload. A write refused, with a
-/// 4xx or a 5xx, forgets nothing.
+/// The call of a write of a group with cached routes, which forgets `caches` as it ends, unless it was refused with a
+/// 4xx: a write that succeeds, fails with a 5xx or is dropped before it ends may have made its change, and forgetting
+/// too much only costs a reload.
 pub async fn write<T>(caches: &[&dyn Forget], call: impl Future<Output = Result<T>>) -> Result<T> {
     let mut forgets = Forgets {
         caches,
@@ -310,11 +303,17 @@ pub async fn write<T>(caches: &[&dyn Forget], call: impl Future<Output = Result<
     };
     let result = call.await;
 
-    forgets.armed = result.is_ok();
+    let refused = result
+        .as_ref()
+        .err()
+        .and_then(Error::status)
+        .is_some_and(|status| status.is_client_error());
+
+    forgets.armed = !refused;
     result
 }
 
-/// Forgets its caches as it is dropped, unless the write was refused.
+/// Forgets its caches as it is dropped, unless the write was refused with a 4xx.
 struct Forgets<'a> {
     caches: &'a [&'a dyn Forget],
     armed: bool,
@@ -330,6 +329,19 @@ impl Drop for Forgets<'_> {
             cache.forget_all();
         }
     }
+}
+
+/// The load's failure, logged once, in its span, unless `Error` logged it already: each reader's `server::trace` logs
+/// its answer at `INFO`.
+fn logged(mut response: Response) -> Response {
+    let status = response.status();
+
+    if status.is_server_error() && response.extensions().get::<Logged>().is_none() {
+        tracing::error!(status = status.as_u16(), "a cached route's run failed");
+        response.extensions_mut().insert(Logged);
+    }
+
+    response
 }
 
 /// The whole answer, its body read: the bodies of a value, a text or bytes are in memory already.

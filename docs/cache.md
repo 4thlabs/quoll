@@ -32,7 +32,10 @@ impl<S, X, G> CacheBuilder<S, X, G> {                  // each method gives a ne
 
 impl<V> Cache<V> {                                     // one value
     pub async fn get(&self) -> Result<V, Error>;
-    pub async fn get_with(&self, load: impl Future<Output = Result<V, E>>) -> Result<V, Error>;
+    pub async fn get_with<F, E>(&self, load: F) -> Result<V, Error>
+    where
+        F: Future<Output = Result<V, E>> + Send + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>;
     pub fn refresh(&self) -> Refresh<V>;               // await it for the value loaded after the call
     pub fn refresh_after(&self, window: Duration);
     pub fn changes(&self) -> Changes<V>;               // V: PartialEq
@@ -41,7 +44,10 @@ impl<V> Cache<V> {                                     // one value
 
 impl<V, K: Key> Cache<V, K> {                          // a value per key
     pub async fn get(&self, key: K) -> Result<V, Error>;
-    pub async fn get_with(&self, key: K, load: impl Future<Output = Result<V, E>>) -> Result<V, Error>;
+    pub async fn get_with<F, E>(&self, key: K, load: F) -> Result<V, Error>
+    where
+        F: Future<Output = Result<V, E>> + Send + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>;
     pub fn refresh(&self, key: K) -> Refresh<V>;
     pub fn refresh_after(&self, key: K, window: Duration);
     pub fn changes(&self, key: K) -> Changes<V>;
@@ -497,7 +503,7 @@ fn main() {
   loaded 5 times in the first minute, then once per `fresh`. Fresh for no time and stale for an hour, it is loaded 30
   times a minute.
 - A failure that no reader waits for is logged at `WARN`, through `tracing`, with its sources, unless a `get_with` gave
-  the load: that load is the caller's code, which has its failure in hand and logs it. The field `retry_in`
+  the load: a `get_with` caller logs its own load's failures, a stale reload's included. The field `retry_in`
   gives when the cache loads the value again on its own: its warm reload, the end of a `refresh_after` window, or a
   refresh asked while the load ran, which loads at once (`retry_in=0ns`). It is left out when only a read loads the
   value again.

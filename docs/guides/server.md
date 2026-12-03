@@ -250,8 +250,8 @@ does not change: the router calls it once per key, then serves its answer to the
 - `fresh` is how long an answer is served as it is. `stale`, 0 by default, is how long after that it is served at
   once while the handler runs again to replace it. A duration is an integer and its unit: `ms`, `s`, `min`, `h` or `d`.
 - `capacity`, 10 000 by default, bounds the number of keys the route keeps.
-- The key is the request's credential and the route's arguments: two callers never share an answer. A route with no
-  authentication shares its answers between all callers. Each argument implements `Clone`, `Eq`, `Hash`, `Send` and
+- The key is the request's credential and the route's arguments. Requests with the same credential, or with none,
+  share an answer; two credentials never do. A route with no authentication shares its answers between all callers. Each argument implements `Clone`, `Eq`, `Hash`, `Send` and
   `Sync`, and so does the credential of a scheme of the application's.
 - The request is authenticated at each request, before the cache is read.
 - A `2xx` is kept. Any other answer goes to the requests that waited for it, and the next request runs the handler
@@ -259,14 +259,16 @@ does not change: the router calls it once per key, then serves its answer to the
 - When a stale answer is reloaded, a `4xx` or an answer with a `Set-Cookie` replaces it: the next request runs the
   handler. A `5xx` is a failure: the stale answer is still served until `stale` ends.
 - The readers of one key share one run of the handler. The run keeps going when its request is cancelled. It is
-  bounded from its own start by the shortest `server::timeout`, or by 60 s without one: past it, the route answers
+  bounded from its own start by the shortest `server::timeout`, or by 60 s when no `server::timeout` of quoll's is
+  set: another timeout layer, such as tower-http's `TimeoutLayer`, is not seen. Past its bound, the route answers
   503. Each request keeps its own timeout while it waits: a request that times out gets its 503, and the run goes on,
   its answer kept.
 - A run logs its failure once, at `ERROR`, in the span of the request that asked it: a 5xx, a run past its bound, or
   a panic of the handler, answered 500.
-- A route of the group with another method than `GET`, `HEAD` and `OPTIONS` is a write: once its handler succeeds,
-  the group's cached answers are forgotten, for every caller. A write cut before it ends, by `server::timeout` or by a
-  client that hangs up, forgets them too, since it may have made its change.
+- A route of the group with another method than `GET`, `HEAD` and `OPTIONS` is a write: as it ends, the group's
+  cached answers are forgotten, for every caller, unless it was refused with a `4xx`. A write that fails with a `5xx`,
+  or is cut before it ends by `server::timeout` or by a client that hangs up, forgets them too, since it may have made
+  its change.
 
 ```rust
 use quoll::{Bearer, Created, Response, Result};
