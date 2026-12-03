@@ -650,6 +650,12 @@ mod tests {
         "{\"key\":\"user:42\",\"auth\":\"basic\"}",
         "url://",
         "://alone",
+        "https://cdn.jsdelivr.net/npm/@scope/pkg@1.2.3/x.js",
+        "expected a bearer token in the Authorization header",
+        "authorization header must start with bearer",
+        "bearer token expired",
+        // A password with a `/` and no port: its end reads as a host and a path, as WHATWG's parser reads it.
+        "https://tok/en@h.example/p",
     ];
 
     #[test]
@@ -758,6 +764,43 @@ mod tests {
             ),
             // The cost of the decided fallback: after a port, an `@` in the path reads as a password's end.
             ("http://localhost:3000/@ana", "http://REDACTED:REDACTED@ana"),
+            (
+                "https://gitlab.example:8443/@ana/project",
+                "https://REDACTED:REDACTED@ana/project",
+            ),
+            (
+                "https://u:12?34@h.example/p",
+                "https://REDACTED:REDACTED@h.example/p",
+            ),
+            (
+                "amqp://guest:gu/est@rabbit:5672/vhost",
+                "amqp://REDACTED:REDACTED@rabbit:5672/vhost",
+            ),
+            (
+                "https://x-access-token:ghs_abc/def@github.com/org/repo.git",
+                "https://REDACTED:REDACTED@github.com/org/repo.git",
+            ),
+            (
+                "authorization: bearer opaquetoken",
+                "authorization: bearer REDACTED",
+            ),
+            ("invalid bearer abcdefghijklmnop", "invalid bearer REDACTED"),
+            // A single quote closes no JSON string: the value it opens is masked in a JSON line too.
+            (
+                "{\"message\":\"login with password='hunter2'\"}",
+                "{\"message\":\"login with password='REDACTED'\"}",
+            ),
+            (
+                "{\"dsn\":\"token: 'abc'\"}",
+                "{\"dsn\":\"token: 'REDACTED'\"}",
+            ),
+            // Blanks between a name and its `=` or `:`, as TOML and config dumps write them.
+            ("password = \"hunter2\"", "password = \"REDACTED\""),
+            ("{\"token\" : \"abc\"}", "{\"token\" : \"REDACTED\"}"),
+            (
+                "\u{1b}[3mtoken\u{1b}[0m \t= abc status=500",
+                "\u{1b}[3mtoken\u{1b}[0m \t= REDACTED status=500",
+            ),
         ];
 
         for (text, expected) in cases {
