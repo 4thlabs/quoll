@@ -236,12 +236,15 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
         self.family.invalidate(key);
     }
 
-    /// Invalidates each key for which `predicate` is true, as [`invalidate`](Cache::invalidate) does.
+    /// Invalidates each key for which `predicate` is true, as [`invalidate`](Cache::invalidate) does. It goes over the
+    /// shards of the cache one after the other, not all at one moment: a key made by a read while it runs may be
+    /// invalidated or kept.
     pub fn invalidate_entries_if(&self, predicate: impl Fn(&K) -> bool) {
         self.family.invalidate_where(predicate);
     }
 
-    /// Invalidates every key, as [`invalidate`](Cache::invalidate) does.
+    /// Invalidates every key, as [`invalidate`](Cache::invalidate) does. It goes over the shards of the cache one after
+    /// the other, not all at one moment: a key made by a read while it runs may be invalidated or kept.
     pub fn invalidate_all(&self) {
         self.family.invalidate_all();
     }

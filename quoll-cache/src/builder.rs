@@ -70,8 +70,17 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
     /// load still runs after an invalidation, and the key just made. A new key past the bound, and the end of each load
     /// past it, evict the keys least recently read of their shard, with their values and their warm reloads (row 19 of
     /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model)). The bound counts keys, not
-    /// bytes. With fewer keys than the loads that run at once, a key whose load ends is evicted at once, even one read
-    /// more recently: with `max_capacity(1)` and a long load of one key running, each read of another key loads it.
+    /// bytes. With fewer keys in a shard's part than the loads of that shard that run at once, a key whose load ends is
+    /// evicted at once, even one read more recently: with `max_capacity(1)` and a long load of one key running, each
+    /// read of another key loads it.
+    ///
+    /// A cache has one shard per 64 keys of its bound, 16 at most, and the hash of a key picks its shard. A shard may
+    /// get more keys than its part, and evict while the cache holds fewer keys than its bound: after reads of as many
+    /// distinct keys as the bound, 4.8 % fewer at 1 000 keys and 1.6 % at 10 000. Set the bound above the keys that are
+    /// read again and again: with as many keys as the bound read in a loop, about half the reads load. A bound 25 %
+    /// above them keeps that under 3 % up to 1 000 keys, and 10 % above under 4 % from 5 000 keys
+    /// ([Capacity](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#capacity)). The fix of this is
+    /// [#176](https://github.com/4thlabs/quoll/issues/176).
     ///
     /// Zero keeps no value: a load answers its readers alone, and each key is evicted as its last load ends. Its
     /// followers are told no value, and end then. A key that is only followed never loads: its followers wait until
