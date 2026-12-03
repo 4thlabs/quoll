@@ -11,7 +11,7 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,7 @@ use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use percent_encoding::percent_decode_str;
+use quoll_cache::Cache;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_service::Service;
 
@@ -51,7 +52,7 @@ const COPIES: [&str; 3] = ["br", "gz", "zst"];
 pub(crate) struct Page {
     dir: Arc<Path>,
     files: ServeDir<Fallback>,
-    manifest: Arc<Manifest>,
+    manifest: Manifest,
 }
 
 impl Page {
@@ -69,7 +70,7 @@ impl Page {
         Self {
             dir,
             files,
-            manifest: Arc::default(),
+            manifest: manifest(),
         }
     }
 }
@@ -187,25 +188,23 @@ impl Page {
         let relative = segments.join("/");
 
         let dir = Arc::clone(&self.dir);
-        let manifest = Arc::clone(&self.manifest);
         let checked = {
             let relative = relative.clone();
 
-            tokio::task::spawn_blocking(move || -> Result<(Found, Hashed), Refusal> {
+            tokio::task::spawn_blocking(move || -> Result<_, Refusal> {
                 let found = filter(&dir, &relative)?;
-                let hashed = dir
-                    .canonicalize()
-                    .map_or(Hashed::Named, |root| manifest.hashed(&root));
+                let located = dir.canonicalize().ok().and_then(|root| located(&root));
 
-                Ok((found, hashed))
+                Ok((found, located))
             })
             .await
         };
-        let (found, hashed) = match checked {
+        let (found, located) = match checked {
             Ok(Ok(checked)) => checked,
             Ok(Err(refusal)) => return refusal.into_response(),
             Err(error) => return Error::internal(error).into_response(),
         };
+        let hashed = Hashed::of(&self.manifest, located).await;
 
         let served = match found {
             Found::NoFile => fall_back(Arc::clone(&self.dir), request).await,
@@ -558,23 +557,56 @@ fn weight<'a>(parameters: impl Iterator<Item = &'a str>) -> f32 {
         .unwrap_or(1.0)
 }
 
-/// The names of the files Vite hashed, read from its manifest, again when the manifest changes.
-#[derive(Debug, Default)]
-struct Manifest {
-    read: Mutex<Option<Read>>,
+/// The names of the files Vite hashed, read from its manifest, again when the manifest changes: a cache of one key,
+/// the manifest's real path and its [`Stamp`], whose value is `None` when the manifest does not read.
+type Manifest = Cache<Option<Arc<HashSet<String>>>, (PathBuf, Stamp)>;
+
+/// The cache of the page's manifest, which reads it on a blocking thread each time its key changes.
+fn manifest() -> Manifest {
+    Cache::builder()
+        .max_capacity(1)
+        .build(|(), (real, _): (PathBuf, Stamp)| async move {
+            tokio::task::spawn_blocking(move || read_manifest(&real)).await
+        })
 }
 
-/// A manifest read: what it was on disk, and the files it names, `None` when it does not read.
-#[derive(Debug)]
-struct Read {
-    stamp: Stamp,
-    files: Option<Arc<HashSet<String>>>,
+/// Where the manifest under `root`, a real path, is, and what it is on disk: `None` when it is no file under `root`.
+/// It stats the file, which blocks.
+fn located(root: &Path) -> Option<(PathBuf, Stamp)> {
+    let real = root
+        .join(MANIFEST)
+        .canonicalize()
+        .ok()
+        .filter(|real| real.starts_with(root))?;
+    let metadata = std::fs::metadata(&real).ok().filter(Metadata::is_file)?;
+
+    Some((real, Stamp::of(&metadata)))
+}
+
+/// The files the manifest at `real` names, `None` when it does not read, which it logs. It reads the file, which
+/// blocks.
+fn read_manifest(real: &Path) -> Option<Arc<HashSet<String>>> {
+    let files = std::fs::read(real)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| listed(&bytes).map_err(|error| error.to_string()));
+
+    match files {
+        Ok(files) => Some(Arc::new(files)),
+        Err(error) => {
+            tracing::warn!(
+                manifest = %real.display(),
+                error = %error,
+                "the page's Vite manifest does not read: its hashed files are told by their names"
+            );
+            None
+        }
+    }
 }
 
 /// What a file is on disk, which changes when it is written anew: its length, the time it was modified, and on Unix
 /// its device, its inode and the time its inode changed, which a build that fixes the times of its files,
 /// `SOURCE_DATE_EPOCH`, still changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
@@ -637,50 +669,23 @@ impl Hashed {
     }
 }
 
-impl Manifest {
-    /// How the files under `root`, a real path, named by their hash are told: by `root/.vite/manifest.json` when it
-    /// reads, else by their names. It is read again when its [`Stamp`] changes.
-    fn hashed(&self, root: &Path) -> Hashed {
-        let real = root
-            .join(MANIFEST)
-            .canonicalize()
-            .ok()
-            .filter(|real| real.starts_with(root));
-        let metadata = real
-            .as_ref()
-            .and_then(|real| std::fs::metadata(real).ok())
-            .filter(Metadata::is_file);
-        let mut read = self.read.lock().unwrap_or_else(PoisonError::into_inner);
-
-        let (Some(real), Some(metadata)) = (real, metadata) else {
-            *read = None;
-            return Hashed::Named;
+impl Hashed {
+    /// How the files are told: by the manifest at `located` when it reads, else by their names.
+    async fn of(manifest: &Manifest, located: Option<(PathBuf, Stamp)>) -> Self {
+        let Some(key) = located else {
+            return Self::Named;
         };
 
-        let stamp = Stamp::of(&metadata);
-
-        if read.as_ref().is_none_or(|read| read.stamp != stamp) {
-            let files = std::fs::read(&real)
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| listed(&bytes).map_err(|error| error.to_string()));
-            let files = match files {
-                Ok(files) => Some(Arc::new(files)),
-                Err(error) => {
-                    tracing::warn!(
-                        manifest = %real.display(),
-                        error = %error,
-                        "the page's Vite manifest does not read: its hashed files are told by their names"
-                    );
-                    None
-                }
-            };
-
-            *read = Some(Read { stamp, files });
-        }
-
-        match read.as_ref().and_then(|read| read.files.clone()) {
-            Some(files) => Hashed::Listed(files),
-            None => Hashed::Named,
+        match manifest.get(key).await {
+            Ok(Some(files)) => Self::Listed(files),
+            Ok(None) => Self::Named,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "the page's Vite manifest was not read: its hashed files are told by their names"
+                );
+                Self::Named
+            }
         }
     }
 }
