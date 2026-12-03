@@ -1,0 +1,532 @@
+is_media_type "" false
+keeps_media_type "" "text/plain" false
+content_type::is "" "text/plain" false false
+content_type::is "" "text/plain" true false
+keeps_media_type "" "application/json" false
+content_type::is "" "application/json" false false
+content_type::is "" "application/json" true false
+keeps_media_type "" "image/png" false
+content_type::is "" "image/png" false false
+content_type::is "" "image/png" true false
+is_media_type "png" false
+keeps_media_type "png" "text/plain" false
+content_type::is "png" "text/plain" false false
+content_type::is "png" "text/plain" true false
+keeps_media_type "png" "application/json" false
+content_type::is "png" "application/json" false false
+content_type::is "png" "application/json" true false
+keeps_media_type "png" "image/png" false
+content_type::is "png" "image/png" false false
+content_type::is "png" "image/png" true false
+is_media_type "text/plain" true
+keeps_media_type "text/plain" "text/plain" true
+content_type::is "text/plain" "text/plain" false true
+content_type::is "text/plain" "text/plain" true true
+keeps_media_type "text/plain" "application/json" false
+content_type::is "text/plain" "application/json" false false
+content_type::is "text/plain" "application/json" true false
+keeps_media_type "text/plain" "image/png" false
+content_type::is "text/plain" "image/png" false false
+content_type::is "text/plain" "image/png" true false
+is_media_type "Text/Plain; charset=UTF-8" true
+keeps_media_type "Text/Plain; charset=UTF-8" "text/plain" true
+content_type::is "Text/Plain; charset=UTF-8" "text/plain" false true
+content_type::is "Text/Plain; charset=UTF-8" "text/plain" true true
+keeps_media_type "Text/Plain; charset=UTF-8" "application/json" false
+content_type::is "Text/Plain; charset=UTF-8" "application/json" false false
+content_type::is "Text/Plain; charset=UTF-8" "application/json" true false
+keeps_media_type "Text/Plain; charset=UTF-8" "image/png" false
+content_type::is "Text/Plain; charset=UTF-8" "image/png" false false
+content_type::is "Text/Plain; charset=UTF-8" "image/png" true false
+is_media_type "text/plain;" true
+keeps_media_type "text/plain;" "text/plain" false
+content_type::is "text/plain;" "text/plain" false true
+content_type::is "text/plain;" "text/plain" true true
+keeps_media_type "text/plain;" "application/json" false
+content_type::is "text/plain;" "application/json" false false
+content_type::is "text/plain;" "application/json" true false
+keeps_media_type "text/plain;" "image/png" false
+content_type::is "text/plain;" "image/png" false false
+content_type::is "text/plain;" "image/png" true false
+is_media_type "text/plain; ;" true
+keeps_media_type "text/plain; ;" "text/plain" false
+content_type::is "text/plain; ;" "text/plain" false true
+content_type::is "text/plain; ;" "text/plain" true true
+keeps_media_type "text/plain; ;" "application/json" false
+content_type::is "text/plain; ;" "application/json" false false
+content_type::is "text/plain; ;" "application/json" true false
+keeps_media_type "text/plain; ;" "image/png" false
+content_type::is "text/plain; ;" "image/png" false false
+content_type::is "text/plain; ;" "image/png" true false
+is_media_type "text/plain; ; charset=utf-8" true
+keeps_media_type "text/plain; ; charset=utf-8" "text/plain" false
+content_type::is "text/plain; ; charset=utf-8" "text/plain" false true
+content_type::is "text/plain; ; charset=utf-8" "text/plain" true true
+keeps_media_type "text/plain; ; charset=utf-8" "application/json" false
+content_type::is "text/plain; ; charset=utf-8" "application/json" false false
+content_type::is "text/plain; ; charset=utf-8" "application/json" true false
+keeps_media_type "text/plain; ; charset=utf-8" "image/png" false
+content_type::is "text/plain; ; charset=utf-8" "image/png" false false
+content_type::is "text/plain; ; charset=utf-8" "image/png" true false
+is_media_type "text/plain;charset=\"utf-8\"" true
+keeps_media_type "text/plain;charset=\"utf-8\"" "text/plain" true
+content_type::is "text/plain;charset=\"utf-8\"" "text/plain" false true
+content_type::is "text/plain;charset=\"utf-8\"" "text/plain" true true
+keeps_media_type "text/plain;charset=\"utf-8\"" "application/json" false
+content_type::is "text/plain;charset=\"utf-8\"" "application/json" false false
+content_type::is "text/plain;charset=\"utf-8\"" "application/json" true false
+keeps_media_type "text/plain;charset=\"utf-8\"" "image/png" false
+content_type::is "text/plain;charset=\"utf-8\"" "image/png" false false
+content_type::is "text/plain;charset=\"utf-8\"" "image/png" true false
+is_media_type "text/plain;\tcharset=utf-8" true
+keeps_media_type "text/plain;\tcharset=utf-8" "text/plain" true
+content_type::is "text/plain;\tcharset=utf-8" "text/plain" false true
+content_type::is "text/plain;\tcharset=utf-8" "text/plain" true true
+keeps_media_type "text/plain;\tcharset=utf-8" "application/json" false
+content_type::is "text/plain;\tcharset=utf-8" "application/json" false false
+content_type::is "text/plain;\tcharset=utf-8" "application/json" true false
+keeps_media_type "text/plain;\tcharset=utf-8" "image/png" false
+content_type::is "text/plain;\tcharset=utf-8" "image/png" false false
+content_type::is "text/plain;\tcharset=utf-8" "image/png" true false
+is_media_type "text/plain; charset=iso-8859-1" true
+keeps_media_type "text/plain; charset=iso-8859-1" "text/plain" false
+content_type::is "text/plain; charset=iso-8859-1" "text/plain" false true
+content_type::is "text/plain; charset=iso-8859-1" "text/plain" true false
+keeps_media_type "text/plain; charset=iso-8859-1" "application/json" false
+content_type::is "text/plain; charset=iso-8859-1" "application/json" false false
+content_type::is "text/plain; charset=iso-8859-1" "application/json" true false
+keeps_media_type "text/plain; charset=iso-8859-1" "image/png" false
+content_type::is "text/plain; charset=iso-8859-1" "image/png" false false
+content_type::is "text/plain; charset=iso-8859-1" "image/png" true false
+is_media_type "text/plain; format=flowed" true
+keeps_media_type "text/plain; format=flowed" "text/plain" true
+content_type::is "text/plain; format=flowed" "text/plain" false true
+content_type::is "text/plain; format=flowed" "text/plain" true true
+keeps_media_type "text/plain; format=flowed" "application/json" false
+content_type::is "text/plain; format=flowed" "application/json" false false
+content_type::is "text/plain; format=flowed" "application/json" true false
+keeps_media_type "text/plain; format=flowed" "image/png" false
+content_type::is "text/plain; format=flowed" "image/png" false false
+content_type::is "text/plain; format=flowed" "image/png" true false
+is_media_type "text/plain; charset" false
+keeps_media_type "text/plain; charset" "text/plain" false
+content_type::is "text/plain; charset" "text/plain" false false
+content_type::is "text/plain; charset" "text/plain" true false
+keeps_media_type "text/plain; charset" "application/json" false
+content_type::is "text/plain; charset" "application/json" false false
+content_type::is "text/plain; charset" "application/json" true false
+keeps_media_type "text/plain; charset" "image/png" false
+content_type::is "text/plain; charset" "image/png" false false
+content_type::is "text/plain; charset" "image/png" true false
+is_media_type "text/plain; =utf-8" false
+keeps_media_type "text/plain; =utf-8" "text/plain" false
+content_type::is "text/plain; =utf-8" "text/plain" false false
+content_type::is "text/plain; =utf-8" "text/plain" true false
+keeps_media_type "text/plain; =utf-8" "application/json" false
+content_type::is "text/plain; =utf-8" "application/json" false false
+content_type::is "text/plain; =utf-8" "application/json" true false
+keeps_media_type "text/plain; =utf-8" "image/png" false
+content_type::is "text/plain; =utf-8" "image/png" false false
+content_type::is "text/plain; =utf-8" "image/png" true false
+is_media_type "text/plain; x=" false
+keeps_media_type "text/plain; x=" "text/plain" false
+content_type::is "text/plain; x=" "text/plain" false false
+content_type::is "text/plain; x=" "text/plain" true false
+keeps_media_type "text/plain; x=" "application/json" false
+content_type::is "text/plain; x=" "application/json" false false
+content_type::is "text/plain; x=" "application/json" true false
+keeps_media_type "text/plain; x=" "image/png" false
+content_type::is "text/plain; x=" "image/png" false false
+content_type::is "text/plain; x=" "image/png" true false
+is_media_type "text/plain; x=\"\"" true
+keeps_media_type "text/plain; x=\"\"" "text/plain" true
+content_type::is "text/plain; x=\"\"" "text/plain" false true
+content_type::is "text/plain; x=\"\"" "text/plain" true true
+keeps_media_type "text/plain; x=\"\"" "application/json" false
+content_type::is "text/plain; x=\"\"" "application/json" false false
+content_type::is "text/plain; x=\"\"" "application/json" true false
+keeps_media_type "text/plain; x=\"\"" "image/png" false
+content_type::is "text/plain; x=\"\"" "image/png" false false
+content_type::is "text/plain; x=\"\"" "image/png" true false
+is_media_type "text/plain; x=\"\\\"" false
+keeps_media_type "text/plain; x=\"\\\"" "text/plain" false
+content_type::is "text/plain; x=\"\\\"" "text/plain" false false
+content_type::is "text/plain; x=\"\\\"" "text/plain" true false
+keeps_media_type "text/plain; x=\"\\\"" "application/json" false
+content_type::is "text/plain; x=\"\\\"" "application/json" false false
+content_type::is "text/plain; x=\"\\\"" "application/json" true false
+keeps_media_type "text/plain; x=\"\\\"" "image/png" false
+content_type::is "text/plain; x=\"\\\"" "image/png" false false
+content_type::is "text/plain; x=\"\\\"" "image/png" true false
+is_media_type "text/plain; x=\"a\\\\\"" true
+keeps_media_type "text/plain; x=\"a\\\\\"" "text/plain" true
+content_type::is "text/plain; x=\"a\\\\\"" "text/plain" false true
+content_type::is "text/plain; x=\"a\\\\\"" "text/plain" true true
+keeps_media_type "text/plain; x=\"a\\\\\"" "application/json" false
+content_type::is "text/plain; x=\"a\\\\\"" "application/json" false false
+content_type::is "text/plain; x=\"a\\\\\"" "application/json" true false
+keeps_media_type "text/plain; x=\"a\\\\\"" "image/png" false
+content_type::is "text/plain; x=\"a\\\\\"" "image/png" false false
+content_type::is "text/plain; x=\"a\\\\\"" "image/png" true false
+is_media_type "text/plain; x=a\"b" false
+keeps_media_type "text/plain; x=a\"b" "text/plain" false
+content_type::is "text/plain; x=a\"b" "text/plain" false false
+content_type::is "text/plain; x=a\"b" "text/plain" true false
+keeps_media_type "text/plain; x=a\"b" "application/json" false
+content_type::is "text/plain; x=a\"b" "application/json" false false
+content_type::is "text/plain; x=a\"b" "application/json" true false
+keeps_media_type "text/plain; x=a\"b" "image/png" false
+content_type::is "text/plain; x=a\"b" "image/png" false false
+content_type::is "text/plain; x=a\"b" "image/png" true false
+is_media_type "text/plain; x=\"a\"b\"" false
+keeps_media_type "text/plain; x=\"a\"b\"" "text/plain" false
+content_type::is "text/plain; x=\"a\"b\"" "text/plain" false false
+content_type::is "text/plain; x=\"a\"b\"" "text/plain" true false
+keeps_media_type "text/plain; x=\"a\"b\"" "application/json" false
+content_type::is "text/plain; x=\"a\"b\"" "application/json" false false
+content_type::is "text/plain; x=\"a\"b\"" "application/json" true false
+keeps_media_type "text/plain; x=\"a\"b\"" "image/png" false
+content_type::is "text/plain; x=\"a\"b\"" "image/png" false false
+content_type::is "text/plain; x=\"a\"b\"" "image/png" true false
+is_media_type "text/plain; x=\"open" false
+keeps_media_type "text/plain; x=\"open" "text/plain" false
+content_type::is "text/plain; x=\"open" "text/plain" false false
+content_type::is "text/plain; x=\"open" "text/plain" true false
+keeps_media_type "text/plain; x=\"open" "application/json" false
+content_type::is "text/plain; x=\"open" "application/json" false false
+content_type::is "text/plain; x=\"open" "application/json" true false
+keeps_media_type "text/plain; x=\"open" "image/png" false
+content_type::is "text/plain; x=\"open" "image/png" false false
+content_type::is "text/plain; x=\"open" "image/png" true false
+is_media_type "text/plain; note=\"a;b\"; charset=latin1" true
+keeps_media_type "text/plain; note=\"a;b\"; charset=latin1" "text/plain" false
+content_type::is "text/plain; note=\"a;b\"; charset=latin1" "text/plain" false true
+content_type::is "text/plain; note=\"a;b\"; charset=latin1" "text/plain" true false
+keeps_media_type "text/plain; note=\"a;b\"; charset=latin1" "application/json" false
+content_type::is "text/plain; note=\"a;b\"; charset=latin1" "application/json" false false
+content_type::is "text/plain; note=\"a;b\"; charset=latin1" "application/json" true false
+keeps_media_type "text/plain; note=\"a;b\"; charset=latin1" "image/png" false
+content_type::is "text/plain; note=\"a;b\"; charset=latin1" "image/png" false false
+content_type::is "text/plain; note=\"a;b\"; charset=latin1" "image/png" true false
+is_media_type "text/plain; title=\"say \\\"hi\\\"\"" true
+keeps_media_type "text/plain; title=\"say \\\"hi\\\"\"" "text/plain" true
+content_type::is "text/plain; title=\"say \\\"hi\\\"\"" "text/plain" false true
+content_type::is "text/plain; title=\"say \\\"hi\\\"\"" "text/plain" true true
+keeps_media_type "text/plain; title=\"say \\\"hi\\\"\"" "application/json" false
+content_type::is "text/plain; title=\"say \\\"hi\\\"\"" "application/json" false false
+content_type::is "text/plain; title=\"say \\\"hi\\\"\"" "application/json" true false
+keeps_media_type "text/plain; title=\"say \\\"hi\\\"\"" "image/png" false
+content_type::is "text/plain; title=\"say \\\"hi\\\"\"" "image/png" false false
+content_type::is "text/plain; title=\"say \\\"hi\\\"\"" "image/png" true false
+is_media_type "text/plainx" true
+keeps_media_type "text/plainx" "text/plain" false
+content_type::is "text/plainx" "text/plain" false false
+content_type::is "text/plainx" "text/plain" true false
+keeps_media_type "text/plainx" "application/json" false
+content_type::is "text/plainx" "application/json" false false
+content_type::is "text/plainx" "application/json" true false
+keeps_media_type "text/plainx" "image/png" false
+content_type::is "text/plainx" "image/png" false false
+content_type::is "text/plainx" "image/png" true false
+is_media_type "text/csv ;\tcharset=utf-8 ; header=present" true
+keeps_media_type "text/csv ;\tcharset=utf-8 ; header=present" "text/plain" false
+content_type::is "text/csv ;\tcharset=utf-8 ; header=present" "text/plain" false false
+content_type::is "text/csv ;\tcharset=utf-8 ; header=present" "text/plain" true false
+keeps_media_type "text/csv ;\tcharset=utf-8 ; header=present" "application/json" false
+content_type::is "text/csv ;\tcharset=utf-8 ; header=present" "application/json" false false
+content_type::is "text/csv ;\tcharset=utf-8 ; header=present" "application/json" true false
+keeps_media_type "text/csv ;\tcharset=utf-8 ; header=present" "image/png" false
+content_type::is "text/csv ;\tcharset=utf-8 ; header=present" "image/png" false false
+content_type::is "text/csv ;\tcharset=utf-8 ; header=present" "image/png" true false
+is_media_type "application/json" true
+keeps_media_type "application/json" "text/plain" false
+content_type::is "application/json" "text/plain" false false
+content_type::is "application/json" "text/plain" true false
+keeps_media_type "application/json" "application/json" true
+content_type::is "application/json" "application/json" false true
+content_type::is "application/json" "application/json" true true
+keeps_media_type "application/json" "image/png" false
+content_type::is "application/json" "image/png" false false
+content_type::is "application/json" "image/png" true false
+is_media_type "application/json;" true
+keeps_media_type "application/json;" "text/plain" false
+content_type::is "application/json;" "text/plain" false false
+content_type::is "application/json;" "text/plain" true false
+keeps_media_type "application/json;" "application/json" false
+content_type::is "application/json;" "application/json" false true
+content_type::is "application/json;" "application/json" true true
+keeps_media_type "application/json;" "image/png" false
+content_type::is "application/json;" "image/png" false false
+content_type::is "application/json;" "image/png" true false
+is_media_type "application/json; charset" false
+keeps_media_type "application/json; charset" "text/plain" false
+content_type::is "application/json; charset" "text/plain" false false
+content_type::is "application/json; charset" "text/plain" true false
+keeps_media_type "application/json; charset" "application/json" false
+content_type::is "application/json; charset" "application/json" false false
+content_type::is "application/json; charset" "application/json" true false
+keeps_media_type "application/json; charset" "image/png" false
+content_type::is "application/json; charset" "image/png" false false
+content_type::is "application/json; charset" "image/png" true false
+is_media_type "application/json; =x" false
+keeps_media_type "application/json; =x" "text/plain" false
+content_type::is "application/json; =x" "text/plain" false false
+content_type::is "application/json; =x" "text/plain" true false
+keeps_media_type "application/json; =x" "application/json" false
+content_type::is "application/json; =x" "application/json" false false
+content_type::is "application/json; =x" "application/json" true false
+keeps_media_type "application/json; =x" "image/png" false
+content_type::is "application/json; =x" "image/png" false false
+content_type::is "application/json; =x" "image/png" true false
+is_media_type "application/json; profile=\"a;charset=latin1\"" true
+keeps_media_type "application/json; profile=\"a;charset=latin1\"" "text/plain" false
+content_type::is "application/json; profile=\"a;charset=latin1\"" "text/plain" false false
+content_type::is "application/json; profile=\"a;charset=latin1\"" "text/plain" true false
+keeps_media_type "application/json; profile=\"a;charset=latin1\"" "application/json" true
+content_type::is "application/json; profile=\"a;charset=latin1\"" "application/json" false true
+content_type::is "application/json; profile=\"a;charset=latin1\"" "application/json" true true
+keeps_media_type "application/json; profile=\"a;charset=latin1\"" "image/png" false
+content_type::is "application/json; profile=\"a;charset=latin1\"" "image/png" false false
+content_type::is "application/json; profile=\"a;charset=latin1\"" "image/png" true false
+is_media_type "application/json; profile=\"https://example.com/schema;v1\"; charset=utf-8" true
+keeps_media_type "application/json; profile=\"https://example.com/schema;v1\"; charset=utf-8" "text/plain" false
+content_type::is "application/json; profile=\"https://example.com/schema;v1\"; charset=utf-8" "text/plain" false false
+content_type::is "application/json; profile=\"https://example.com/schema;v1\"; charset=utf-8" "text/plain" true false
+keeps_media_type "application/json; profile=\"https://example.com/schema;v1\"; charset=utf-8" "application/json" true
+content_type::is "application/json; profile=\"https://example.com/schema;v1\"; charset=utf-8" "application/json" false true
+content_type::is "application/json; profile=\"https://example.com/schema;v1\"; charset=utf-8" "application/json" true true
+keeps_media_type "application/json; profile=\"https://example.com/schema;v1\"; charset=utf-8" "image/png" false
+content_type::is "application/json; profile=\"https://example.com/schema;v1\"; charset=utf-8" "image/png" false false
+content_type::is "application/json; profile=\"https://example.com/schema;v1\"; charset=utf-8" "image/png" true false
+is_media_type "application/json; note=\"a \\\" ; b\"" true
+keeps_media_type "application/json; note=\"a \\\" ; b\"" "text/plain" false
+content_type::is "application/json; note=\"a \\\" ; b\"" "text/plain" false false
+content_type::is "application/json; note=\"a \\\" ; b\"" "text/plain" true false
+keeps_media_type "application/json; note=\"a \\\" ; b\"" "application/json" true
+content_type::is "application/json; note=\"a \\\" ; b\"" "application/json" false true
+content_type::is "application/json; note=\"a \\\" ; b\"" "application/json" true true
+keeps_media_type "application/json; note=\"a \\\" ; b\"" "image/png" false
+content_type::is "application/json; note=\"a \\\" ; b\"" "image/png" false false
+content_type::is "application/json; note=\"a \\\" ; b\"" "image/png" true false
+is_media_type "Application/JSON ; charset=UTF-8" true
+keeps_media_type "Application/JSON ; charset=UTF-8" "text/plain" false
+content_type::is "Application/JSON ; charset=UTF-8" "text/plain" false false
+content_type::is "Application/JSON ; charset=UTF-8" "text/plain" true false
+keeps_media_type "Application/JSON ; charset=UTF-8" "application/json" true
+content_type::is "Application/JSON ; charset=UTF-8" "application/json" false true
+content_type::is "Application/JSON ; charset=UTF-8" "application/json" true true
+keeps_media_type "Application/JSON ; charset=UTF-8" "image/png" false
+content_type::is "Application/JSON ; charset=UTF-8" "image/png" false false
+content_type::is "Application/JSON ; charset=UTF-8" "image/png" true false
+is_media_type "application/merge-patch+json" true
+keeps_media_type "application/merge-patch+json" "text/plain" false
+content_type::is "application/merge-patch+json" "text/plain" false false
+content_type::is "application/merge-patch+json" "text/plain" true false
+keeps_media_type "application/merge-patch+json" "application/json" false
+content_type::is "application/merge-patch+json" "application/json" false false
+content_type::is "application/merge-patch+json" "application/json" true false
+keeps_media_type "application/merge-patch+json" "image/png" false
+content_type::is "application/merge-patch+json" "image/png" false false
+content_type::is "application/merge-patch+json" "image/png" true false
+is_media_type "image/png" true
+keeps_media_type "image/png" "text/plain" false
+content_type::is "image/png" "text/plain" false false
+content_type::is "image/png" "text/plain" true false
+keeps_media_type "image/png" "application/json" false
+content_type::is "image/png" "application/json" false false
+content_type::is "image/png" "application/json" true false
+keeps_media_type "image/png" "image/png" true
+content_type::is "image/png" "image/png" false true
+content_type::is "image/png" "image/png" true true
+is_media_type "image/png;" true
+keeps_media_type "image/png;" "text/plain" false
+content_type::is "image/png;" "text/plain" false false
+content_type::is "image/png;" "text/plain" true false
+keeps_media_type "image/png;" "application/json" false
+content_type::is "image/png;" "application/json" false false
+content_type::is "image/png;" "application/json" true false
+keeps_media_type "image/png;" "image/png" false
+content_type::is "image/png;" "image/png" false true
+content_type::is "image/png;" "image/png" true true
+is_media_type "image/png " false
+keeps_media_type "image/png " "text/plain" false
+content_type::is "image/png " "text/plain" false false
+content_type::is "image/png " "text/plain" true false
+keeps_media_type "image/png " "application/json" false
+content_type::is "image/png " "application/json" false false
+content_type::is "image/png " "application/json" true false
+keeps_media_type "image/png " "image/png" true
+content_type::is "image/png " "image/png" false true
+content_type::is "image/png " "image/png" true true
+is_media_type " image/png" false
+keeps_media_type " image/png" "text/plain" false
+content_type::is " image/png" "text/plain" false false
+content_type::is " image/png" "text/plain" true false
+keeps_media_type " image/png" "application/json" false
+content_type::is " image/png" "application/json" false false
+content_type::is " image/png" "application/json" true false
+keeps_media_type " image/png" "image/png" true
+content_type::is " image/png" "image/png" false true
+content_type::is " image/png" "image/png" true true
+is_media_type "image /png" false
+keeps_media_type "image /png" "text/plain" false
+content_type::is "image /png" "text/plain" false false
+content_type::is "image /png" "text/plain" true false
+keeps_media_type "image /png" "application/json" false
+content_type::is "image /png" "application/json" false false
+content_type::is "image /png" "application/json" true false
+keeps_media_type "image /png" "image/png" false
+content_type::is "image /png" "image/png" false false
+content_type::is "image /png" "image/png" true false
+is_media_type "image/ png" false
+keeps_media_type "image/ png" "text/plain" false
+content_type::is "image/ png" "text/plain" false false
+content_type::is "image/ png" "text/plain" true false
+keeps_media_type "image/ png" "application/json" false
+content_type::is "image/ png" "application/json" false false
+content_type::is "image/ png" "application/json" true false
+keeps_media_type "image/ png" "image/png" false
+content_type::is "image/ png" "image/png" false false
+content_type::is "image/ png" "image/png" true false
+is_media_type "image/png/x" false
+keeps_media_type "image/png/x" "text/plain" false
+content_type::is "image/png/x" "text/plain" false false
+content_type::is "image/png/x" "text/plain" true false
+keeps_media_type "image/png/x" "application/json" false
+content_type::is "image/png/x" "application/json" false false
+content_type::is "image/png/x" "application/json" true false
+keeps_media_type "image/png/x" "image/png" false
+content_type::is "image/png/x" "image/png" false false
+content_type::is "image/png/x" "image/png" true false
+is_media_type "image/png, text/plain" false
+keeps_media_type "image/png, text/plain" "text/plain" false
+content_type::is "image/png, text/plain" "text/plain" false false
+content_type::is "image/png, text/plain" "text/plain" true false
+keeps_media_type "image/png, text/plain" "application/json" false
+content_type::is "image/png, text/plain" "application/json" false false
+content_type::is "image/png, text/plain" "application/json" true false
+keeps_media_type "image/png, text/plain" "image/png" false
+content_type::is "image/png, text/plain" "image/png" false false
+content_type::is "image/png, text/plain" "image/png" true false
+is_media_type "image/png; a=b c" false
+keeps_media_type "image/png; a=b c" "text/plain" false
+content_type::is "image/png; a=b c" "text/plain" false false
+content_type::is "image/png; a=b c" "text/plain" true false
+keeps_media_type "image/png; a=b c" "application/json" false
+content_type::is "image/png; a=b c" "application/json" false false
+content_type::is "image/png; a=b c" "application/json" true false
+keeps_media_type "image/png; a=b c" "image/png" true
+content_type::is "image/png; a=b c" "image/png" false true
+content_type::is "image/png; a=b c" "image/png" true true
+is_media_type "image/png; a=\"bad\\\u{7f}\"" false
+keeps_media_type "image/png; a=\"bad\\\u{7f}\"" "text/plain" false
+keeps_media_type "image/png; a=\"bad\\\u{7f}\"" "application/json" false
+keeps_media_type "image/png; a=\"bad\\\u{7f}\"" "image/png" true
+is_media_type "image/png; name=\"a.png\"" true
+keeps_media_type "image/png; name=\"a.png\"" "text/plain" false
+content_type::is "image/png; name=\"a.png\"" "text/plain" false false
+content_type::is "image/png; name=\"a.png\"" "text/plain" true false
+keeps_media_type "image/png; name=\"a.png\"" "application/json" false
+content_type::is "image/png; name=\"a.png\"" "application/json" false false
+content_type::is "image/png; name=\"a.png\"" "application/json" true false
+keeps_media_type "image/png; name=\"a.png\"" "image/png" true
+content_type::is "image/png; name=\"a.png\"" "image/png" false true
+content_type::is "image/png; name=\"a.png\"" "image/png" true true
+is_media_type "multipart/mixed; boundary=\"a b; c\"" true
+keeps_media_type "multipart/mixed; boundary=\"a b; c\"" "text/plain" false
+content_type::is "multipart/mixed; boundary=\"a b; c\"" "text/plain" false false
+content_type::is "multipart/mixed; boundary=\"a b; c\"" "text/plain" true false
+keeps_media_type "multipart/mixed; boundary=\"a b; c\"" "application/json" false
+content_type::is "multipart/mixed; boundary=\"a b; c\"" "application/json" false false
+content_type::is "multipart/mixed; boundary=\"a b; c\"" "application/json" true false
+keeps_media_type "multipart/mixed; boundary=\"a b; c\"" "image/png" false
+content_type::is "multipart/mixed; boundary=\"a b; c\"" "image/png" false false
+content_type::is "multipart/mixed; boundary=\"a b; c\"" "image/png" true false
+is_media_type "a\"b;c=d" false
+keeps_media_type "a\"b;c=d" "text/plain" false
+content_type::is "a\"b;c=d" "text/plain" false false
+content_type::is "a\"b;c=d" "text/plain" true false
+keeps_media_type "a\"b;c=d" "application/json" false
+content_type::is "a\"b;c=d" "application/json" false false
+content_type::is "a\"b;c=d" "application/json" true false
+keeps_media_type "a\"b;c=d" "image/png" false
+content_type::is "a\"b;c=d" "image/png" false false
+content_type::is "a\"b;c=d" "image/png" true false
+unquoted "" Some("")
+split_param "" "" None
+unquoted "utf-8" Some("utf-8")
+split_param "utf-8" "utf-8" None
+unquoted "\"utf-8\"" Some("utf-8")
+split_param "\"utf-8\"" "\"utf-8\"" None
+unquoted "\"\"" Some("")
+split_param "\"\"" "\"\"" None
+unquoted "\"" None
+split_param "\"" "\"" None
+unquoted "\"open" None
+split_param "\"open" "\"open" None
+unquoted "\"a\\\"b\"" Some("a\\\"b")
+split_param "\"a\\\"b\"" "\"a\\\"b\"" None
+unquoted "\"a\\\"" None
+split_param "\"a\\\"" "\"a\\\"" None
+unquoted "\"a\"b\"" None
+split_param "\"a\"b\"" "\"a\"b\"" None
+unquoted "a\"b" None
+split_param "a\"b" "a\"b" None
+unquoted "\"a;b\"; c" None
+split_param "\"a;b\"; c" "\"a;b\"" Some(" c")
+unquoted "a; b; c" Some("a; b; c")
+split_param "a; b; c" "a" Some(" b; c")
+unquoted "\"a\\\";b\"; c" None
+split_param "\"a\\\";b\"; c" "\"a\\\";b\"" Some(" c")
+unquoted "x;" Some("x;")
+split_param "x;" "x" Some("")
+unquoted ";" Some(";")
+split_param ";" "" Some("")
+is_token "" false is_token68 false
+is_token "abc" true is_token68 true
+is_token "X-Page" true is_token68 true
+is_token "a b" false is_token68 false
+is_token "é" false is_token68 false
+is_token "a=" false is_token68 true
+is_token "abc==" false is_token68 true
+is_token "=" false is_token68 false
+is_token "==" false is_token68 false
+is_token "a/b+c" false is_token68 true
+is_token "a.b_c~d-e" true is_token68 true
+is_token "x\"y" false is_token68 false
+is_token "!#$%&'*+-.^_`|~" true is_token68 false
+is_token "a:b" false is_token68 false
+is_token "ab=c" false is_token68 false
+is_token "a,b" false is_token68 false
+is_token "a\tb" false is_token68 false
+param "" a=None c=None
+param "a=b" a=Some("b") c=None
+param "a=\"b c\"" a=Some("b c") c=None
+param "a=\"b\\\"c\"" a=Some("b\"c") c=None
+param "a=\"b\\" a=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)" c=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)"
+param "a=\"\"" a=Some("") c=None
+param "a=b, c=d" a=Some("b") c=Some("d")
+param "a=b,,c=d" a=Some("b") c=Some("d")
+param ", a=b ," a=Some("b") c=None
+param "a" a=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)" c=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)"
+param "a=" a=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)" c=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)"
+param "=b" a=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)" c=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)"
+param "a=\"open" a=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)" c=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)"
+param "a=b c=d" a=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)" c=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)"
+param "a = b" a=Some("b") c=None
+param "a=\"é\"" a=Some("é") c=None
+param "a=\"�\"" a=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)" c=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)"
+param "a=b;c" a=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)" c=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)"
+param "a=\"b\"c" a=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)" c=error "the `S` credentials are not a list of `name=value` or `name=\"value\"` (401)"
+param "A=b, a=c" a=error "the `S` credentials have `a` twice (401)" c=None
+error header "Connection" Some("the header `connection` is hop-by-hop: it belongs to a connection, not to an answer")
+error header "keep-alive" Some("the header `keep-alive` is hop-by-hop: it belongs to a connection, not to an answer")
+error header "Proxy-Connection" Some("the header `proxy-connection` is hop-by-hop: it belongs to a connection, not to an answer")
+error header "TE" Some("the header `te` is hop-by-hop: it belongs to a connection, not to an answer")
+error header "Trailer" Some("the header `trailer` is hop-by-hop: it belongs to a connection, not to an answer")
+error header "Transfer-Encoding" Some("the header `transfer-encoding` is hop-by-hop: it belongs to a connection, not to an answer")
+error header "Upgrade" Some("the header `upgrade` is hop-by-hop: it belongs to a connection, not to an answer")
+error header "Content-Type" Some("the header `content-type` is written by quoll from the problem it answers")
+error header "Retry-After" None
+error header "X-Upgrade" None
+error header "bad name" Some("a header's name is not one")

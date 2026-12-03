@@ -479,7 +479,8 @@ mod tests {
 
     /// What each reader of the grammar answers to one set of inputs, compared with `answers.txt`: the answers they gave
     /// before they shared the grammar, which they keep. `ANSWERS=overwrite` writes the file again, to review in the diff.
-    /// The macro's mirror reads the same file.
+    /// The macro's mirror reads a copy of it, `quoll-macros/src/model/answers.txt`, which a change copies too: the job
+    /// `mirrors` of CI fails when the two differ.
     #[test]
     fn each_reader_of_the_grammar_answers_as_before() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/grammar/answers.txt");

@@ -572,8 +572,9 @@ mod tests {
     use crate::model::{RESERVED_HEADERS, is_token};
 
     /// What quoll's grammar answers, a line per input, which `quoll::grammar`'s own test checks: the mirror gives the
-    /// same answers.
-    const ANSWERS: &str = include_str!("../../../quoll/src/grammar/answers.txt");
+    /// same answers. It is a copy of quoll's `src/grammar/answers.txt`, so that each crate builds its tests from its
+    /// own files, and the job `mirrors` of CI fails when the two differ.
+    const ANSWERS: &str = include_str!("answers.txt");
 
     /// The lines of [`ANSWERS`] of `reader`, each as its strings, written as `Debug` writes them, and its words.
     fn answers(reader: &str) -> Vec<(Vec<String>, Vec<&str>)> {
