@@ -5,15 +5,13 @@ use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
 
 use axum::extract::Request;
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use http::{HeaderMap, HeaderName, HeaderValue};
-use tower_layer::Layer;
 use tower_service::Service;
 
-use super::layer::ResponseFuture;
+use super::skeleton::layer_and_service;
 use super::trace;
 
 /// The header a request id travels in, both ways.
@@ -135,35 +133,25 @@ pub fn request_id() -> RequestIdLayer {
 #[derive(Debug, Clone)]
 pub struct RequestIdLayer(());
 
-impl<S> Layer<S> for RequestIdLayer {
-    type Service = RequestIdService<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        RequestIdService { inner }
-    }
-}
-
 /// The service of [`RequestIdLayer`].
 #[derive(Debug, Clone)]
 pub struct RequestIdService<S> {
     inner: S,
 }
 
-impl<S> Service<Request> for RequestIdService<S>
-where
-    S: Service<Request, Error = Infallible> + Send + 'static,
-    S::Response: IntoResponse,
-    S::Future: Send + 'static,
-{
-    type Response = Response;
-    type Error = Infallible;
-    type Future = ResponseFuture;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-        self.inner.poll_ready(cx)
+layer_and_service! {
+    RequestIdLayer => RequestIdService, ready when inner is;
+    where {
+        S: Service<Request, Error = Infallible> + Send + 'static,
+        S::Response: IntoResponse,
+        S::Future: Send + 'static,
     }
 
-    fn call(&mut self, mut request: Request) -> ResponseFuture {
+    fn layer(&self, inner) {
+        RequestIdService { inner }
+    }
+
+    fn call(&mut self, mut request) {
         let id = RequestId::of(request.headers());
 
         request.headers_mut().insert(X_REQUEST_ID, id.0.clone());

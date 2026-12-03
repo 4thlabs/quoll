@@ -1,7 +1,6 @@
 //! `trace()`: a tracing span per request, which names its operation and its id, and a line per answer.
 
 use std::convert::Infallible;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -10,13 +9,12 @@ use axum::response::Response;
 use http::Extensions;
 use tower_http::classify::{ServerErrorsAsFailures, SharedClassifier};
 use tower_http::trace::{MakeSpan, OnResponse, Trace};
-use tower_layer::Layer;
 use tower_service::Service;
 use tracing::Span;
 use tracing::field::{Empty, display};
 
 use super::RequestId;
-use super::layer::ResponseFuture;
+use super::skeleton::layer_and_service;
 use crate::__private::server::Logged;
 use crate::Route;
 
@@ -71,10 +69,24 @@ pub fn trace() -> TraceLayer {
 #[derive(Debug, Clone)]
 pub struct TraceLayer(());
 
-impl<S> Layer<S> for TraceLayer {
-    type Service = TraceService<S>;
+/// tower-http's `Trace`, as [`TraceLayer`] sets it.
+type Traced<S> =
+    Trace<S, SharedClassifier<ServerErrorsAsFailures>, SpanOf, (), Answered, (), (), ()>;
 
-    fn layer(&self, inner: S) -> Self::Service {
+/// The service of [`TraceLayer`].
+#[derive(Debug, Clone)]
+pub struct TraceService<S> {
+    inner: Traced<S>,
+}
+
+layer_and_service! {
+    TraceLayer => TraceService, ready when inner is;
+    where {
+        S: Service<Request, Response = Response, Error = Infallible> + Send + 'static,
+        S::Future: Send + 'static,
+    }
+
+    fn layer(&self, inner) {
         let inner = tower_http::trace::TraceLayer::new_for_http()
             .make_span_with(SpanOf)
             .on_request(())
@@ -86,32 +98,8 @@ impl<S> Layer<S> for TraceLayer {
 
         TraceService { inner }
     }
-}
 
-/// tower-http's `Trace`, as [`TraceLayer`] sets it.
-type Traced<S> =
-    Trace<S, SharedClassifier<ServerErrorsAsFailures>, SpanOf, (), Answered, (), (), ()>;
-
-/// The service of [`TraceLayer`].
-#[derive(Debug, Clone)]
-pub struct TraceService<S> {
-    inner: Traced<S>,
-}
-
-impl<S> Service<Request> for TraceService<S>
-where
-    S: Service<Request, Response = Response, Error = Infallible> + Send + 'static,
-    S::Future: Send + 'static,
-{
-    type Response = Response;
-    type Error = Infallible;
-    type Future = ResponseFuture;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, mut request: Request) -> ResponseFuture {
+    fn call(&mut self, mut request) {
         let span = tracing::info_span!(
             "request",
             method = %request.method(),
