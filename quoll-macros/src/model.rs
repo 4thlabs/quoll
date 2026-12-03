@@ -747,7 +747,8 @@ fn check_query_struct(
 }
 
 /// The headers that quoll writes and reads itself, or that HTTP keeps to one connection, which no argument takes: a
-/// value given by the caller would clash with quoll's own or make the request malformed.
+/// value given by the caller would clash with quoll's own or make the request malformed. The hop-by-hop ones mirror
+/// quoll's `grammar::HOP_BY_HOP`.
 const RESERVED_HEADERS: &[&str] = &[
     "Content-Type",
     "Content-Length",
@@ -802,7 +803,7 @@ fn check_header(header: &LitStr, earlier: &[LitStr], auth: Option<&RouteAuth>) -
 }
 
 /// Whether `text` is a `token` of RFC 9110, as a header's or a cookie's name: ASCII letters, digits and the signs
-/// ! # $ % & ' * + - . ^ _ ` | ~.
+/// ! # $ % & ' * + - . ^ _ ` | ~. A mirror of quoll's `grammar::is_token`, which the macro cannot call.
 pub(crate) fn is_token(text: &str) -> bool {
     let tchar = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
 

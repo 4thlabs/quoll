@@ -6,6 +6,7 @@ use std::fmt;
 use http::header::AUTHORIZATION;
 use http::request::Parts;
 
+use crate::grammar;
 use crate::{Error, Result};
 
 /// What follows the auth-scheme `scheme` in the request's `Authorization` header: `None` when the request has no
@@ -135,29 +136,13 @@ fn after_scheme<'a>(value: &'a [u8], scheme: &str) -> Option<&'a [u8]> {
 
 /// Whether `text` is an RFC 9110 `token`: one or more ASCII letters, digits and ``!#$%&'*+-.^_`|~``.
 pub fn is_token(text: impl AsRef<[u8]>) -> bool {
-    let text = text.as_ref();
-
-    !text.is_empty() && text.iter().all(|&byte| is_tchar(byte))
+    grammar::is_token(text.as_ref())
 }
 
 /// Whether `text` is an RFC 9110 `token68`, RFC 6750's `b64token`: `1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" /
 /// "/" ) *"="`.
 pub fn is_token68(text: impl AsRef<[u8]>) -> bool {
-    let text = text.as_ref();
-    let end = text
-        .iter()
-        .rposition(|&byte| byte != b'=')
-        .map_or(0, |last| last + 1);
-    let body = &text[..end];
-
-    !body.is_empty()
-        && body
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(byte))
-}
-
-fn is_tchar(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+    grammar::is_token68(text.as_ref())
 }
 
 /// The auth-params of `text`, `#auth-param`: `None` when it is not such a list.
@@ -171,11 +156,7 @@ fn parse_params(text: &[u8]) -> Option<Vec<(&[u8], String)>> {
             return Some(params);
         }
 
-        let end = rest
-            .iter()
-            .position(|&byte| !is_tchar(byte))
-            .unwrap_or(rest.len());
-        let (name, after) = rest.split_at(end);
+        let (name, after) = rest.split_at(grammar::token_len(rest));
         if name.is_empty() {
             return None;
         }
@@ -185,10 +166,7 @@ fn parse_params(text: &[u8]) -> Option<Vec<(&[u8], String)>> {
         let (value, after) = if let Some(quoted) = after.strip_prefix(b"\"") {
             quoted_string(quoted)?
         } else {
-            let end = after
-                .iter()
-                .position(|&byte| !is_tchar(byte))
-                .unwrap_or(after.len());
+            let end = grammar::token_len(after);
             if end == 0 {
                 return None;
             }
@@ -215,24 +193,21 @@ fn skip_blanks_and_commas(mut text: &[u8]) -> &[u8] {
 
 /// The value of a quoted-string whose opening `"` is read, unescaped, and what follows its closing `"`.
 fn quoted_string(text: &[u8]) -> Option<(String, &[u8])> {
-    let mut value = Vec::new();
+    let end = grammar::closing_quote(text)?;
+    let mut value = Vec::with_capacity(end);
     let mut i = 0;
 
-    while i < text.len() {
-        match text[i] {
-            b'"' => return Some((String::from_utf8(value).ok()?, &text[i + 1..])),
-            b'\\' => {
-                value.push(*text.get(i + 1)?);
-                i += 2;
-            }
-            byte => {
-                value.push(byte);
-                i += 1;
-            }
+    while i < end {
+        // A quoted pair is the byte after its `\\`, which the string holds before its closing quote.
+        if text[i] == b'\\' {
+            i += 1;
         }
+
+        value.push(text[i]);
+        i += 1;
     }
 
-    None
+    Some((String::from_utf8(value).ok()?, &text[end + 1..]))
 }
 
 #[cfg(test)]

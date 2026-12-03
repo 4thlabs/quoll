@@ -462,7 +462,7 @@ pub(crate) fn keeps_media_type(value: &str, media_type: &str) -> bool {
     essence.eq_ignore_ascii_case(media_type) && parts[1..].iter().all(parameter)
 }
 
-/// The text of a parameter's value, as `quoll::__private::headers::unquoted` reads it: a token, which holds no quote,
+/// The text of a parameter's value, as quoll's `grammar::unquoted` reads it: a token, which holds no quote,
 /// or what a quoted string holds, whose last quote closes it and whose quotes inside are escaped. `None` for any
 /// other, a quoted string left open or closed by an escaped quote, `"\"`, or a token with a quote in it.
 fn unquoted(value: &str) -> Option<&str> {
@@ -486,7 +486,8 @@ fn unquoted(value: &str) -> Option<&str> {
     None
 }
 
-/// A content type cut at each `;` outside a quoted string, as in `profile="a;b"`: its media type, then its parameters.
+/// A content type cut at each `;` outside a quoted string, as in `profile="a;b"`, as quoll's `grammar::split_param`
+/// cuts it: its media type, then its parameters.
 fn split_params(value: &str) -> Vec<&str> {
     let bytes = value.as_bytes();
     let mut parts = Vec::new();
@@ -568,6 +569,88 @@ fn check_credentials<'a>(
 #[cfg(test)]
 mod tests {
     use super::keeps_media_type;
+    use crate::model::is_token;
+
+    /// What quoll's grammar answers, a line per input, which `quoll::grammar`'s own test checks: the mirror gives the
+    /// same answers.
+    const ANSWERS: &str = include_str!("../../../quoll/src/grammar/answers.txt");
+
+    /// The lines of [`ANSWERS`] of `reader`, each as its strings, written as `Debug` writes them, and its words.
+    fn answers(reader: &str) -> Vec<(Vec<String>, Vec<&str>)> {
+        ANSWERS
+            .lines()
+            .filter_map(|line| line.strip_prefix(reader)?.strip_prefix(' '))
+            .map(read_line)
+            .collect()
+    }
+
+    /// The strings of `line` and the words between them.
+    fn read_line(line: &str) -> (Vec<String>, Vec<&str>) {
+        let mut strings = Vec::new();
+        let mut words = Vec::new();
+        let mut rest = line;
+
+        while let Some(start) = rest.find('"') {
+            words.extend(rest[..start].split_whitespace());
+
+            let mut text = String::new();
+            let mut chars = rest[start + 1..].char_indices();
+
+            let end = loop {
+                let (at, c) = chars.next().expect("a string of the answers is closed");
+
+                match c {
+                    '"' => break at,
+                    '\\' => match chars.next().expect("an escape").1 {
+                        't' => text.push('\t'),
+                        'n' => text.push('\n'),
+                        'r' => text.push('\r'),
+                        '0' => text.push('\0'),
+                        'u' => {
+                            let digits: String = chars
+                                .by_ref()
+                                .map(|(_, c)| c)
+                                .skip(1)
+                                .take_while(|&c| c != '}')
+                                .collect();
+                            let code = u32::from_str_radix(&digits, 16).expect("hex digits");
+
+                            text.push(char::from_u32(code).expect("a char"));
+                        }
+                        escaped => text.push(escaped),
+                    },
+                    c => text.push(c),
+                }
+            };
+
+            strings.push(text);
+            rest = &rest[start + 1 + end + 1..];
+        }
+
+        words.extend(rest.split_whitespace());
+        (strings, words)
+    }
+
+    #[test]
+    fn the_mirror_answers_as_quolls_grammar() {
+        let media_types = answers("keeps_media_type");
+        let tokens = answers("is_token");
+
+        assert!(!media_types.is_empty() && !tokens.is_empty());
+
+        for (strings, words) in media_types {
+            let expected = words == ["true"];
+
+            assert_eq!(
+                keeps_media_type(&strings[0], &strings[1]),
+                expected,
+                "{strings:?}"
+            );
+        }
+        for (strings, words) in tokens {
+            assert_eq!(is_token(&strings[0]), words[0] == "true", "{strings:?}");
+        }
+    }
 
     #[test]
     fn a_content_type_keeps_its_media_type_as_the_generated_check_says() {

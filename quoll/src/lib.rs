@@ -780,6 +780,7 @@ mod call;
 pub mod client;
 mod created;
 pub(crate) mod error;
+pub(crate) mod grammar;
 pub mod log;
 pub mod openapi;
 #[cfg(any(feature = "client", feature = "server"))]
