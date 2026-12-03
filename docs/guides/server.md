@@ -680,15 +680,18 @@ tracing_subscriber::fmt()
 - A name is parts of letters, digits, `_` and `-`, joined by `.` or `::` or in `[...]`, with blanks before its `=` or
   `:`. It is sensitive when it is listed, or when its last part is, the indices of an array aside:
   `db.password=REDACTED`, `?user[password][0]=REDACTED`, and `password = "REDACTED"` as TOML writes it. The app's own
-  keys may be compound too: `user.pin`, `filter[token]`. A key also matches a name that ends with it after a `.`, a
-  `::` or a `[`: `user.pin` masks `a.user.pin`.
+  keys may be compound too: `user.pin`, `filter[token]`. A key matches a name written as it is, its joiners included,
+  or one that ends with it after a `.`, a `::` or a `[`: `user.pin` masks `user.pin` and `a.user.pin`.
 - `key`, `auth` and `sig` also name fields that are no secret, such as `key=user:42`. They are masked only in a query
   or a fragment. A member of a JSON line whose value is not a string, `"token":12345`, is kept.
 - After an `authorization` or a `proxy-authorization` name, a scheme of IANA's registry stays with its blanks, such as
   `Basic`, `Bearer`, `Digest` or `Negotiate`, and the credential after it is masked: `authorization: Basic REDACTED`.
   Any other word is masked with the credential: `authorization: permission denied` shows as `authorization: REDACTED`.
+  The credential is read as any value is, quoted or around ANSI codes: `authorization: Bearer "REDACTED"`.
   Parameters that are not quoted, as `Digest` writes them, are masked up to the end of their field:
-  `authorization: Digest REDACTED`. A cookie that is not quoted is masked whole: `cookie: REDACTED`.
+  `authorization: Digest REDACTED`. A cookie that is not quoted is masked whole, and so is a `set-cookie`, its
+  attributes with it: `cookie: REDACTED`, `set-cookie: REDACTED`. A `"` in it, or a pair's value in `'` or a
+  backtick, masks it up to the end of its field.
 - A `Bearer` token shows as `Bearer REDACTED`. `Bearer`, written so, masks the word after it, but a `name=value`:
   `Bearer token expired` shows as `Bearer REDACTED expired`. Written in another case, the token is masked after an
   `authorization` name, as in `"authorization":"bearer …"`. Elsewhere it is masked when it looks like one: it holds a
@@ -724,6 +727,11 @@ In these cases, part of a secret reaches the log.
 - A member of a JSON line whose value is a number is kept: `"token":12345`.
 - A quoted value ends at its first closing quote, a word after it or not: `password: "a"b c"` shows as
   `password: "REDACTED"b c"`.
+- A value written over several lines, as `{:#?}` writes a container, is masked up to the end of its first line: the
+  members on the lines after it stay, such as `inner: "x"`.
+- `key`, `auth` and `sig` after an `&` that JSON escapes, `\u0026key=abc`, are no pair of a query: they stay.
+- A key of the app is matched with its own joiners: `user.pin` masks `a.user.pin`, but not `user::pin` nor
+  `user[pin]`.
 
 In these, the writer masks text that is no secret:
 
@@ -737,12 +745,15 @@ In these, the writer masks text that is no secret:
   shows as `authorization: Digest REDACTED`;
 - after a name, a quoted text that begins with a blank, when a later quote is followed by a blank:
   `Foo { a: "token: ", b: 1, c: " d" }` shows as `Foo { a: "token: "REDACTED" d" }`;
-- the attributes of a quoted `set-cookie`;
+- the attributes of a `set-cookie`, masked with its cookie;
+- the host of a URL whose user is a sensitive name, masked as its value: `https://token:abc@h/p` shows as
+  `https://REDACTED:REDACTED`;
 - a container that never closes, up to the end of the string it is in: an apostrophe in it, `password: [it's]`,
   opens a string that its `]` is part of.
 
 The app keeps the headers it logs out of these cases when it marks them sensitive with `HeaderValue::set_sensitive`,
-so that their `Debug` shows `Sensitive`. quoll's client marks the ones it adds.
+so that their `Debug` shows `Sensitive`. quoll's client marks the ones it adds. Outside a JSON line, the writer masks
+that word too: `"authorization": REDACTED`.
 
 The app adds its own keys with `Scrubbed::with_keys`, which takes them by value, such as names read from its config.
 The writer keeps them once, and `to` makes the writer of each event, which shares them:
