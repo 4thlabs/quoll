@@ -35,6 +35,11 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.13.0" }
 - **The 400 of a path value not of its type**: its detail is quoll's, as a header's is, and names the parameter and
   what it expects ([#173](https://github.com/4thlabs/quoll/issues/173)).
 
+### Fixed
+
+- **`Scrubbed` masks a single-quoted value in a JSON line**: `{"message":"login with password='REDACTED'"}`
+  ([#162](https://github.com/4thlabs/quoll/issues/162)).
+
 ## [0.13.0] - 2026-12-03
 
 ### Added

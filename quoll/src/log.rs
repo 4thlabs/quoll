@@ -25,8 +25,7 @@
 //!
 //! - a secret under a name that is neither in the list nor added with [`Scrubbed::with_keys`];
 //! - the cases where part of a secret reaches the log, which [`Scrubbed`]'s docs list with their examples
-//!   ([#162](https://github.com/4thlabs/quoll/issues/162) is about fixing them): a single-quoted value inside a JSON string, the
-//!   tail of a JSON member after its first `\"` or `\\`, the tail of a quoted value after its first space outside a
+//!   ([#162](https://github.com/4thlabs/quoll/issues/162) is about fixing them): the tail of a JSON member after its first `\"` or `\\`, the tail of a quoted value after its first space outside a
 //!   JSON member, a key of `with_keys` with a byte that is not a letter, a digit, `_` or `-`, a name with a space
 //!   before its `=` or `:`, and an `authorization: Basic`, an `x-api-key` or a cookie that the app does not mark
 //!   sensitive;

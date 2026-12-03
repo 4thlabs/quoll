@@ -69,8 +69,6 @@ use crate::text::scrubbed_bytes;
 ///
 /// In these cases, part of a secret reaches the log. [#162](https://github.com/4thlabs/quoll/issues/162) is about fixing them.
 ///
-/// - A single-quoted value inside a JSON string is not masked: `{"message":"login with password='hunter2'"}` stays
-///   as it is, and so does `{"dsn":"token: 'abc'"}`.
 /// - A JSON member's value is masked only up to its first escaped byte, `\"` or `\\`, and the rest is logged:
 ///   `{"password":"ab\"cd"}` shows as `{"password":"REDACTED\"cd"}`.
 /// - A quoted value outside a JSON member is masked only up to its first space:
@@ -165,7 +163,7 @@ mod tests {
     }
 
     /// Texts that hold a secret, and what the writer makes of them.
-    const SECRET: [(&str, &str); 11] = [
+    const SECRET: [(&str, &str); 13] = [
         (
             "postgres://app:Zx9/k+Q@db:5432/notes",
             "postgres://REDACTED:REDACTED@db:5432/notes",
@@ -202,6 +200,15 @@ mod tests {
         (
             "the server refused bearer QwErTyUiOpAsDfGh",
             "the server refused bearer REDACTED",
+        ),
+        // A single quote closes no JSON string: the value it opens is masked in a JSON line too.
+        (
+            "{\"message\":\"login with password='hunter2'\"}",
+            "{\"message\":\"login with password='REDACTED'\"}",
+        ),
+        (
+            "{\"dsn\":\"token: 'abc'\"}",
+            "{\"dsn\":\"token: 'REDACTED'\"}",
         ),
         // A password with a `/` and no port: its end reads as a host and a path, as WHATWG's parser reads it.
         ("https://tok/en@h.example/p", "https://tok/en@h.example/p"),
