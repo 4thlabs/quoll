@@ -277,12 +277,8 @@ impl<'a> Dev<'a> {
     }
 
     fn web_stopped(&self, status: &io::Result<ExitStatus>) {
-        let said = match status {
-            Ok(status) => status.to_string(),
-            Err(error) => error.to_string(),
-        };
-
-        self.reporter.status("Stopped", format!("web.dev, {said}"));
+        self.reporter
+            .status("Stopped", format!("web.dev, {}", process::said(status)));
         self.reporter.event(&Event::Web {
             state: WebState::Stopped,
             code: process::code(status),

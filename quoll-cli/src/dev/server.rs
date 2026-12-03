@@ -289,10 +289,7 @@ impl<'a> Server<'a> {
 
         drop(running.child);
 
-        let said = match &status {
-            Ok(status) => status.to_string(),
-            Err(error) => error.to_string(),
-        };
+        let said = child::said(&status);
 
         reporter.status(
             "Stopped",
@@ -433,10 +430,7 @@ impl<'a> Server<'a> {
                 drop(child);
                 remove(&dir, reporter).await;
 
-                let said = match &status {
-                    Ok(status) => status.to_string(),
-                    Err(error) => error.to_string(),
-                };
+                let said = child::said(&status);
 
                 self.failed(
                     reporter,
