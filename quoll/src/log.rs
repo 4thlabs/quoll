@@ -25,9 +25,8 @@
 //!
 //! - a secret under a name that is neither in the list nor added with [`Scrubbed::with_keys`];
 //! - the cases where part of a secret reaches the log, which [`Scrubbed`]'s docs list with their examples: the
-//!   tail of a value that is not quoted after a byte that ends it, `password=ab,cd`, the pairs of a cookie that is not
-//!   quoted after its first, a `Digest` header that is not quoted after its first word, and a quoted value outside a
-//!   JSON member that begins with a blank;
+//!   tail of a value that is not quoted after a byte that ends it, `password=ab,cd`, a value that begins with a blank
+//!   after a quote that closes the string its name is in, and a member of a JSON line whose value is a number;
 //! - what is written elsewhere: `eprintln!`, the app's own response bodies, another layer such as an OpenTelemetry or a
 //!   Sentry exporter, whose own pipeline redacts. The span of `client::trace` records a failure's messages in
 //!   `error.message` and `error.cause_chain` as they came: an exporter sends them past the writer;
