@@ -285,22 +285,27 @@ fn values(line: &[u8], keys: &[&str], masks: &mut Vec<Mask>) {
 /// also without the letter of an escape, `\npassword`, or of a `\u` escape, `Apassword`. Its test checks that
 /// [`scan_values`] masks nothing where it finds none.
 fn may_hold_a_name(bytes: &[u8], keys: &[&str]) -> bool {
-    // The last part of each name, then a set of first letters and lengths that turns most words away at once.
-    let listed: Vec<&str> = SENSITIVE
+    // The last part of each name, then a set of first letters and lengths that turns most words away at once. A key
+    // is read as bytes, so that no cut falls inside a character of its own: `pässword` ends in `ssword`.
+    let listed: Vec<&[u8]> = SENSITIVE
         .iter()
-        .copied()
+        .map(|name| name.as_bytes())
         .chain(keys.iter().map(|key| {
             // `filter[token]` ends in `token`, `ids[]` in `ids`, as the grammar reads it.
-            let key = without_indices(key).trim_end_matches(']');
+            let mut key = without_indices(key.as_bytes());
 
-            key.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            while let Some(inner) = key.strip_suffix(b"]") {
+                key = inner;
+            }
+            key.iter()
+                .rposition(|&b| !is_name(b))
                 .map_or(key, |at| &key[at + 1..])
         }))
         .collect();
     let mut shapes = [0u64; 256];
 
     for name in &listed {
-        if let Some(&byte) = name.as_bytes().first() {
+        if let Some(&byte) = name.first() {
             shapes[usize::from(byte.to_ascii_lowercase())] |= 1 << name.len().min(63);
         }
     }
@@ -308,9 +313,7 @@ fn may_hold_a_name(bytes: &[u8], keys: &[&str]) -> bool {
     let matches = |word: &[u8]| {
         !word.is_empty()
             && shapes[usize::from(word[0].to_ascii_lowercase())] & 1 << word.len().min(63) != 0
-            && listed
-                .iter()
-                .any(|name| name.as_bytes().eq_ignore_ascii_case(word))
+            && listed.iter().any(|name| name.eq_ignore_ascii_case(word))
     };
 
     for (separator, _) in bytes
@@ -372,13 +375,12 @@ fn may_hold_a_name(bytes: &[u8], keys: &[&str]) -> bool {
     false
 }
 
-/// `key` without the indices of an array at its end, `ids[]` and `tokens[0]`, as the grammar reads a name.
-fn without_indices(mut key: &str) -> &str {
-    while let Some(inner) = key.strip_suffix(']') {
-        match inner.rfind('[') {
-            Some(open) if inner[open + 1..].bytes().all(|b| b.is_ascii_digit()) => {
-                key = &inner[..open]
-            }
+/// `key` without the indices of an array at its end, `ids[]` and `tokens[0]`, as the grammar reads a name. A key is
+/// read as bytes: it may hold any character.
+fn without_indices(mut key: &[u8]) -> &[u8] {
+    while let Some(inner) = key.strip_suffix(b"]") {
+        match inner.iter().rposition(|&b| b == b'[') {
+            Some(open) if inner[open + 1..].iter().all(u8::is_ascii_digit) => key = &inner[..open],
             _ => break,
         }
     }
@@ -780,23 +782,20 @@ impl Scan<'_> {
         let bytes = self.bytes;
         let whole = &bytes[name.start..name.whole];
         let last = &bytes[name.last.0..name.last.1];
-        let matches = |key: &str| {
-            key.as_bytes().eq_ignore_ascii_case(whole) || key.as_bytes().eq_ignore_ascii_case(last)
-        };
-        let ends_with = |key: &str| {
-            let key = key.as_bytes();
-
+        let matches =
+            |key: &[u8]| key.eq_ignore_ascii_case(whole) || key.eq_ignore_ascii_case(last);
+        let ends_with = |key: &[u8]| {
             whole.len() > key.len()
                 && whole[whole.len() - key.len()..].eq_ignore_ascii_case(key)
                 && matches!(whole[whole.len() - key.len() - 1], b'.' | b':' | b'[')
         };
-        let listed = |list: &[&str]| list.iter().any(|key| matches(key));
+        let listed = |list: &[&str]| list.iter().any(|key| matches(key.as_bytes()));
         let before = name.start.checked_sub(1).map(|at| bytes[at]);
         let in_query = matches!(before, Some(b'?' | b'&' | b'#' | b';'));
         let quoted = matches!(before, Some(b'"' | b'\''));
         let anywhere = listed(SENSITIVE) && !listed(QUERY_ONLY)
             || self.keys.iter().any(|key| {
-                let key = without_indices(key);
+                let key = without_indices(key.as_bytes());
 
                 matches(key) || ends_with(key)
             });
@@ -3403,6 +3402,52 @@ mod tests {
                 })
                 .to_string(),
             );
+        }
+    }
+
+    /// A key of the app made of the pieces of a name and of characters outside ASCII.
+    fn wide_key(rng: &mut Rng) -> String {
+        const PARTS: &[&str] = &[
+            "ä", "é", "ß", "☕", "日本", "𝄞", "pin", "p", "token", "[", "]", "[0]", ".", "::", "_",
+            "-",
+        ];
+
+        (0..1 + rng.below(5)).map(|_| rng.pick(PARTS)).collect()
+    }
+
+    #[test]
+    fn a_write_never_panics_on_a_line_or_a_key_outside_ascii() {
+        let mut rng = Rng::seeded(0x5851_f42d_4c95_7f2d);
+
+        for _ in 0..cases() / 10 {
+            let keys: Vec<String> = (0..1 + rng.below(3)).map(|_| wide_key(&mut rng)).collect();
+            // The keys written as names, among the pieces of the scan and characters outside ASCII.
+            let line: String = (0..rng.below(12))
+                .map(|_| match rng.below(4) {
+                    0 => format!(
+                        "{}={} ",
+                        rng.pick(&keys.iter().map(String::as_str).collect::<Vec<_>>()),
+                        wide_key(&mut rng)
+                    ),
+                    1 => wide_key(&mut rng),
+                    _ => pieces(&mut rng),
+                })
+                .collect();
+            let written = std::panic::catch_unwind(|| {
+                let mut writer = crate::Scrubbed::with_keys(Vec::new(), keys.clone());
+
+                std::io::Write::write_all(&mut writer, line.as_bytes())
+                    .expect("a Vec takes every write");
+                writer.into_inner()
+            });
+
+            match written {
+                Ok(bytes) => assert!(
+                    String::from_utf8(bytes).is_ok(),
+                    "{line:?} with {keys:?}: not UTF-8"
+                ),
+                Err(_) => panic!("{line:?} with {keys:?}: the write panicked"),
+            }
         }
     }
 
