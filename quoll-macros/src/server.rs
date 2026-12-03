@@ -492,7 +492,7 @@ fn route_call(
         // Spanned on the type, as a type that is not `Deserialize` is the mistake an error names then.
         let read = Ident::new(kind.method, ty.span());
         // A body that may hold fixed fields is read with the route's, which may be none.
-        let fields = kind.format.map(|_| quote! { const { #info.fields } });
+        let fields = kind.holds_fields.then(|| quote! { const { #info.fields } });
 
         reads.push(quote_spanned! {ty.span()=>
             let #name = #request.#read::<#ty>(#fields).await?;

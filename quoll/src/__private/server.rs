@@ -96,10 +96,13 @@ impl PathParams {
     /// A 400 when its text is not a `T`. A 500, logged, when `T` is not read from text, as a struct, or the path has
     /// no parameter `name`, which the route's own path always gives.
     pub fn read<T: DeserializeOwned>(&self, name: &'static str) -> Result<T> {
+        // The route's own capture is the last of its name: a router it is nested in, under `/tenants/{id}`, lists its
+        // own first.
         let text = self
             .0
             .iter()
-            .find_map(|(key, value)| (key == name).then_some(value));
+            .filter_map(|(key, value)| (key == name).then_some(value))
+            .last();
 
         text::from_text(text).map_err(|error| match error {
             text::TextError::Invalid(message) => Error::bad_request(format!(

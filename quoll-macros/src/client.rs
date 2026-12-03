@@ -274,7 +274,9 @@ fn method(cx: &Cx, index: usize, route: &Route, shape: &Ident) -> TokenStream {
         let write = Ident::new(method, ty.span());
         let fallible = kind.fallible.then(|| quote! { ? });
         // A body that may hold fixed fields is written with the route's, which may be none.
-        let fields = kind.format.map(|_| quote! { , const { #info.fields } });
+        let fields = kind
+            .holds_fields
+            .then(|| quote! { , const { #info.fields } });
 
         quote_spanned! {ty.span()=> .#write(#name #fields) #fallible }
     });
