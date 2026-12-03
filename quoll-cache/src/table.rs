@@ -1,4 +1,5 @@
-//! The state of a cache's keys: one table, under the family's one lock, and the only place a key's state lives.
+//! The state of a shard's keys: one table per shard of a family, under its own lock, and the only place a key's state
+//! lives.
 //!
 //! An [`Entry`] holds all of a key's state: the kept value, the running load, the load asked for (`next`), the end of
 //! a `refresh_after` window, what follows the changes, and the record of its worker. A window and a warm reload are
@@ -88,12 +89,13 @@ pub(crate) async fn outcome<V: Clone>(mut done: Done<V>) -> Result<V, Error> {
     ended.map(|kept| kept.value.clone())
 }
 
-/// The table of a family: its keys, least recently read first.
+/// The table of a shard: its keys, least recently read first.
 pub(crate) struct Table<K, V> {
     entries: Keys<K, Entry<V>>,
     /// The keys it holds at most, but for those whose load runs or is about to start.
     capacity: usize,
-    /// The ids of the loads and of the workers, unique in the cache: an orphan's ids never match a new entry's.
+    /// The ids of the loads and of the workers, unique in the shard, which a key never leaves: an orphan's ids never
+    /// match a new entry's.
     ids: u64,
     /// The entries whose load runs. When every entry but a new one loads, an eviction has nothing to look for, and
     /// when every entry but the one whose load ended loads, it has that one alone: a burst of loads past the bound

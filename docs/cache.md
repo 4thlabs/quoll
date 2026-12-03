@@ -137,7 +137,7 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 - **Never**: a time 100 years away or more is no time at all. Such a window, reload or wait never comes.
 - **Evictable**: the key has no running load, no orphan, and no asked load whose worker exists.
 - **Shard**: a cache has one shard per 64 keys of its capacity, 16 at most and one at least. The key's hash picks its
-  shard. Each shard holds an equal part of the capacity, and the parts add up to it.
+  shard. Each shard holds a part of the capacity: the parts differ by one key at most, and add up to it.
 - **A call of the key**: every method of the cache that names the key, and each `next()` of its `Changes`. A call
   made from a runtime gives the key a worker there, when the key is due and has none. A call made off a runtime
   leaves the work in the key until its next call.
@@ -438,7 +438,8 @@ fn main() {
 - A load running then still answers its readers, and keeps nothing (row 18). A refresh asked before the invalidation
   still loads once that load ends, and its value is kept: a key has one load at a time.
 - `invalidate_entries_if(predicate)` invalidates each key for which `predicate` is true. `invalidate_all()`
-  invalidates every key.
+  invalidates every key. Both go over the shards one after the other, not all at one moment: a key made by a read
+  while they run may be invalidated or kept.
 
 ### Tags
 
@@ -543,14 +544,22 @@ async fn main() {
 
 - A cache holds 10 000 keys at most. `max_capacity(n)` sets another bound.
 - A new key past its shard's part of the bound, and the end of each load past it, evict the key of that shard least
-  recently read, with its value and its warm reloads (row 19). A cache of 128 keys or more has several shards (Shard,
-  in the model): it may evict a key while it holds a few keys fewer than its bound, 2 % to 6 % fewer when it was read
-  as many distinct keys as its bound, and it always keeps the last 1/16 of its bound read, whatever their shards. A
-  key whose load runs or is about to start is not evicted, nor one whose load still runs after an invalidation, nor
-  the key just made: the keys that load together stay past the bound until their loads end.
-- With fewer keys than the loads that run at once, a key whose load ends is evicted at once, even one read more
-  recently than the keys that load. With `max_capacity(1)` and a long load of one key running, each read of another
-  key loads it.
+  recently read, with its value and its warm reloads (row 19). A key whose load runs or is about to start is not
+  evicted, nor one whose load still runs after an invalidation, nor the key just made: the keys that load together
+  stay past the bound until their loads end.
+- A cache of 128 keys or more has several shards (Shard, in the model). The hash of a key picks its shard, so a shard
+  may get more keys than its part and evict while the cache holds fewer keys than its bound. After reads of as many
+  distinct keys as its bound, a cache holds fewer on average: 3.2 % fewer at 128 keys, 4.8 % at 1 000, 2.2 % at
+  5 000, 1.6 % at 10 000 and 0.5 % at 100 000. It always keeps the last 1/16 of its bound read, whatever their
+  shards.
+- Set the bound above the keys that are read again and again. A shard with more of them than its part evicts each in
+  turn: with as many keys as the bound read in a loop, about half the reads load. With a bound 10 % above the keys,
+  about one read in 5 still loads up to 1 000 keys, 4 % at 5 000 keys and under 1 % at 10 000. With a bound 25 % above
+  them, under 3 % of the reads load up to 1 000 keys. The fix of this is
+  [#176](https://github.com/4thlabs/quoll/issues/176).
+- With fewer keys in a shard's part than the loads of that shard that run at once, a key whose load ends is evicted
+  at once, even one read more recently than the keys that load. With `max_capacity(1)` and a long load of one key
+  running, each read of another key loads it.
 - `max_capacity(0)` keeps no value: a load answers its readers alone, and each key is evicted as its last load ends.
   Its followers are told no value, and end with `None` then. A refresh asked while a load runs keeps the key until
   that refresh's load ends, still with no value. A key that is only followed never loads: its followers wait until

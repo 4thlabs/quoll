@@ -134,14 +134,17 @@ where
         });
     }
 
+    /// Invalidates every key, one shard after the other: no row promises that the keys go at one moment, and a lock on
+    /// every shard at once would stop every read of the cache.
     pub(crate) fn invalidate_all(&self) {
         for shard in 0..self.inner.tables.len() {
             self.remove(shard, Table::all);
         }
     }
 
-    /// Invalidates each key that `predicate` holds. The predicate is the user's code: it runs out of the lock, on the
-    /// keys as they are stored, then each key chosen is found again as the same `Arc`.
+    /// Invalidates each key that `predicate` holds, one shard after the other, as `invalidate_all` does. The predicate
+    /// is the user's code: it runs out of the locks, on the keys as they are stored, then each key chosen is found again
+    /// as the same `Arc`.
     pub(crate) fn invalidate_where(&self, predicate: impl Fn(&K) -> bool) {
         let keys: Vec<_> = (0..self.inner.tables.len())
             .flat_map(|shard| self.inner.lock_shard(shard).keys())
@@ -338,7 +341,56 @@ impl<K, V> Clone for Family<K, V> {
 
 #[cfg(test)]
 mod tests {
-    use super::parts;
+    use std::hash::BuildHasher;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::{Family, Loader, parts};
+    use crate::Policy;
+
+    // Model: row 19, holds 7.
+    #[tokio::test(start_paused = true)]
+    async fn a_key_past_its_shards_part_evicts_the_oldest_key_of_that_shard_alone() {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&loads);
+        let loader: Loader<u32, u32> = Arc::new(move |key| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move { Ok(key) })
+        });
+        let family = Family::new(
+            Arc::new(|_: &u32, _: &u32| Policy::fresh(Duration::from_secs(60))),
+            loader,
+            128,
+        );
+        // Two shards of 64 keys: the keys of each, sorted by the family's own hasher.
+        let shard = |key: &u32| family.inner.shard(family.inner.hasher.hash_one(key));
+        let (first, second): (Vec<u32>, Vec<u32>) = (0..1_000).partition(|key| shard(key) == 0);
+
+        // The oldest key of the cache is in the second shard, and the first shard gets one key past its part: the
+        // cache holds 75 keys, under its bound of 128.
+        let read = [second[0]].into_iter().chain(first[..65].iter().copied());
+        for key in read.chain(second[1..10].iter().copied()) {
+            family.get(key).await.unwrap();
+        }
+        assert_eq!(loads.load(Ordering::Relaxed), 75);
+
+        for key in second[..10].iter().chain(&first[1..65]) {
+            family.get(*key).await.unwrap();
+        }
+        assert_eq!(
+            loads.load(Ordering::Relaxed),
+            75,
+            "every key but the first shard's oldest is kept"
+        );
+
+        family.get(first[0]).await.unwrap();
+        assert_eq!(
+            loads.load(Ordering::Relaxed),
+            76,
+            "the first shard's oldest key was evicted"
+        );
+    }
 
     #[test]
     fn a_cache_has_one_shard_per_64_keys_of_capacity_and_16_at_most() {
