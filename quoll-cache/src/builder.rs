@@ -66,13 +66,15 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
         }
     }
 
-    /// Each cache holds `keys` keys at most, but for the keys whose load runs or is about to start. A new key past the
-    /// bound, and the end of each load past it, evict the keys least recently read, with their values and their warm
-    /// reloads (row 19 of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model)). The bound
-    /// counts keys, not bytes.
+    /// Each cache holds `keys` keys at most, but for the keys whose load runs or is about to start, the keys whose
+    /// load still runs after an invalidation, and the key just made. A new key past the bound, and the end of each load
+    /// past it, evict the keys least recently read, with their values and their warm reloads (row 19 of
+    /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model)). The bound counts keys, not
+    /// bytes.
     ///
-    /// Zero keeps nothing: each key is evicted as its load ends. Its readers share that load, and its followers end.
-    /// Each [`build`](CacheBuilder::build) of such a cache logs it at `WARN`.
+    /// Zero keeps no value: a load answers its readers alone, and each key is evicted as its last load ends. Its
+    /// followers are told no value, and end then. Each [`build`](CacheBuilder::build) of such a cache logs it at
+    /// `WARN`.
     #[must_use]
     pub fn max_capacity(&self, keys: usize) -> Self {
         let capacity = keys;

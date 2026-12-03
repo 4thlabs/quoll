@@ -789,7 +789,8 @@ impl Model {
             End::Ok { content, policy } => {
                 entry.failed = None;
                 entry.failure = None;
-                entry.kept = Some(Kept {
+                // Kept: a cache of capacity zero keeps no value, even for a key past the bound for its asked load.
+                entry.kept = (self.cap > 0).then_some(Kept {
                     load: id,
                     content,
                     policy: POLICIES[policy as usize],

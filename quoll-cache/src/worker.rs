@@ -7,7 +7,7 @@
 //! The table decides each step, under the lock. The user's code runs out of it, and a panic in it is caught: the
 //! key's `Clone`, the loader and the expiry in one `catch_unwind`, and the `Display` of a failure logged in another.
 //! The `Drop` of what a load replaced runs out of the lock too, and is not caught: a `Drop` that panics is the app's
-//! bug. What follows the changes is told by the table, under the lock, as the load ends: what runs after the lock is
+//! bug. It ends the worker as a panic does, and the key's work waits for the key's next call. What follows the changes is told by the table, under the lock, as the load ends: what runs after the lock is
 //! the user's code alone, and nothing of the key's state waits for it.
 //! The worker finds its entry by the key's stored hash and as the same `Arc`, with no `Hash` or `Eq` of the user's. It
 //! then goes on to the key's next load. As the loads of a key run in turn, a key's values are kept and told in the

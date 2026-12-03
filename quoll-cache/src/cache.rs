@@ -49,9 +49,10 @@ use crate::{Changes, Error, Refresh};
 /// `#[tokio::test]` turn on. On a runtime without them, the worker of a warm key or of a window panics in tokio as it
 /// goes to sleep, and the read itself still returns. tokio gives no way to check it beforehand.
 ///
-/// A cache holds 10 000 keys at most, or the bound of [`max_capacity`](crate::CacheBuilder::max_capacity). A new key
-/// past the bound, and the end of each load past it, evict the key least recently read, with its value and its warm
-/// reloads.
+/// A cache holds 10 000 keys at most, or the bound of [`max_capacity`](crate::CacheBuilder::max_capacity), but for the
+/// keys whose load runs or is about to start, the keys whose load still runs after an invalidation, and the key just
+/// made. A new key past the bound, and the end of each load past it, evict the key least recently read, with its value
+/// and its warm reloads.
 ///
 /// [The model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model) gives the state of a key, and the row of each call and each event.
 pub struct Cache<V, K: Shape = One> {

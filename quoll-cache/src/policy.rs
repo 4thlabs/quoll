@@ -15,7 +15,9 @@ use std::time::Duration;
 ///
 /// These are the Age, the Reload time and the Wait of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model). A `fresh` of zero and no `stale` gives a value
 /// expired at once: it is kept as any expired value is, and each read waits for a load, which the readers that come
-/// during it share.
+/// during it share. Such a cache, `COALESCE` below, keeps the last value of each key until the capacity evicts it, up
+/// to 10 000 keys by default: for coalescing alone, a small
+/// [`max_capacity`](crate::CacheBuilder::max_capacity) bounds that memory.
 ///
 /// ```
 /// use std::time::Duration;
@@ -32,7 +34,8 @@ use std::time::Duration;
 /// const AHEAD: Policy = Policy::fresh(MINUTE).warm();
 /// /// An informer: loaded at the start, reloaded at each event, and every 9 minutes as the net for a lost event.
 /// const INFORMER: Policy = Policy::fresh(Duration::from_secs(600)).stale(Duration::MAX).warm();
-/// /// Coalescing alone.
+/// /// Coalescing alone. Each value is kept, expired, until the capacity evicts it: give such a cache a small
+/// /// `max_capacity`.
 /// const COALESCE: Policy = Policy::fresh(Duration::ZERO);
 /// # let _ = (TTL, SWR, AHEAD, INFORMER, COALESCE);
 /// ```
@@ -96,8 +99,9 @@ impl Policy {
     /// ends the wait. 2 s by default.
     ///
     /// A `first` above `fresh` is kept. `Duration::ZERO` tries again at the next read, and a warm reload 100 ms after
-    /// the failed load: 10 times a second at most against a source that fails. A wait of 100 years or more never
-    /// ends.
+    /// the failed load. Against a source that keeps failing, a warm or followed key then loads 10 times a second with
+    /// no reader, and each of those failures is logged at `WARN`: about 10 lines a second per key. A wait of 100 years
+    /// or more never ends.
     ///
     /// ```
     /// use std::time::Duration;
