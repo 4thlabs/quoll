@@ -70,11 +70,13 @@ impl<S: Clone, X, G: Clone> CacheBuilder<S, X, G> {
     /// load still runs after an invalidation, and the key just made. A new key past the bound, and the end of each load
     /// past it, evict the keys least recently read, with their values and their warm reloads (row 19 of
     /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model)). The bound counts keys, not
-    /// bytes.
+    /// bytes. With fewer keys than the loads that run at once, a key whose load ends is evicted at once, even one read
+    /// more recently: with `max_capacity(1)` and a long load of one key running, each read of another key loads it.
     ///
     /// Zero keeps no value: a load answers its readers alone, and each key is evicted as its last load ends. Its
-    /// followers are told no value, and end then. Each [`build`](CacheBuilder::build) of such a cache logs it at
-    /// `WARN`.
+    /// followers are told no value, and end then. A key that is only followed never loads: its followers wait until
+    /// another key is made or a load ends, which evicts it. Each [`build`](CacheBuilder::build) of such a cache logs it
+    /// at `WARN`.
     #[must_use]
     pub fn max_capacity(&self, keys: usize) -> Self {
         let capacity = keys;

@@ -54,7 +54,8 @@ use crate::{Changes, Error, Refresh};
 /// made. A new key past the bound, and the end of each load past it, evict the key least recently read, with its value
 /// and its warm reloads.
 ///
-/// [The model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model) gives the state of a key, and the row of each call and each event.
+/// [The model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model) gives the state of a key, and the
+/// row of each call and each event.
 pub struct Cache<V, K: Shape = One> {
     pub(crate) family: Family<K::Inner, V>,
 }
@@ -149,7 +150,8 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
 
     /// Starts a load once `window` has passed. The `refresh_after` calls that come meanwhile join it, so that the
     /// events of a burst give one load. The value invalidated during the window is not loaded. A window of 100 years or
-    /// more never ends. Rows 7, 8 and 14 of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
+    /// more never ends. Rows 7, 8 and 14 of
+    /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
     pub fn refresh_after(&self, window: Duration) {
         self.family.refresh_after((), window);
     }
@@ -193,7 +195,8 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     /// the kept value meanwhile.
     ///
     /// Awaited, the [`Refresh`] gives the value of a load that started after the call, or that load's error. Dropped,
-    /// the load runs all the same. Row 6 of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
+    /// the load runs all the same. Row 6 of
+    /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
     pub fn refresh(&self, key: K) -> Refresh<V> {
         Refresh::new(self.family.refresh(key))
     }
@@ -202,8 +205,8 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     /// it. The key invalidated during the window is not loaded. A window of 100 years or more never ends. Rows 7, 8
     /// and 14 of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
     ///
-    /// A key with no entry yet gets one, which counts toward [`max_capacity`](crate::CacheBuilder::max_capacity) as a read
-    /// key does: many keys that are never read evict the values that are.
+    /// A key with no entry yet gets one, which counts toward [`max_capacity`](crate::CacheBuilder::max_capacity) as a
+    /// read key does: many keys that are never read evict the values that are.
     pub fn refresh_after(&self, key: K, window: Duration) {
         self.family.refresh_after(key, window);
     }
@@ -215,8 +218,8 @@ impl<V: Clone + Send + Sync + 'static, K: Key> Cache<V, K> {
     /// While one of its [`Changes`] lives, the key is reloaded as a [warm](crate::Policy::warm) one is. Rows 9 to 11
     /// and rule F of [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model).
     ///
-    /// A key with no entry yet gets one, which counts toward [`max_capacity`](crate::CacheBuilder::max_capacity) as a read
-    /// key does: many keys that are never read evict the values that are.
+    /// A key with no entry yet gets one, which counts toward [`max_capacity`](crate::CacheBuilder::max_capacity) as a
+    /// read key does: many keys that are never read evict the values that are.
     #[must_use]
     pub fn changes(&self, key: K) -> Changes<V>
     where

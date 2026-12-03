@@ -832,8 +832,14 @@ impl<K, V> Table<K, V> {
         }
 
         self.leave(at, dropped);
-        // Its load ended with its worker: the table past its bound evicts.
-        self.evict(None, None, dropped);
+
+        // Its load ended with its worker: the table past its bound evicts. Not after a panic: the guard runs as the
+        // worker unwinds, where a `Drop` of an evicted key that panics would abort. The next new key or the next end
+        // of a load evicts then.
+        if stopped {
+            self.evict(None, None, dropped);
+        }
+
         next
     }
 }
