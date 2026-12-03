@@ -11,9 +11,8 @@ use quote::{format_ident, quote, quote_spanned};
 use syn::{Ident, ext::IdentExt, spanned::Spanned};
 
 use crate::borrowed;
-use crate::descriptor::{Cx, GroupRef, descriptor_name, table};
+use crate::descriptor::{Cx, GroupRef, descriptor_name, info, table};
 use crate::docs::{doc_attrs, route_docs};
-use crate::fields::route_fields;
 use crate::model::{Api, Bounds, Param, Route, is_vec};
 use crate::scheme::{scheme_type, schemes_type};
 
@@ -342,7 +341,7 @@ fn serve_fn(cx: &Cx) -> TokenStream {
         .routes
         .iter()
         .enumerate()
-        .map(|(index, route)| route_call(&routes_table, index, route, &caches));
+        .map(|(index, route)| route_call(&descriptor, &routes_table, index, route, &caches));
 
     quote! {
         impl<__QuollService: #server_trait> ::quoll::__private::server::Serve<__QuollService> for #descriptor {
@@ -365,9 +364,18 @@ fn serve_fn(cx: &Cx) -> TokenStream {
     }
 }
 
-/// `.route::<Schemes, _, _>(&ROUTE, handler)`: the handler authenticates the request, reads the path, the query and
-/// the body, calls the service and answers; a 401 carries the challenges of `Schemes`, and every answer the route.
-fn route_call(routes: &Ident, index: usize, route: &Route, caches: &Caches) -> TokenStream {
+/// `.route::<Schemes, _, _>(&ROUTE, &INFO, handler)`: the handler authenticates the request, reads the path, the
+/// query and the body, calls the service and answers; a 401 carries the challenges of `Schemes`, and every answer the
+/// route. `INFO` is the route as the group's descriptor says it, whose fixed fields serve it beside the routes of its
+/// method and path.
+fn route_call(
+    descriptor: &Ident,
+    routes: &Ident,
+    index: usize,
+    route: &Route,
+    caches: &Caches,
+) -> TokenStream {
+    let info = info(descriptor, index);
     let names = Names {
         service: Ident::new("service", Span::mixed_site()),
         request: Ident::new("request", Span::mixed_site()),
@@ -497,7 +505,7 @@ fn route_call(routes: &Ident, index: usize, route: &Route, caches: &Caches) -> T
         // Spanned on the type, as a type that is not `Deserialize` is the mistake an error names then.
         let read = Ident::new(kind.method, ty.span());
         // A body that may hold fixed fields is read with the route's, which may be none.
-        let fields = kind.format.map(|_| route_fields(route));
+        let fields = kind.format.map(|_| quote! { const { #info.fields } });
 
         reads.push(quote_spanned! {ty.span()=>
             let #name = #request.#read::<#ty>(#fields).await?;
@@ -552,26 +560,7 @@ fn route_call(routes: &Ident, index: usize, route: &Route, caches: &Caches) -> T
         }
     };
 
-    // A route with fixed fields is served beside the ones of its method and path, by the fields its body holds.
-    let format = route
-        .body()
-        .and_then(|(_, kind)| kind.format)
-        .filter(|_| !route.fields.is_empty());
-    let Some(format) = format else {
-        return quote! {
-            .route::<#challenges, _, _>(&#routes[#index], #handler)
-        };
-    };
-
-    let fields = route_fields(route);
-    let format = Ident::new(format, Span::call_site());
-
     quote! {
-        .route_with::<#challenges, _, _>(
-            &#routes[#index],
-            #fields,
-            ::quoll::__private::server::Format::#format,
-            #handler,
-        )
+        .route::<#challenges, _, _>(&#routes[#index], const { &#info }, #handler)
     }
 }

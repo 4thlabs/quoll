@@ -1,6 +1,6 @@
-//! What the fixed headers of a contract become: the headers each route takes, as the client, the descriptor and the
-//! document name them, whatever the features, and the compile-time checks of the values written as constants, which
-//! the macro does not see.
+//! What the fixed headers of a contract become: the api's, and the headers each route takes, which the descriptor
+//! writes once whatever the features, for the client and the document to read, and the compile-time checks of the
+//! values written as constants, which the macro does not see.
 
 use proc_macro2::TokenStream;
 use quote::{ToTokens, quote, quote_spanned};

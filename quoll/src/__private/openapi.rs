@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 
 use crate::__private::const_eq::same;
 use crate::__private::fields::Field;
-use crate::__private::headers::{Fixed, RouteHeaders};
+use crate::__private::group::{RouteInfo, Verb};
+use crate::__private::headers::Fixed;
 use crate::__private::join::Join;
 use crate::openapi::{Document, SecurityScheme};
 
@@ -92,22 +93,15 @@ pub struct Group {
 /// A route: an operation of the document.
 #[derive(Debug)]
 pub struct Route {
-    /// The operation id, `notes_get`.
-    pub id: &'static str,
-    /// The method, in lowercase as OpenAPI writes it.
-    pub method: &'static str,
-    /// The path below the api's prefix, without the query: `/notes/{id}`, and empty for `"/"`.
-    pub path: &'static str,
+    /// What the group's descriptor says of it: its operation id, method and path, its fixed headers and the fixed
+    /// fields of its body.
+    pub info: &'static RouteInfo,
     /// Its `///` comments.
     pub docs: &'static [&'static str],
     /// Its parameters, in the order the contract writes them; the body is not one.
     pub params: &'static [Param],
-    /// The fixed headers it takes, beside its api's.
-    pub headers: RouteHeaders,
     /// Its body, if it reads one.
     pub body: Option<Body>,
-    /// The fixed fields of its body, `#[body("name" = value)]`.
-    pub fields: &'static [Field],
     /// Its result.
     pub reply: Reply,
     /// Whether the handler's value may be empty, so that a 204 answers it beside its own status, as
@@ -310,7 +304,7 @@ pub fn document(api: &'static Api) -> Document {
 
         for route in group.routes {
             let operation = builder.operation(group, route);
-            let path = match (api.prefix, route.path) {
+            let path = match (api.prefix, route.info.path) {
                 ("", "") => "/".to_owned(),
                 (prefix, path) => format!("{prefix}{path}"),
             };
@@ -319,7 +313,7 @@ pub fn document(api: &'static Api) -> Document {
                 .or_insert_with(|| Value::Object(Map::new()));
 
             if let Some(item) = item.as_object_mut() {
-                item.insert(route.method.into(), operation);
+                item.insert(route.info.method.as_str().to_ascii_lowercase(), operation);
             }
         }
     }
@@ -434,7 +428,7 @@ impl Builder {
 
     fn operation(&mut self, group: &Group, route: &Route) -> Value {
         let mut operation = Map::new();
-        operation.insert("operationId".into(), route.id.into());
+        operation.insert("operationId".into(), route.info.id.into());
         operation.insert("tags".into(), json!([group.name]));
 
         let (summary, description) = summary(route.docs);
@@ -451,7 +445,7 @@ impl Builder {
         }
 
         if let Some(body) = &route.body {
-            operation.insert("requestBody".into(), self.body(body, route.fields));
+            operation.insert("requestBody".into(), self.body(body, route.info.fields));
         }
 
         operation.insert("responses".into(), self.responses(route));
@@ -486,7 +480,7 @@ impl Builder {
             }
         }
 
-        for fixed in route.headers.sent(self.headers) {
+        for fixed in route.info.fixed.sent(self.headers) {
             let described = ["Accept", "Content-Type", "Authorization"]
                 .iter()
                 .chain(route.params.iter().filter_map(|param| match param.place {
@@ -577,7 +571,7 @@ impl Builder {
         }
 
         let reads = !route.params.is_empty() || route.body.is_some();
-        let changes = !matches!(route.method, "get" | "head" | "options");
+        let changes = !matches!(route.info.method, Verb::Get | Verb::Head | Verb::Options);
         let forbidden = route.auth.as_ref().is_some_and(|auth| {
             let checks_origin = auth.schemes.iter().any(|scheme| scheme.checks_origin);
 
