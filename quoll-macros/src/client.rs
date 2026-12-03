@@ -11,10 +11,9 @@ use quote::{format_ident, quote, quote_spanned};
 use syn::{Ident, Lifetime, Type, ext::IdentExt, spanned::Spanned};
 
 use crate::borrowed;
-use crate::descriptor::{Cx, table};
+use crate::descriptor::{Cx, descriptor_name, info, table};
 use crate::docs::{doc_attrs, route_docs};
-use crate::fields::route_fields;
-use crate::headers::{api_headers, route_headers};
+use crate::headers::api_headers;
 use crate::model::{Api, Param, Route, peel};
 use crate::path::Segment;
 
@@ -245,6 +244,7 @@ pub(crate) fn called_items(cx: &Cx) -> TokenStream {
 fn method(cx: &Cx, index: usize, route: &Route, shape: &Ident) -> TokenStream {
     let signature = signature(cx, route);
     let error = error_type(cx, route);
+    let info = info(&descriptor_name(&cx.group.name), index);
 
     let path_calls = path_calls(route);
     let (query_type, query_call) = query(route).unzip();
@@ -274,15 +274,10 @@ fn method(cx: &Cx, index: usize, route: &Route, shape: &Ident) -> TokenStream {
         let write = Ident::new(method, ty.span());
         let fallible = kind.fallible.then(|| quote! { ? });
         // A body that may hold fixed fields is written with the route's, which may be none.
-        let fields = kind.format.map(|_| {
-            let fields = route_fields(route);
-
-            quote! { , #fields }
-        });
+        let fields = kind.format.map(|_| quote! { , const { #info.fields } });
 
         quote_spanned! {ty.span()=> .#write(#name #fields) #fallible }
     });
-    let fixed = route_headers(cx.group, route);
     let accept = route.reply.as_deref().map(|returned| {
         let media_type = Ident::new(returned.kind().accept, returned.served.span());
 
@@ -337,7 +332,7 @@ fn method(cx: &Cx, index: usize, route: &Route, shape: &Ident) -> TokenStream {
                         #query_struct
                         #(#headers)*
                         #body
-                        .fixed(self.headers, &const { #fixed })
+                        .fixed(self.headers, const { &#info.fixed })
                         #accept
                         #upgrade
                 ),

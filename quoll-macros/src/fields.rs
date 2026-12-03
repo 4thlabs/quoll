@@ -1,5 +1,5 @@
-//! What the fixed fields of a body become: the fields of each route, as the client, the server, the descriptor and
-//! the document name them, whatever the features.
+//! What the fixed fields of a body become: the fields of each route, which the descriptor writes once whatever the
+//! features, for the client, the server and the document to read.
 
 use proc_macro2::{Literal, TokenStream};
 use quote::quote;

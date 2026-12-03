@@ -3,7 +3,7 @@
 //! of its groups, builds their tables of routes under its prefix, and checks the groups of other blocks against each
 //! other at compile time.
 
-use proc_macro2::{Span, TokenStream};
+use proc_macro2::{Literal, Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::{Ident, LitStr, ext::IdentExt};
 
@@ -119,6 +119,15 @@ pub(crate) fn expand(cx: &Cx) -> TokenStream {
             };
         }
     }
+}
+
+/// The route at `index` of the group whose descriptor is `descriptor`, a place of type
+/// `quoll::__private::group::RouteInfo`, which the document, the server and the client read rather than write it again:
+/// `&#info.fixed` in a `const` block is the route's fixed headers.
+pub(crate) fn info(descriptor: &Ident, index: usize) -> TokenStream {
+    let index = Literal::usize_unsuffixed(index);
+
+    quote! { <#descriptor as ::quoll::__private::group::Group>::INFO.routes[#index] }
 }
 
 /// A route below the api's prefix, as the api reads it.

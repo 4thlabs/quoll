@@ -8,9 +8,8 @@ use quote::{quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::{Ident, LitStr, Type, ext::IdentExt};
 
-use crate::descriptor::{Cx, below_prefix, descriptor_name};
-use crate::fields::route_fields;
-use crate::headers::{api_headers, route_headers};
+use crate::descriptor::{Cx, descriptor_name, info};
+use crate::headers::api_headers;
 use crate::model::{Api, Group, Param, ParamKind, Route, SchemeKind, is_vec, option_inner};
 use crate::scheme::scheme_type;
 
@@ -264,10 +263,12 @@ fn param_schema(param: &Param) -> Option<&Type> {
 fn group_description(group: &Group) -> TokenStream {
     let name = group.name.unraw().to_string();
     let docs = &group.docs.0;
+    let descriptor = descriptor_name(&group.name);
     let routes = group
         .routes
         .iter()
-        .map(|route| route_description(group, route));
+        .enumerate()
+        .map(|(index, route)| route_description(&descriptor, index, route));
 
     quote! {
         ::quoll::__private::openapi::Group {
@@ -278,10 +279,8 @@ fn group_description(group: &Group) -> TokenStream {
     }
 }
 
-fn route_description(group: &Group, route: &Route) -> TokenStream {
-    let id = route.operation_id(group);
-    let method = route.method.as_str().to_ascii_lowercase();
-    let path = below_prefix(route);
+fn route_description(descriptor: &Ident, index: usize, route: &Route) -> TokenStream {
+    let info = info(descriptor, index);
     let docs = &route.docs.0;
     let params = route.params.iter().filter_map(param_description);
     let body = match route.body() {
@@ -350,19 +349,12 @@ fn route_description(group: &Group, route: &Route) -> TokenStream {
         }
     };
 
-    let headers = route_headers(group, route);
-    let fields = route_fields(route);
-
     quote! {
         ::quoll::__private::openapi::Route {
-            id: #id,
-            method: #method,
-            path: #path,
+            info: &#info,
             docs: &[#(#docs),*],
             params: &[#(#params),*],
-            headers: #headers,
             body: #body,
-            fields: #fields,
             reply: #reply,
             may_be_empty: #may_be_empty,
             auth: #auth,
@@ -470,7 +462,9 @@ mod tests {
         });
 
         for expected in [
-            r#"id : "notes_get" , method : "get" , path : "/notes/{id}""#,
+            // The descriptor's route, which says the operation id, the method and the path once.
+            r#"info : & < __QuollGroupNotes as :: quoll :: __private :: group :: Group > :: INFO . routes [0]"#,
+            r#"id : "notes_get" , function : "get" , method : :: quoll :: __private :: group :: Verb :: Get , path : "/notes/{id}""#,
             r#"name : "id" , place : :: quoll :: __private :: openapi :: Place :: Path , schema : :: quoll :: __private :: openapi :: schema :: < i64 >"#,
             r#"name : "page" , place : :: quoll :: __private :: openapi :: Place :: Query { required : false } , schema : :: quoll :: __private :: openapi :: schema :: < u32 >"#,
             r#"name : "X-Trace" , place : :: quoll :: __private :: openapi :: Place :: Header { required : true }"#,

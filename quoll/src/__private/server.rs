@@ -22,6 +22,7 @@ use crate::__private::content_type::{
     self, FORM, JSON, MULTIPART, OCTET_STREAM, PROBLEM, TEXT, TEXT_UTF8, media_type_value,
 };
 use crate::__private::fields::{self, Field};
+use crate::__private::group::{BodyInfo, RouteInfo};
 use crate::__private::known::{IsAccepted, IsBytes, IsCreated, IsForm, IsText};
 use crate::__private::read::{Deserialized, Read};
 use crate::__private::text;
@@ -92,7 +93,7 @@ struct Fielded {
 
 /// How a body with fixed fields is read: the format its fields are looked for in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Format {
+enum Format {
     /// JSON.
     Json,
     /// A form, `Form<T>`.
@@ -100,6 +101,15 @@ pub enum Format {
 }
 
 impl Format {
+    /// The format of a route's `body` when it may hold fixed fields: its JSON or a form, not text or bytes.
+    fn of(body: BodyInfo) -> Option<Self> {
+        match body {
+            BodyInfo::Of(JSON) => Some(Self::Json),
+            BodyInfo::Of(FORM) => Some(Self::Form),
+            BodyInfo::Of(_) | BodyInfo::Bytes | BodyInfo::None => None,
+        }
+    }
+
     /// Whether `body`, of this format, holds `fields`.
     ///
     /// # Errors
@@ -297,40 +307,21 @@ impl<S: Send + Sync + 'static> Group<S> {
         }
     }
 
-    /// Serves `route` with `handler`, given the service and the request. An error it returns is answered as a
-    /// problem; a 401 carries a `WWW-Authenticate` challenge for each scheme of `C`, the schemes the route takes, as
-    /// RFC 9110 asks, and none on a route that takes no scheme, `()`. Every answer carries the route in its
-    /// extensions, where a layer reads it, and the span of `server::trace` names its operation.
+    /// Serves `route`, which `info` describes, with `handler`, given the service and the request. An error it returns
+    /// is answered as a problem; a 401 carries a `WWW-Authenticate` challenge for each scheme of `C`, the schemes the
+    /// route takes, as RFC 9110 asks, and none on a route that takes no scheme, `()`. Every answer carries the route in
+    /// its extensions, where a layer reads it, and the span of `server::trace` names its operation.
+    ///
+    /// A route whose body holds fixed fields, `#[body(...)]`, is served by itself when no other route has its method
+    /// and path, else beside the ones that have, each body served by the route whose fields it holds.
     ///
     /// # Panics
     ///
     /// When axum refuses the route's method or its path, which the macro has checked it would not.
-    pub fn route<C, F, Fut>(mut self, route: &'static Route, handler: F) -> Self
-    where
-        C: Challenges,
-        F: Fn(Arc<S>, Request) -> Fut + Clone + Send + Sync + 'static,
-        Fut: Future<Output = Result<Response>> + Send + 'static,
-    {
-        let method = MethodFilter::try_from(route.method().clone())
-            .expect("the macro writes a method axum serves");
-        let endpoint = self.endpoint::<C, F, Fut>(route, handler);
-
-        self.routes.paths.push(route.path());
-        self.routes.router = self
-            .routes
-            .router
-            .route(route.path(), on(method, move |request| endpoint(request)));
-        self
-    }
-
-    /// Serves `route`, whose body, of `format`, holds the fixed `fields`, with `handler`, as [`Group::route`] serves
-    /// any other: by itself when no other route has its method and path, else beside the ones that have, each body
-    /// served by the route whose fields it holds.
-    pub fn route_with<C, F, Fut>(
+    pub fn route<C, F, Fut>(
         mut self,
         route: &'static Route,
-        fields: &'static [Field],
-        format: Format,
+        info: &'static RouteInfo,
         handler: F,
     ) -> Self
     where
@@ -340,12 +331,25 @@ impl<S: Send + Sync + 'static> Group<S> {
     {
         let endpoint = self.endpoint::<C, F, Fut>(route, handler);
 
-        self.routes.fielded.push(Fielded {
-            route,
-            fields,
-            format,
-            endpoint,
-        });
+        if let Some(format) = Format::of(info.body).filter(|_| !info.fields.is_empty()) {
+            self.routes.fielded.push(Fielded {
+                route,
+                fields: info.fields,
+                format,
+                endpoint,
+            });
+
+            return self;
+        }
+
+        let method = MethodFilter::try_from(route.method().clone())
+            .expect("the macro writes a method axum serves");
+
+        self.routes.paths.push(route.path());
+        self.routes.router = self
+            .routes
+            .router
+            .route(route.path(), on(method, move |request| endpoint(request)));
         self
     }
 
@@ -1319,6 +1323,29 @@ pub(crate) fn logged_by<R>(f: impl FnOnce() -> R) -> (String, R) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::__private::group::Verb;
+    use crate::__private::headers::RouteHeaders;
+
+    /// What the descriptor says of a route of these tests: a `GET` with no body, no fixed header and no field.
+    static PLAIN: RouteInfo = RouteInfo {
+        id: "plain",
+        function: "plain",
+        method: Verb::Get,
+        path: "",
+        headers: &[],
+        query: &[],
+        schemes: &[],
+        scheme_types: &[],
+        scheme_infos: &[],
+        streams: false,
+        body: BodyInfo::None,
+        fixed: RouteHeaders {
+            own: &[],
+            inherits: true,
+            leaves: &[],
+        },
+        fields: &[],
+    };
 
     #[derive(Debug, PartialEq, serde::Deserialize)]
     struct Search {
@@ -1493,7 +1520,9 @@ mod tests {
         };
 
         let router = Group::new(Routes::under("/api"), ())
-            .route::<(), _, _>(&NAMED, |_, _| async { Ok(Response::new(Body::empty())) })
+            .route::<(), _, _>(&NAMED, &PLAIN, |_, _| async {
+                Ok(Response::new(Body::empty()))
+            })
             .finish()
             .finish();
         let url = crate::test::spawn(router).await;
@@ -1560,7 +1589,7 @@ mod tests {
         };
 
         let router = Group::new(Routes::new(), ())
-            .route::<(), _, _>(&UPSTREAM, |_, _| async {
+            .route::<(), _, _>(&UPSTREAM, &PLAIN, |_, _| async {
                 Err(Error::upstream(
                     StatusCode::NOT_FOUND,
                     None,
