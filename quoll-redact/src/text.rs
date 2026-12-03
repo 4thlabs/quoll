@@ -7,36 +7,42 @@
 //! - the value of a sensitive key, after `name=` or `name:`, in a query, a fragment, logfmt, JSON or Debug;
 //! - a `Bearer` token.
 //!
-//! A masked range never holds a byte of [`is_delimiter`]: a quote, a backslash, a space, or a control byte, ESC
-//! included. The replacement holds none either. So the delimiters of the line, which make its format, are kept in
-//! number and in order, whatever the format. A JSON line still parses, and an ANSI line keeps its codes. Each pass is
-//! linear in the line.
+//! A masked range never holds a byte of [`is_quoting`], a quote, a backslash or a control byte, ESC included, but the
+//! escapes inside a quoted value. Such a value is masked whole, from after its opening quote to the backslashes of its
+//! closing one: `"ab\"cd"` shows as `"REDACTED"`. The replacement holds no such byte. So the delimiters of the line
+//! that make its format are kept, in order, whatever the format: a JSON line still parses, and an ANSI line keeps its
+//! codes. Each pass is linear in the line.
 
 use std::borrow::Cow;
 
-/// The keys of a query or a fragment whose values are masked, compared in any case: the credentials an API takes in a
-/// URL, and the signatures OpenTelemetry's `url.full` masks.
+/// The names whose values are masked, compared in any case: the credentials an API takes in a URL, the signatures
+/// OpenTelemetry's `url.full` masks, and the headers that hold a credential.
 pub(crate) const SENSITIVE: &[&str] = &[
     "access_token",
     "api_key",
     "api-key",
     "apikey",
     "auth",
+    "authorization",
     "awsaccesskeyid",
     "client_secret",
+    "cookie",
     "id_token",
     "key",
     "passwd",
+    "proxy-authorization",
     "password",
     "pwd",
     "refresh_token",
     "secret",
+    "set-cookie",
     "sig",
     "signature",
     "token",
     "x-amz-credential",
     "x-amz-security-token",
     "x-amz-signature",
+    "x-api-key",
     "x-goog-credential",
     "x-goog-signature",
 ];
@@ -49,7 +55,7 @@ const QUERY_ONLY: &[&str] = &["auth", "key", "sig"];
 const MASKED: &str = "REDACTED";
 
 /// The bytes that make a line's format: a double quote, a backtick, a backslash, a space, and every control byte, ESC
-/// and the line's end included. No mask covers one, but a space inside a JSON member's value, `"password":"a b"`. A
+/// and the line's end included. No mask covers one, but the bytes inside a quoted value, `"password":"a b"`. A
 /// single quote is none: JSON, logfmt and Debug write it as it is, and a URL does not encode it, `/users/o'brien`.
 pub(crate) fn is_delimiter(byte: u8) -> bool {
     is_quoting(byte) || byte == b' '
@@ -214,17 +220,74 @@ fn is_json(line: &[u8]) -> bool {
     line.first() == Some(&b'{') && line.last() == Some(&b'}')
 }
 
-/// Each `name=value` or `name: value` whose name is sensitive: its value, up to the first byte of [`ends_value`].
+/// The level of a quote after `run` backslashes: 0 for a quote of the line, 1 for one escaped once (`\"`), 2 for one
+/// escaped twice (`\\\"`). An even run escapes nothing: `\\"` is a backslash and a quote of the line.
+fn level(run: usize) -> u32 {
+    run.trailing_ones()
+}
+
+/// Where a value that opens with `quote`, after `run` backslashes, at `at`, ends: at its closing quote, the next one of
+/// its kind and level; before it at a double quote of a lower level, which closes a string the value is in; at a
+/// control byte, the line's end. A single quote is no JSON delimiter: a value in single quotes ends at the next one, or
+/// at any double quote or backtick.
+fn quoted_end(bytes: &[u8], at: usize, quote: u8, run: usize) -> usize {
+    let own = level(run);
+    let mut backslashes = 0;
+
+    for (offset, &byte) in bytes[at..].iter().enumerate() {
+        let here = at + offset;
+
+        match byte {
+            b'\\' => {
+                backslashes += 1;
+                continue;
+            }
+            b'"' if quote == b'"' && level(backslashes) <= own => return here - backslashes,
+            b'"' | b'`' if quote == b'\'' => return here - backslashes,
+            b'\'' if quote == b'\'' => return here - backslashes,
+            _ if byte < 0x20 || byte == 0x7f => return here - backslashes,
+            _ => {}
+        }
+        backslashes = 0;
+    }
+    bytes.len() - backslashes
+}
+
+/// The bytes of a compound name around its parts: `user.pin`, `filter[token]`.
+fn is_compound(byte: u8) -> bool {
+    is_name(byte) || matches!(byte, b'.' | b'[' | b']')
+}
+
+/// The names whose value is a scheme and a credential: a known scheme stays, `Basic REDACTED`.
+const AUTHORIZATION: &[&str] = &["authorization", "proxy-authorization"];
+
+/// The schemes of IANA's HTTP Authentication Scheme Registry, compared in any case. Only these stay visible before a
+/// credential, so that a word that is no scheme, `authorization: permission denied`, is masked as the value.
+const SCHEMES: &[&str] = &[
+    "basic",
+    "bearer",
+    "concealed",
+    "digest",
+    "dpop",
+    "gnap",
+    "hoba",
+    "mutual",
+    "negotiate",
+    "oauth",
+    "privatetoken",
+    "scram-sha-1",
+    "scram-sha-256",
+    "vapid",
+];
+
+/// Each `name=value` or `name: value` whose name is sensitive: its value, masked but for its quoting bytes.
 ///
 /// It reads each `=` and `:` of the line, then the name before it, past blanks, a closing quote, escaped or not, and
-/// ANSI sequences: `token=`, `password = `, `"token":`, `"token" :`, `\"token\":`, `ESC[3mtoken ESC[0m ESC[2m=`.
+/// ANSI sequences: `token=`, `"token":`, `\"token\":`, `ESC[3mtoken ESC[0m ESC[2m=`, `password = `. A name is
+/// sensitive when it, or its last part after a `.` or a `[`, is listed: `db.password`, `user[password]`.
+///
+/// A value in quotes ends at its closing quote ([`quoted_end`]); any other at the first byte of [`ends_value`].
 fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize, &'static str)>) {
-    let longest = SENSITIVE
-        .iter()
-        .chain(keys)
-        .map(|key| key.len())
-        .max()
-        .unwrap_or(0);
     // The lengths of the sensitive names, by their first letter in lower case: most names are told apart by these
     // two, before the list is read.
     let mut shapes = [0u64; 256];
@@ -234,6 +297,11 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
             shapes[usize::from(byte.to_ascii_lowercase())] |= 1 << key.len().min(63);
         }
     }
+    let shaped = |name: &[u8]| {
+        name.first().is_some_and(|&byte| {
+            shapes[usize::from(byte.to_ascii_lowercase())] & 1 << name.len().min(63) != 0
+        })
+    };
 
     let mut done = 0;
 
@@ -278,33 +346,32 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
             end -= ansi;
         }
 
-        // The name, read back at most as far as the longest sensitive one, and then whole.
+        // The whole name, `filter[token]`, and its last part, `token`.
         let mut start = end;
 
-        while start > 0
-            && end - start <= longest
-            && is_name(bytes[start - 1])
-            && ansi_before(bytes, start) == 0
-        {
+        while start > 0 && is_compound(bytes[start - 1]) && ansi_before(bytes, start) == 0 {
             start -= 1;
         }
-        if start == end
-            || end - start > longest
-            || start > 0 && is_name(bytes[start - 1]) && ansi_before(bytes, start) == 0
-        {
+        if start == end {
             continue;
         }
+        let whole = &bytes[start..end];
+        let last = whole.strip_suffix(b"]").unwrap_or(whole);
+        let last = &last[last
+            .iter()
+            .rposition(|&byte| matches!(byte, b'.' | b'['))
+            .map_or(0, |at| at + 1)..];
 
-        let name = &bytes[start..end];
-
-        if shapes[usize::from(name[0].to_ascii_lowercase())] & 1 << name.len().min(63) == 0 {
+        if !shaped(whole) && !shaped(last) {
             continue;
         }
         let in_query = start > 0 && matches!(bytes[start - 1], b'?' | b'&' | b'#' | b';');
         let quoted = start > 0 && matches!(bytes[start - 1], b'"' | b'\'');
         let listed = |list: &[&str]| {
-            list.iter()
-                .any(|key| key.as_bytes().eq_ignore_ascii_case(name))
+            list.iter().any(|key| {
+                key.as_bytes().eq_ignore_ascii_case(whole)
+                    || key.as_bytes().eq_ignore_ascii_case(last)
+            })
         };
         let sensitive_anywhere = listed(SENSITIVE) && !listed(QUERY_ONLY) || listed(keys);
 
@@ -316,7 +383,7 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
             continue;
         }
 
-        let Some((value, value_quoted)) = skip_to_value(bytes, sep + 1) else {
+        let Some((mut value, value_quoted)) = skip_to_value(bytes, sep + 1) else {
             continue;
         };
 
@@ -326,33 +393,63 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
             continue;
         }
 
-        let member = name_quote == Some((b'"', 0)) && value_quoted == Some((b'"', 0));
+        // A double quote of a lower level than the string the name is in closes that string: what follows is no value.
+        // In a JSON line, a name not in quotes is in a string.
+        if let Some((b'"', run)) = value_quoted {
+            let depth = match name_quote {
+                Some((b'"', name_run)) => level(name_run),
+                _ => u32::from(json),
+            };
 
-        // In a JSON line, a double quote not escaped after `password:` inside a string is the string's end: what
-        // follows is JSON's, and stays. A double quote after an even number of backslashes, `\\"`, is not escaped
-        // either. A single quote closes no JSON string, so `password='...'` is a value there as anywhere else.
-        if json
+            if level(run) < depth {
+                continue;
+            }
+        }
+
+        // A quote that a value's byte does not follow, `detail="expected password: " user=ana`, closes the text the
+        // name is in, and opens nothing, as an empty value is none. A member's quotes, `"password":"..."`, are its
+        // own.
+        let member = name_quote.is_some() && name_quote == value_quoted;
+
+        if value_quoted.is_some()
             && !member
-            && value_quoted
-                .is_some_and(|(quote, backslashes)| quote == b'"' && backslashes % 2 == 0)
+            && bytes.get(value).is_none_or(|&byte| ends_value(byte))
         {
             continue;
         }
-        // A JSON member, `"password":"a, b"`, its quotes not escaped: in valid JSON, the next quote not escaped closes
-        // the value, so the value goes up to it, its commas and spaces with it. Any other value goes up to the first
-        // byte of `ends_value`: a quote after `password: ` may close the string the text is in.
-        let value_end = value
-            + match value_quoted.filter(|_| member) {
-                Some((quote, _)) => bytes[value..]
-                    .iter()
-                    .take_while(|&&byte| byte != quote && !is_quoting(byte))
-                    .count(),
-                None => bytes[value..]
-                    .iter()
-                    .take_while(|&&byte| !ends_value(byte))
-                    .count(),
-            };
 
+        // A known scheme before a credential stays: `authorization: Basic REDACTED`.
+        if AUTHORIZATION
+            .iter()
+            .any(|name| name.as_bytes().eq_ignore_ascii_case(last))
+        {
+            let scheme = bytes[value..]
+                .iter()
+                .take_while(|&&byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                .count();
+            let known = SCHEMES.iter().any(|known| {
+                known
+                    .as_bytes()
+                    .eq_ignore_ascii_case(&bytes[value..value + scheme])
+            });
+
+            if known && bytes.get(value + scheme) == Some(&b' ') {
+                value += scheme + 1;
+            }
+        }
+
+        let value_end = match value_quoted {
+            Some((quote, run)) => quoted_end(bytes, value, quote, run),
+            None => {
+                value
+                    + bytes[value..]
+                        .iter()
+                        .take_while(|&&byte| !ends_value(byte))
+                        .count()
+            }
+        };
+
+        // A quoted value is masked whole, its escapes with it: `"ab\"cd"` shows as `"REDACTED"`.
         if value_end > value {
             masks.push((value, value_end, MASKED));
             done = value_end;
@@ -360,12 +457,9 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
     }
 }
 
-/// The names of the headers whose value is a credential: a `bearer` after one of them, and its `:` or `=`, is one.
-const AUTHORIZATION: &[&str] = &["authorization", "proxy-authorization"];
-
-/// Each `Bearer` token: any after `Bearer` written so; after `bearer` written otherwise, one that comes after an
-/// `authorization` name and its `:` or `=`, as a header or a field writes it, or that holds a digit or a mark of
-/// `b64token`, or 16 bytes or more. So `call failed: bearer authentication failed` stays.
+/// Each `Bearer` token: any after `Bearer` written so; after `bearer` written otherwise, one that holds a digit or a
+/// mark of `b64token`, or 16 bytes or more. So `call failed: bearer authentication failed` stays. After an
+/// `authorization` name, the token is the value of a sensitive name, which [`values`] masks.
 fn bearer(bytes: &[u8], masks: &mut Vec<(usize, usize, &'static str)>) {
     const WORD: &[u8] = b"bearer";
 
@@ -427,75 +521,16 @@ fn bearer(bytes: &[u8], masks: &mut Vec<(usize, usize, &'static str)>) {
         }
 
         let written = &bytes[token..token + length];
-        // What comes before the word, past blanks, quotes, backslashes and ANSI sequences: `authorization: Bearer`,
-        // `"authorization":"bearer`.
-        let mut before = start;
-
-        loop {
-            let ansi = ansi_before(bytes, before);
-
-            if ansi > 0 {
-                before -= ansi;
-            } else if before > 0 && matches!(bytes[before - 1], b' ' | b'\t' | b'"' | b'\'' | b'\\')
-            {
-                before -= 1;
-            } else {
-                break;
-            }
-        }
-
-        let header = before > 0
-            && matches!(bytes[before - 1], b':' | b'=')
-            && authorization_before(bytes, before - 1);
         let tokenish = length >= 16
             || written
                 .iter()
                 .any(|&byte| byte.is_ascii_digit() || !byte.is_ascii_alphanumeric());
 
-        if &bytes[start..start + WORD.len()] == b"Bearer" || header || tokenish {
+        if &bytes[start..start + WORD.len()] == b"Bearer" || tokenish {
             masks.push((token, token + length, MASKED));
         }
         at = token + length;
     }
-}
-
-/// Whether the name that ends at `end`, past blanks, quotes, backslashes and ANSI sequences, is one of
-/// [`AUTHORIZATION`]: `authorization: `, `"authorization":`, `\"Authorization\":`, `ESC[3mauthorization ESC[0m=`.
-fn authorization_before(bytes: &[u8], mut end: usize) -> bool {
-    let longest = AUTHORIZATION
-        .iter()
-        .map(|name| name.len())
-        .max()
-        .unwrap_or(0);
-
-    loop {
-        let ansi = ansi_before(bytes, end);
-
-        if ansi > 0 {
-            end -= ansi;
-        } else if end > 0 && matches!(bytes[end - 1], b' ' | b'\t' | b'"' | b'\'' | b'\\') {
-            end -= 1;
-        } else {
-            break;
-        }
-    }
-
-    // The name, read back at most one byte further than the longest, so that a longer one is told apart.
-    let mut start = end;
-
-    while start > 0
-        && end - start <= longest
-        && is_name(bytes[start - 1])
-        && ansi_before(bytes, start) == 0
-    {
-        start -= 1;
-    }
-
-    let name = &bytes[start..end];
-
-    AUTHORIZATION
-        .iter()
-        .any(|header| header.as_bytes().eq_ignore_ascii_case(name))
 }
 
 /// The userinfo of each URL, `scheme://userinfo@host`: masked as `REDACTED` or `REDACTED:REDACTED`, as
@@ -656,6 +691,15 @@ mod tests {
         "bearer token expired",
         // A password with a `/` and no port: its end reads as a host and a path, as WHATWG's parser reads it.
         "https://tok/en@h.example/p",
+        // A quote followed by the end of a value opens none: an empty value, or the end of the text the name is in.
+        "detail=\"expected password: \" user=ana status=500",
+        "detail=\"expected password: \" user=\"ana\" status=500",
+        "Foo { detail: \"token=\", x: \"y\" }",
+        "Foo { hint: \"password:\", user: \"ana\" }",
+        "{\"fields\":{\"message\":\"password: \\\"\",\"next\":\"x\"}}",
+        "token=\"\" status=500",
+        // Documented: a quoted value outside a member that begins with a blank.
+        "password: \" hunter2\"",
     ];
 
     #[test]
@@ -744,7 +788,7 @@ mod tests {
             ),
             (
                 "{\"password\":\"a, b; c\",\"n\":1} password='x y' token=a,b",
-                "{\"password\":\"REDACTED\",\"n\":1} password='REDACTED y' token=REDACTED,b",
+                "{\"password\":\"REDACTED\",\"n\":1} password='REDACTED' token=REDACTED,b",
             ),
             (
                 "{\"token\":12345,\"secret\":null}",
@@ -801,6 +845,109 @@ mod tests {
                 "\u{1b}[3mtoken\u{1b}[0m \t= abc status=500",
                 "\u{1b}[3mtoken\u{1b}[0m \t= REDACTED status=500",
             ),
+            // A quoted value is masked whole, its escapes and its blanks with it.
+            ("{\"password\":\"ab\\\"cd\"}", "{\"password\":\"REDACTED\"}"),
+            ("{\"password\":\"a\\\\b\"}", "{\"password\":\"REDACTED\"}"),
+            (
+                "{\"message\":\"{\\\"password\\\":\\\"ab\\\\\\\"cd\\\"}\"}",
+                "{\"message\":\"{\\\"password\\\":\\\"REDACTED\\\"}\"}",
+            ),
+            (
+                "password: \"correct horse battery staple\"",
+                "password: \"REDACTED\"",
+            ),
+            (
+                "token=\"abc def\" status=500",
+                "token=\"REDACTED\" status=500",
+            ),
+            (
+                "Config { password: \"a b, c\", port: 1 }",
+                "Config { password: \"REDACTED\", port: 1 }",
+            ),
+            (
+                "Config { password: Some(\"a \\\"b\\\" c\"), port: 1 }",
+                "Config { password: Some(\"REDACTED\"), port: 1 }",
+            ),
+            (
+                "{\"message\":\"password='a b'\"}",
+                "{\"message\":\"password='REDACTED'\"}",
+            ),
+            (
+                "{\"fields\":{\"message\":\"password: \\\"abc\",\"next\":\"x\"}}",
+                "{\"fields\":{\"message\":\"password: \\\"REDACTED\",\"next\":\"x\"}}",
+            ),
+            // The backslashes of the closing quote are the line's: the value is masked up to them.
+            (
+                "{\"password\":\"a\\\\\"}",
+                "{\"password\":\"REDACTED\\\\\"}",
+            ),
+            // A quote that closes nothing masks up to the line's end.
+            ("token=\"abc status=500", "token=\"REDACTED"),
+            // Blanks before the separator, in prose too.
+            ("token =abc", "token =REDACTED"),
+            ("invalid token : expired", "invalid token : REDACTED"),
+            (
+                "password = 5 chars min, got 3",
+                "password = REDACTED chars min, got 3",
+            ),
+            // A compound name, whose last part is listed.
+            ("db.password=x status=1", "db.password=REDACTED status=1"),
+            ("x.token: abc", "x.token: REDACTED"),
+            (
+                "GET /a?user[password]=hunter2&page=2",
+                "GET /a?user[password]=REDACTED&page=2",
+            ),
+            (
+                "GET /a?filter[key]=status&page=2",
+                "GET /a?filter[key]=REDACTED&page=2",
+            ),
+            (
+                "GET /a?sort.key=name&page=2",
+                "GET /a?sort.key=REDACTED&page=2",
+            ),
+            // The headers that hold a credential. A known scheme stays visible, and any other word is the credential's.
+            (
+                "authorization: Basic dXNlcjpwYXNzd29yZA==",
+                "authorization: Basic REDACTED",
+            ),
+            (
+                "Proxy-Authorization: SCRAM-SHA-256 c2NyYW0=",
+                "Proxy-Authorization: SCRAM-SHA-256 REDACTED",
+            ),
+            (
+                "error: authorization: permission denied",
+                "error: authorization: REDACTED denied",
+            ),
+            ("authorization: Custom abc", "authorization: REDACTED abc"),
+            (
+                concat!(
+                    "{\"authorization\": \"Basic dXNlcjpwYXNzd29yZA==\", \"x-api-key\": \"abc123\", ",
+                    "\"cookie\": \"a=1; session=xyz\", \"set-cookie\": \"sid=s3; Path=/; HttpOnly\"}",
+                ),
+                concat!(
+                    "{\"authorization\": \"Basic REDACTED\", \"x-api-key\": \"REDACTED\", ",
+                    "\"cookie\": \"REDACTED\", \"set-cookie\": \"REDACTED\"}",
+                ),
+            ),
+            (
+                "{\"authorization\": \"Digest username=\\\"ana\\\", response=\\\"6629fae4\\\"\"}",
+                "{\"authorization\": \"Digest REDACTED\"}",
+            ),
+            ("x-api-key: abc123", "x-api-key: REDACTED"),
+            (
+                "set-cookie: sid=s3; Path=/; HttpOnly",
+                "set-cookie: REDACTED; Path=/; HttpOnly",
+            ),
+            // Documented: an unquoted cookie after its first value, and an unquoted Digest header after its first word.
+            ("cookie: a=1; session=xyz", "cookie: REDACTED; session=xyz"),
+            (
+                "authorization: Digest username=\"ana\", realm=\"api\", response=\"6629fae49393a05397450978507c4ef1\"",
+                "authorization: Digest REDACTED\"ana\", realm=\"api\", response=\"6629fae49393a05397450978507c4ef1\"",
+            ),
+            // A member's value that begins with a blank is a member's.
+            ("{\"password\":\" hunter2\"}", "{\"password\":\"REDACTED\"}"),
+            // Documented: an unquoted value ends at a byte of `ends_value`.
+            ("password=ab,cd", "password=REDACTED,cd"),
         ];
 
         for (text, expected) in cases {
@@ -816,6 +963,20 @@ mod tests {
                 &["Session"]
             ),
             "GET https://x.example/p?session=REDACTED&page=2 session=REDACTED"
+        );
+    }
+
+    #[test]
+    fn the_keys_an_app_adds_may_be_compound() {
+        let keys = ["user.pin", "filter[token]"];
+
+        assert_eq!(
+            scrubbed("GET /a?user.pin=1234&filter[token]=abc&page=2", &keys),
+            "GET /a?user.pin=REDACTED&filter[token]=REDACTED&page=2"
+        );
+        assert_eq!(
+            scrubbed("pin=1234 user.pin=1234", &keys),
+            "pin=1234 user.pin=REDACTED"
         );
     }
 
@@ -867,6 +1028,14 @@ mod tests {
             "REDACTED",
             "%40",
             "[::1]",
+            "[",
+            "]",
+            ".",
+            " = ",
+            "authorization",
+            "Basic ",
+            "cookie",
+            "\\\\\"",
         ];
         let mut next = || {
             *seed ^= *seed << 13;
@@ -917,9 +1086,11 @@ mod tests {
             let text = line(&mut seed);
             let scrubbed = scan(&text);
 
-            assert_eq!(
-                delimiters(&scrubbed),
-                delimiters(&text),
+            let mut kept = delimiters(&text).into_iter();
+            assert!(
+                delimiters(&scrubbed)
+                    .iter()
+                    .all(|byte| kept.any(|other| other == *byte)),
                 "{text:?} -> {scrubbed:?}"
             );
             assert_eq!(ansi(&scrubbed), ansi(&text), "{text:?} -> {scrubbed:?}");
@@ -978,6 +1149,12 @@ mod tests {
             "\"\\".repeat(mebibyte / 2),
             format!("http://{}@", "@".repeat(mebibyte)),
             format!("http://h:1/{}", "@".repeat(mebibyte)),
+            "token=\"a".repeat(mebibyte / 8),
+            "token='a\\".repeat(mebibyte / 9),
+            format!("{}=", "a.[".repeat(mebibyte / 3)),
+            "a.b[c] = ".repeat(mebibyte / 9),
+            format!("{{\"token\":\"{}", "\\\\\"".repeat(mebibyte / 5)),
+            "authorization: Basic ".repeat(mebibyte / 21),
         ];
 
         for shape in shapes {
