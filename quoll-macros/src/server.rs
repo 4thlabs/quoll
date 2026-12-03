@@ -432,25 +432,19 @@ fn route_call(
     let path_params: Vec<&Param> = route.path_params().collect();
     if !path_params.is_empty() {
         // Read by name, not by position: a router nested under `/tenants/{tenant}` gives `tenant` too.
-        let path_type = Ident::new("__QuollPath", Span::mixed_site());
-        let names = path_params.iter().map(|param| &param.name);
-        let fields = path_params.iter().map(|param| {
+        let path = Ident::new("path", Span::mixed_site());
+        let values = path_params.iter().map(|param| {
             let (name, ty) = (&param.name, &param.ty);
             let key = name.unraw().to_string();
 
             quote_spanned! {ty.span()=>
-                #[serde(rename = #key)]
-                #name: #ty,
+                let #name = #path.read::<#ty>(#key)?;
             }
         });
 
         reads.push(quote! {
-            #[derive(::quoll::__private::serde::Deserialize)]
-            #[serde(crate = "::quoll::__private::serde")]
-            struct #path_type {
-                #(#fields)*
-            }
-            let #path_type { #(#names),* } = #request.path::<#path_type>().await?;
+            let #path = #request.path().await?;
+            #(#values)*
         });
     }
 

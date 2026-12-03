@@ -10,7 +10,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, FromRequestParts, Path};
+use axum::extract::{FromRequest, FromRequestParts, RawPathParams};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, on};
 use http::request::Parts;
@@ -82,6 +82,38 @@ type Endpoint = Arc<dyn Fn(axum::extract::Request) -> BoxFuture<Response> + Send
 
 /// A future of an answer, boxed.
 type BoxFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// The parameters of a request's path, percent-decoded, which [`Request::path`] gives.
+#[derive(Debug)]
+pub struct PathParams(RawPathParams);
+
+impl PathParams {
+    /// The parameter `name`, read from its text as a header is into `T`: an integer, a float, a `bool`, a `char`, a
+    /// string, a UUID, a unit variant, or a newtype around one of them.
+    ///
+    /// # Errors
+    ///
+    /// A 400 when its text is not a `T`. A 500, logged, when `T` is not read from text, as a struct, or the path has
+    /// no parameter `name`, which the route's own path always gives.
+    pub fn read<T: DeserializeOwned>(&self, name: &'static str) -> Result<T> {
+        let text = self
+            .0
+            .iter()
+            .find_map(|(key, value)| (key == name).then_some(value));
+
+        text::from_text(text).map_err(|error| match error {
+            text::TextError::Invalid(message) => Error::bad_request(format!(
+                "the path parameter `{name}` is not valid: {message}"
+            )),
+            text::TextError::NotText(message) => Error::internal(format!(
+                "the path parameter `{name}` cannot be read: {message}"
+            )),
+            text::TextError::Missing => Error::internal(format!(
+                "the path has no parameter `{name}`, which its route reads"
+            )),
+        })
+    }
+}
 
 /// A route with fixed fields in its body, `#[body(...)]`.
 struct Fielded {
@@ -625,16 +657,16 @@ impl Request {
         Detached::of(&self.parts)
     }
 
-    /// The path's parameters, as axum reads them into `T`: the struct the macro writes for the route, a field per
-    /// parameter, which leaves out the parameters of a router the api's is nested in.
+    /// The path's parameters, percent-decoded, which [`PathParams::read`] reads by name: a router the api's is nested
+    /// in gives its own too.
     ///
     /// # Errors
     ///
-    /// A 400 when a parameter does not read as its type.
-    pub async fn path<T: DeserializeOwned + Send>(&mut self) -> Result<T> {
-        Path::<T>::from_request_parts(&mut self.parts, &())
+    /// A 400 when a parameter is not UTF-8 once decoded.
+    pub async fn path(&mut self) -> Result<PathParams> {
+        RawPathParams::from_request_parts(&mut self.parts, &())
             .await
-            .map(|Path(params)| params)
+            .map(PathParams)
             .map_err(|error| rejected(error.status(), error.body_text()))
     }
 
@@ -676,7 +708,7 @@ impl Request {
             text::TextError::Missing => Error::bad_request(format!(
                 "the request has no header `{name}`, which this route takes"
             )),
-            text::TextError::Invalid(message) => {
+            text::TextError::Invalid(message) | text::TextError::NotText(message) => {
                 Error::bad_request(format!("the header `{name}` is not valid: {message}"))
             }
         })

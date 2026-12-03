@@ -191,8 +191,8 @@
 //!
 //! Each argument of a route is matched to its string by its name, not by its position:
 //!
-//! - a `{name}` of the path is a path parameter, read from its text as axum's `Path` reads it: an integer, a string,
-//!   a UUID, a unit variant;
+//! - a `{name}` of the path is a path parameter, read from its text once decoded: an integer, a string, a UUID, a
+//!   unit variant;
 //! - a `key={name}` of the query is a query parameter;
 //! - `query filter: NoteFilter` is a query struct, the whole query;
 //! - `header("If-Match") version: Option<String>` is a header;
