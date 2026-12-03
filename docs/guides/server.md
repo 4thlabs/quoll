@@ -663,45 +663,58 @@ tracing_subscriber::fmt()
 - The fmt layer writes each event in one write, and `Scrubbed` scrubs it whole: the event's fields, its message and
   the fields of its spans. That holds in every format: full, compact, pretty and JSON, with ANSI colours or not.
 - The writer replaces the bytes of each secret with `REDACTED` where they are, and writes every other byte as it is.
-  A mask never covers a quote, a backtick, a backslash or a control byte, ESC and the line's end included. So a JSON
-  line still parses, and an ANSI line keeps its codes. Bytes that are not UTF-8 pass through.
+  A mask never covers a quote, a backtick, a backslash or a control byte, ESC and the line's end included, except the
+  escapes inside a quoted value, which it masks whole. So a JSON line still parses, and an ANSI line keeps its codes.
+  Bytes that are not UTF-8 pass through.
 - The userinfo of each URL, of any scheme, is masked, and its host stays:
   `postgres://app:hunter2@db:5432/notes` shows as `postgres://REDACTED:REDACTED@db:5432/notes`.
 - The value of a sensitive name is masked wherever it is written: in a URL's query or fragment, a hash route
   included (`#/callback?access_token=REDACTED&state=s1`), in logfmt (`token=REDACTED`), in a JSON member
   (`"password":"REDACTED"`) and in a `Debug` (`password: Some("REDACTED")`). Every other pair stays:
   `?city=paris&api_key=REDACTED`. The names are compared in any case. They are `access_token`, `api_key`,
-  `api-key`, `apikey`, `auth`, `awsaccesskeyid`, `client_secret`, `id_token`, `key`, `passwd`, `password`, `pwd`,
-  `refresh_token`, `secret`, `sig`, `signature`, `token`, `x-amz-credential`, `x-amz-security-token`,
-  `x-amz-signature`, `x-goog-credential` and `x-goog-signature`.
+  `api-key`, `apikey`, `auth`, `authorization`, `awsaccesskeyid`, `client_secret`, `cookie`, `id_token`, `key`,
+  `passwd`, `password`, `proxy-authorization`, `pwd`, `refresh_token`, `secret`, `set-cookie`, `sig`, `signature`,
+  `token`, `x-amz-credential`, `x-amz-security-token`, `x-amz-signature`, `x-api-key`, `x-goog-credential` and
+  `x-goog-signature`.
+- A name is read over letters, digits and `_ - . [ ]`, with blanks before its `=` or `:`. It is sensitive when it is
+  listed, or when its last part after a `.` or a `[` is: `db.password=REDACTED`, `?user[password]=REDACTED`, and
+  `password = "REDACTED"` as TOML writes it. The app's own keys may be compound too: `user.pin`, `filter[token]`.
 - `key`, `auth` and `sig` also name fields that are no secret, such as `key=user:42`. They are masked only in a query
   or a fragment. A JSON value that is not a string, `"token":12345`, is kept.
+- After an `authorization` or a `proxy-authorization` name, a scheme of IANA's registry stays, such as `Basic`,
+  `Bearer`, `Digest` or `Negotiate`, and the credential after it is masked: `authorization: Basic REDACTED`. Any
+  other word is the credential: `authorization: permission denied` shows as `authorization: REDACTED denied`.
 - A `Bearer` token shows as `Bearer REDACTED`. `Bearer`, written so, masks the word after it, but a `name=value`:
   `Bearer token expired` shows as `Bearer REDACTED expired`. Written in another case, the token is masked after an
   `authorization` name, as in `"authorization":"bearer …"`. Elsewhere it is masked when it looks like one: it holds a
   digit or one of `-._~+/=`, or is 16 characters long or more. So `bearer token expired`, `realm="api"` and
   `bearer status=500` stay as they are.
-- A value ends at a quote, a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the
-  writer never eats the field after it. So a secret that holds one of those bytes shows the part after it:
-  `password=ab,cd` shows as `password=REDACTED,cd`.
+- A value in quotes is masked whole, up to its closing quote, its blanks and its escapes with it:
+  `password: "correct horse battery staple"` shows as `password: "REDACTED"`, and `{"password":"ab\"cd"}` as
+  `{"password":"REDACTED"}`. A quote that a value does not follow opens none: `detail="expected password: " user=ana`
+  stays as it is.
+- Any other value ends at a quote, a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that
+  the writer never eats the field after it.
+- So the writer masks some text that is no secret: prose with a blank before its `:`, `invalid token : expired` as
+  `invalid token : REDACTED`, a field whose last part is listed, `?filter[key]=REDACTED`, and the attributes of a
+  quoted `set-cookie`.
 - After a port, an `@` in the path reads as the end of a password: `http://localhost:3000/@ana` shows as
   `http://REDACTED:REDACTED@ana`. An `@` in the query, `?email=ana@x.example`, ends no password.
 
 ### What the writer misses
 
-In these cases, part of a secret reaches the log. Issue [#162](https://github.com/4thlabs/quoll/issues/162) is
-about fixing them.
+In these cases, part of a secret reaches the log.
 
-- A JSON member's value is masked only up to its first escaped byte, `\"` or `\\`. The rest is logged:
-  `{"password":"ab\"cd"}` shows as `{"password":"REDACTED\"cd"}`.
-- A quoted value outside a JSON member is masked only up to its first space:
-  `password: "correct horse battery staple"` shows as `password: "REDACTED horse battery staple"`, and
-  `token="abc def"` as `token="REDACTED def"`.
-- A name is read over letters, digits, `_` and `-` alone. A key given to `with_keys` with any other byte, such as
-  `user.pin` or `filter[token]`, has no effect.
-- Only `Bearer` tokens are masked among credentials written in a header. `authorization: Basic dXNlcjpwYXNzd29yZA==`,
-  `x-api-key: abc123` and cookies stay as they are, unless the app marks the header sensitive with
-  `HeaderValue::set_sensitive`, so that its `Debug` shows `Sensitive`. quoll's client marks the ones it adds.
+- A value that is not quoted shows its part after a byte that ends it: `password=ab,cd` shows as
+  `password=REDACTED,cd`.
+- A cookie that is not quoted shows its pairs after the first: `cookie: a=1; session=xyz` shows as
+  `cookie: REDACTED; session=xyz`.
+- A `Digest` header that is not quoted shows its parameters after its first word:
+  `authorization: Digest username="ana", response="…"` shows as `authorization: Digest REDACTED"ana", response="…"`.
+- A quoted value outside a JSON member that begins with a blank is not masked: `password: " hunter2"` stays as it is.
+
+The app keeps the headers it logs out of these cases when it marks them sensitive with `HeaderValue::set_sensitive`,
+so that their `Debug` shows `Sensitive`. quoll's client marks the ones it adds.
 
 The app adds its own keys with `Scrubbed::with_keys`, which takes them by value, such as names read from its config.
 The writer keeps them once, and `to` makes the writer of each event, which shares them:

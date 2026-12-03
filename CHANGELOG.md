@@ -41,6 +41,12 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.13.0" }
   ([#162](https://github.com/4thlabs/quoll/issues/162)).
 - **`Scrubbed` reads a name with blanks before its `=` or `:`**: `password = "REDACTED"`, `"token" : "REDACTED"`
   ([#162](https://github.com/4thlabs/quoll/issues/162)).
+- **`Scrubbed` masks a quoted value whole**, its blanks and escapes with it: `password: "REDACTED"`,
+  `{"password":"REDACTED"}` ([#162](https://github.com/4thlabs/quoll/issues/162)).
+- **`Scrubbed` reads compound names**: `db.password`, `?user[password]=`, and `with_keys` takes `user.pin`
+  ([#162](https://github.com/4thlabs/quoll/issues/162)).
+- **`Scrubbed` masks credential headers**: `authorization: Basic REDACTED`, `x-api-key`, `cookie`, `set-cookie`; a
+  word that is no known scheme is masked too ([#162](https://github.com/4thlabs/quoll/issues/162)).
 
 ## [0.13.0] - 2026-12-03
 

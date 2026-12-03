@@ -75,7 +75,7 @@ struct Place {
     host: Option<&'static str>,
 }
 
-const PLACES: [Place; 11] = [
+const PLACES: [Place; 19] = [
     Place {
         name: "userinfo",
         text: "https://ana:pw-u1@h.example/p?page=2",
@@ -140,6 +140,54 @@ const PLACES: [Place; 11] = [
         name: "spaced name, JSON",
         text: "{\"token\" : \"tok-t2\", \"status\" : 500}",
         secret: "tok-t2",
+        host: None,
+    },
+    Place {
+        name: "JSON member with an escape",
+        text: "{\"password\":\"pw-e1\\\"pw-e2\"}",
+        secret: "pw-e2",
+        host: None,
+    },
+    Place {
+        name: "quoted value with blanks",
+        text: "password: \"pw-b1 pw-b2\"",
+        secret: "pw-b2",
+        host: None,
+    },
+    Place {
+        name: "compound name",
+        text: "https://h.example/a?user[password]=pw-c1&page=2",
+        secret: "pw-c1",
+        host: Some("h.example"),
+    },
+    Place {
+        name: "dotted name",
+        text: "db.password=pw-c2 status=500",
+        secret: "pw-c2",
+        host: None,
+    },
+    Place {
+        name: "basic, header",
+        text: "authorization: Basic cHctYmFzaWM6eA==",
+        secret: "cHctYmFzaWM6eA==",
+        host: None,
+    },
+    Place {
+        name: "api key, header",
+        text: "x-api-key: pw-k1",
+        secret: "pw-k1",
+        host: None,
+    },
+    Place {
+        name: "cookie, header",
+        text: "cookie: session=pw-ck1; theme=dark",
+        secret: "pw-ck1",
+        host: None,
+    },
+    Place {
+        name: "headers, JSON",
+        text: "{\"authorization\":\"Basic cHctaGo6eA==\",\"set-cookie\":\"sid=pw-sc1; Path=/\"}",
+        secret: "pw-sc1",
         host: None,
     },
 ];

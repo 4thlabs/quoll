@@ -35,12 +35,16 @@ use crate::text::scrubbed_bytes;
 /// ```
 ///
 /// The sensitive keys are compared in any case: `access_token`, `api_key`, `api-key`, `apikey`, `auth`,
-/// `awsaccesskeyid`, `client_secret`, `id_token`, `key`, `passwd`, `password`, `pwd`, `refresh_token`, `secret`, `sig`,
-/// `signature`, `token`, `x-amz-credential`, `x-amz-security-token`, `x-amz-signature`, `x-goog-credential` and
+/// `authorization`, `awsaccesskeyid`, `client_secret`, `cookie`, `id_token`, `key`, `passwd`, `password`,
+/// `proxy-authorization`, `pwd`, `refresh_token`, `secret`, `set-cookie`, `sig`, `signature`, `token`,
+/// `x-amz-credential`, `x-amz-security-token`, `x-amz-signature`, `x-api-key`, `x-goog-credential` and
 /// `x-goog-signature`. `key`, `auth` and `sig`, which also name fields that are no secret, `key=user:42`, are masked
 /// only in a query or a fragment. A JSON value that is not a string, `"token":12345`, is kept.
-/// [`with_keys`](Scrubbed::with_keys) adds the app's own, from its config as well, kept once and
-/// shared by each writer [`to`](Scrubbed::to) makes:
+///
+/// A name is read over letters, digits and `_ - . [ ]`, with blanks before its `=` or `:`. It is sensitive when it is
+/// listed, or when its last part after a `.` or a `[` is: `db.password=REDACTED`, `?user[password]=REDACTED`,
+/// `password = "REDACTED"`. [`with_keys`](Scrubbed::with_keys) adds the app's own, from its config as well, kept once
+/// and shared by each writer [`to`](Scrubbed::to) makes:
 ///
 /// ```
 /// # use std::io::Write;
@@ -56,27 +60,37 @@ use crate::text::scrubbed_bytes;
 ///
 /// Every other pair of a query stays, so that a log still says what was asked.
 ///
-/// `Bearer`, written so, masks the word after it, but a `name=value`: `Bearer token expired` shows as
-/// `Bearer REDACTED expired`. A `bearer` written in another case is a token after an `authorization` name,
-/// `"authorization":"bearer …"`, or when it looks like one: a digit, a sign of RFC 6750's `b64token`, or 16
-/// characters or more. So `bearer token expired` and `realm="api"` stay.
+/// After an `authorization` or a `proxy-authorization` name, a scheme of IANA's registry stays, such as `Basic`,
+/// `Bearer`, `Digest` or `Negotiate`, and the credential after it is masked: `authorization: Basic REDACTED`. Any
+/// other word is the credential: `authorization: permission denied` shows as `authorization: REDACTED denied`.
 ///
-/// A value ends at a quote, a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the
-/// scan never eats what follows it. So a secret that holds one of those bytes shows the part after it:
-/// `password=ab,cd` as `REDACTED,cd`.
+/// `Bearer`, written so, masks the word after it, but a `name=value`: `Bearer token expired` shows as
+/// `Bearer REDACTED expired`. A `bearer` written in another case is a token after an `authorization` name, or when it
+/// looks like one: a digit, a sign of RFC 6750's `b64token`, or 16 characters or more. So `bearer token expired` and
+/// `realm="api"` stay.
+///
+/// A value in quotes is masked whole, up to its closing quote, its blanks and its escapes with it:
+/// `password: "REDACTED"`, and `{"password":"REDACTED"}` for `{"password":"ab\"cd"}`. A quote that a value does not
+/// follow opens none: `detail="expected password: " user=ana` stays. Any other value ends at a quote, a backslash, a
+/// space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the scan never eats what follows it.
+///
+/// So the scan masks some text that is no secret: prose with a blank before its `:`, `invalid token : expired` as
+/// `invalid token : REDACTED`, a field whose last part is listed, `?filter[key]=REDACTED`, and the attributes of a
+/// quoted `set-cookie`.
 ///
 /// # Limits
 ///
-/// In these cases, part of a secret reaches the log. [#162](https://github.com/4thlabs/quoll/issues/162) is about fixing them.
+/// In these cases, part of a secret reaches the log:
 ///
-/// - A JSON member's value is masked only up to its first escaped byte, `\"` or `\\`, and the rest is logged:
-///   `{"password":"ab\"cd"}` shows as `{"password":"REDACTED\"cd"}`.
-/// - A quoted value outside a JSON member is masked only up to its first space:
-///   `password: "correct horse battery staple"` shows as `password: "REDACTED horse battery staple"`.
-/// - A name is read over letters, digits, `_` and `-` alone: see [`with_keys`](Scrubbed::with_keys).
-/// - Among the credentials of a header, only a `Bearer` token is masked: `authorization: Basic dXNlcjpwYXNzd29yZA==`,
-///   `x-api-key: abc123` and cookies stay, unless the app marks the header sensitive, so that its `Debug` shows
-///   `Sensitive`.
+/// - A value that is not quoted shows its part after a byte that ends it: `password=ab,cd` as `password=REDACTED,cd`.
+/// - A cookie that is not quoted shows its pairs after the first: `cookie: a=1; session=xyz` as
+///   `cookie: REDACTED; session=xyz`.
+/// - A `Digest` header that is not quoted shows its parameters after its first word:
+///   `authorization: Digest username="ana", response="…"` as `authorization: Digest REDACTED"ana", response="…"`.
+/// - A quoted value outside a JSON member that begins with a blank is not masked: `password: " hunter2"` stays.
+///
+/// The app keeps the headers it logs out of these cases when it marks them sensitive, so that their `Debug` shows
+/// `Sensitive`.
 ///
 /// # Panics
 ///
@@ -97,10 +111,8 @@ impl<W: Write> Scrubbed<W> {
     }
 
     /// Scrubs what is written to `inner`, the values of `keys` masked too: the names of the app's own keys that hold a
-    /// secret, compared in any case.
-    ///
-    /// The scan reads a name over letters, digits, `_` and `-` alone. A key with any other byte, such as `user.pin` or
-    /// `filter[token]`, has no effect ([#162](https://github.com/4thlabs/quoll/issues/162)).
+    /// secret, compared in any case. A key may be compound, over letters, digits and `_ - . [ ]`: `user.pin` or
+    /// `filter[token]`.
     pub fn with_keys(inner: W, keys: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let keys: Arc<[String]> = keys.into_iter().map(Into::into).collect();
 
