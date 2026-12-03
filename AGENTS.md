@@ -71,8 +71,9 @@ cargo quoll dev                                                    # the notes s
   `quoll::log::Scrubbed`, which the guides and the examples give their `tracing` subscriber. It has no feature and no
   dependency, and users never name it: its API follows quoll's. Its tests hold the scan's corpus, false positives
   included, and the property test: random lines whose delimiters, ANSI codes and JSON must survive the scrub. A mask
-  never covers a byte of `is_quoting`, but the escapes inside a quoted value, which it masks whole: a new rule of the
-  scan keeps that, and the property test checks it.
+  never covers a byte of `is_quoting`, but a quoted value's, whose whole content it masks, escapes and backticks
+  included: a new rule of the scan keeps that, and the property test checks that the delimiters outside the quoted
+  values are kept exactly.
 
   Secrets are kept out at their source and at the logger, never in the error types. An error that quoll or
   quoll-cache keeps is the error given. A helper that adds a secret takes it back out on the way up, as

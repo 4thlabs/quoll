@@ -7,11 +7,11 @@
 //! - the value of a sensitive key, after `name=` or `name:`, in a query, a fragment, logfmt, JSON or Debug;
 //! - a `Bearer` token.
 //!
-//! A masked range never holds a byte of [`is_quoting`], a quote, a backslash or a control byte, ESC included, but the
-//! escapes inside a quoted value. Such a value is masked whole, from after its opening quote to the backslashes of its
-//! closing one: `"ab\"cd"` shows as `"REDACTED"`. The replacement holds no such byte. So the delimiters of the line
-//! that make its format are kept, in order, whatever the format: a JSON line still parses, and an ANSI line keeps its
-//! codes. Each pass is linear in the line.
+//! A masked range never holds a byte of [`is_quoting`], a quote, a backtick, a backslash or a control byte, ESC
+//! included, but a quoted value's. Such a value is masked whole, everything from after its opening quote to the
+//! backslashes of its closing one, escapes and backticks included: `"ab\"cd"` shows as `"REDACTED"`. The replacement
+//! holds no such byte. So the delimiters of the line outside its quoted values are kept, in number and in order,
+//! whatever the format: a JSON line still parses, and an ANSI line keeps its codes. Each pass is linear in the line.
 
 use std::borrow::Cow;
 
@@ -169,6 +169,39 @@ fn skip_to_value(bytes: &[u8], mut at: usize) -> Option<(usize, Option<(u8, usiz
     }
 }
 
+/// A range of a line to replace, and what replaces it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Mask {
+    start: usize,
+    end: usize,
+    with: &'static str,
+    /// Whether the range is a quoted value's, which may cover the escapes and the backticks inside it.
+    quoted: bool,
+}
+
+impl Mask {
+    /// A range that covers no byte of [`is_quoting`].
+    fn plain(start: usize, end: usize, with: &'static str) -> Self {
+        Self {
+            start,
+            end,
+            with,
+            quoted: false,
+        }
+    }
+}
+
+/// The masks of `line`, in order.
+fn masks(line: &[u8], keys: &[&str]) -> Vec<Mask> {
+    let mut masks = Vec::new();
+
+    userinfo(line, &mut masks);
+    values(line, keys, is_json(line), &mut masks);
+    bearer(line, &mut masks);
+    masks.sort_unstable();
+    masks
+}
+
 /// The text of `line`, its secrets masked: borrowed when it holds none.
 #[cfg(test)]
 pub(crate) fn scrubbed<'a>(text: &'a str, keys: &[&str]) -> Cow<'a, str> {
@@ -181,28 +214,25 @@ pub(crate) fn scrubbed<'a>(text: &'a str, keys: &[&str]) -> Cow<'a, str> {
 
 /// `line`, the bytes of each secret replaced with `REDACTED`, every other byte as it is: borrowed when it holds none.
 pub(crate) fn scrubbed_bytes<'a>(line: &'a [u8], keys: &[&str]) -> Cow<'a, [u8]> {
-    let mut masks = Vec::new();
-
-    userinfo(line, &mut masks);
-    values(line, keys, is_json(line), &mut masks);
-    bearer(line, &mut masks);
+    let masks = masks(line, keys);
 
     if masks.is_empty() {
         return Cow::Borrowed(line);
     }
 
-    masks.sort_unstable();
-
     let mut out = Vec::with_capacity(line.len());
     let mut done = 0;
 
-    for (start, end, mask) in masks {
+    for Mask {
+        start, end, with, ..
+    } in masks
+    {
         if end <= done {
             continue;
         }
         if start >= done {
             out.extend_from_slice(&line[done..start]);
-            out.extend_from_slice(mask.as_bytes());
+            out.extend_from_slice(with.as_bytes());
         }
         // A mask that overlaps the one before only takes it further.
         done = end;
@@ -228,9 +258,12 @@ fn level(run: usize) -> u32 {
 
 /// Where a value that opens with `quote`, after `run` backslashes, at `at`, ends: at its closing quote, the next one of
 /// its kind and level; before it at a double quote of a lower level, which closes a string the value is in; at a
-/// control byte, the line's end. A single quote is no JSON delimiter: a value in single quotes ends at the next one, or
-/// at any double quote or backtick.
-fn quoted_end(bytes: &[u8], at: usize, quote: u8, run: usize) -> usize {
+/// control byte, the line's end.
+///
+/// A single quote is no JSON delimiter: a value in single quotes, in a string of level `depth`, ends at the next one
+/// that is not escaped, at a backtick, or at a double quote of a lower level than that string. So `'ab\'cd'` is one
+/// value, and so is `'a\"b'` in a JSON string.
+fn quoted_end(bytes: &[u8], at: usize, quote: u8, run: usize, depth: u32) -> usize {
     let own = level(run);
     let mut backslashes = 0;
 
@@ -243,13 +276,17 @@ fn quoted_end(bytes: &[u8], at: usize, quote: u8, run: usize) -> usize {
                 continue;
             }
             b'"' if quote == b'"' && level(backslashes) <= own => return here - backslashes,
-            b'"' | b'`' if quote == b'\'' => return here - backslashes,
-            b'\'' if quote == b'\'' => return here - backslashes,
+            b'"' if quote == b'\'' && level(backslashes) < depth.max(1) => {
+                return here - backslashes;
+            }
+            b'`' if quote == b'\'' => return here - backslashes,
+            b'\'' if quote == b'\'' && backslashes % 2 == 0 => return here - backslashes,
             _ if byte < 0x20 || byte == 0x7f => return here - backslashes,
             _ => {}
         }
         backslashes = 0;
     }
+
     bytes.len() - backslashes
 }
 
@@ -287,7 +324,7 @@ const SCHEMES: &[&str] = &[
 /// sensitive when it, or its last part after a `.` or a `[`, is listed: `db.password`, `user[password]`.
 ///
 /// A value in quotes ends at its closing quote ([`quoted_end`]); any other at the first byte of [`ends_value`].
-fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize, &'static str)>) {
+fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<Mask>) {
     // The lengths of the sensitive names, by their first letter in lower case: most names are told apart by these
     // two, before the list is read.
     let mut shapes = [0u64; 256];
@@ -297,6 +334,7 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
             shapes[usize::from(byte.to_ascii_lowercase())] |= 1 << key.len().min(63);
         }
     }
+
     let shaped = |name: &[u8]| {
         name.first().is_some_and(|&byte| {
             shapes[usize::from(byte.to_ascii_lowercase())] & 1 << name.len().min(63) != 0
@@ -327,6 +365,7 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
                 break;
             }
         }
+
         if end > 0 && matches!(bytes[end - 1], b'"' | b'\'') {
             let quote = bytes[end - 1];
 
@@ -352,10 +391,25 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
         while start > 0 && is_compound(bytes[start - 1]) && ansi_before(bytes, start) == 0 {
             start -= 1;
         }
-        if start == end {
+        // A name after `::` is a path's, as a tracing target writes it: `axum_extra::extract::cookie: set cookie`.
+        if start == end || bytes[..start].ends_with(b"::") {
             continue;
         }
-        let whole = &bytes[start..end];
+
+        // The indices of an array after the name, `user[password][0]` or `ids[]`, are no part of it.
+        let mut whole = &bytes[start..end];
+
+        while let Some(inner) = whole.strip_suffix(b"]") {
+            let Some(open) = inner.iter().rposition(|&byte| byte == b'[') else {
+                break;
+            };
+
+            if !inner[open + 1..].iter().all(u8::is_ascii_digit) {
+                break;
+            }
+            whole = &inner[..open];
+        }
+
         let last = whole.strip_suffix(b"]").unwrap_or(whole);
         let last = &last[last
             .iter()
@@ -365,6 +419,7 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
         if !shaped(whole) && !shaped(last) {
             continue;
         }
+
         let in_query = start > 0 && matches!(bytes[start - 1], b'?' | b'&' | b'#' | b';');
         let quoted = start > 0 && matches!(bytes[start - 1], b'"' | b'\'');
         let listed = |list: &[&str]| {
@@ -387,33 +442,52 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
             continue;
         };
 
-        // A JSON key's value that is no string, `"token":12345`, `"secret":null`, stays: masking it would break the
-        // line.
-        if name_quote.is_some() && value_quoted.is_none() {
+        // A JSON member's value that is no string, `"token":12345`, `"secret":null`, stays: masking it would break
+        // the line. Elsewhere, and in a string of the line, it is a value: `"authorization": bearer abc`.
+        if json
+            && value_quoted.is_none()
+            && matches!(name_quote, Some((b'"', name_run)) if level(name_run) == 0)
+        {
             continue;
         }
 
-        // A double quote of a lower level than the string the name is in closes that string: what follows is no value.
-        // In a JSON line, a name not in quotes is in a string.
-        if let Some((b'"', run)) = value_quoted {
-            let depth = match name_quote {
-                Some((b'"', name_run)) => level(name_run),
-                _ => u32::from(json),
-            };
+        // The level of the string the name is in: its own quotes' in a member, else the line's, a JSON line's
+        // strings being of level 1.
+        let depth = match name_quote {
+            Some((b'"', name_run)) => level(name_run),
+            _ => u32::from(json),
+        };
 
-            if level(run) < depth {
-                continue;
-            }
+        // A double quote of a lower level than the string the name is in closes that string: what follows is no value.
+        if let Some((b'"', run)) = value_quoted
+            && level(run) < depth
+        {
+            continue;
         }
 
-        // A quote that a value's byte does not follow, `detail="expected password: " user=ana`, closes the text the
-        // name is in, and opens nothing, as an empty value is none. A member's quotes, `"password":"..."`, are its
-        // own.
         let member = name_quote.is_some() && name_quote == value_quoted;
+        // The quote right before the name, and the backslashes that escape it: `"token=`.
+        let name_open = (start > 0 && matches!(bytes[start - 1], b'"' | b'\'')).then(|| {
+            let quote = start - 1;
+            let run = bytes[..quote]
+                .iter()
+                .rev()
+                .take_while(|&&byte| byte == b'\\')
+                .count();
+
+            (bytes[quote], run)
+        });
+
+        // Outside a member, a quote opens no value when a blank follows it, `detail="expected password: " user=ana`,
+        // or when it closes the string the name opened and the end of a value follows it,
+        // `Foo { hint: "password:", user: "ana" }`. A string the name opened may hold a value in quotes of its own
+        // level, as a URL in a message does: `url: "password = "pw""`. An empty value, `token=""`, masks nothing.
+        let next = bytes.get(value).copied();
 
         if value_quoted.is_some()
             && !member
-            && bytes.get(value).is_none_or(|&byte| ends_value(byte))
+            && (next.is_none_or(|byte| matches!(byte, b' ' | b'\t'))
+                || name_open == value_quoted && next.is_some_and(ends_value))
         {
             continue;
         }
@@ -433,13 +507,19 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
                     .eq_ignore_ascii_case(&bytes[value..value + scheme])
             });
 
-            if known && bytes.get(value + scheme) == Some(&b' ') {
-                value += scheme + 1;
+            // RFC 9110's `1*SP` after the scheme, read as any run of blanks: `bearer  abc`, `Basic\tabc`.
+            let blanks = bytes[value + scheme..]
+                .iter()
+                .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+                .count();
+
+            if known && blanks > 0 {
+                value += scheme + blanks;
             }
         }
 
         let value_end = match value_quoted {
-            Some((quote, run)) => quoted_end(bytes, value, quote, run),
+            Some((quote, run)) => quoted_end(bytes, value, quote, run, depth),
             None => {
                 value
                     + bytes[value..]
@@ -451,7 +531,12 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
 
         // A quoted value is masked whole, its escapes with it: `"ab\"cd"` shows as `"REDACTED"`.
         if value_end > value {
-            masks.push((value, value_end, MASKED));
+            masks.push(Mask {
+                start: value,
+                end: value_end,
+                with: MASKED,
+                quoted: value_quoted.is_some(),
+            });
             done = value_end;
         }
     }
@@ -460,7 +545,7 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
 /// Each `Bearer` token: any after `Bearer` written so; after `bearer` written otherwise, one that holds a digit or a
 /// mark of `b64token`, or 16 bytes or more. So `call failed: bearer authentication failed` stays. After an
 /// `authorization` name, the token is the value of a sensitive name, which [`values`] masks.
-fn bearer(bytes: &[u8], masks: &mut Vec<(usize, usize, &'static str)>) {
+fn bearer(bytes: &[u8], masks: &mut Vec<Mask>) {
     const WORD: &[u8] = b"bearer";
 
     let mut at = 0;
@@ -527,7 +612,7 @@ fn bearer(bytes: &[u8], masks: &mut Vec<(usize, usize, &'static str)>) {
                 .any(|&byte| byte.is_ascii_digit() || !byte.is_ascii_alphanumeric());
 
         if &bytes[start..start + WORD.len()] == b"Bearer" || tokenish {
-            masks.push((token, token + length, MASKED));
+            masks.push(Mask::plain(token, token + length, MASKED));
         }
         at = token + length;
     }
@@ -541,7 +626,7 @@ fn bearer(bytes: &[u8], masks: &mut Vec<(usize, usize, &'static str)>) {
 /// port that is not digits, and then the userinfo goes up to the last `@` of the URL. Or it leaves a port, or a
 /// userinfo, followed by an `@` before the query's first `=`, and then the userinfo goes up to that `@`. A URL ends at a byte of
 /// [`is_delimiter`] or an angle bracket.
-fn userinfo(bytes: &[u8], masks: &mut Vec<(usize, usize, &'static str)>) {
+fn userinfo(bytes: &[u8], masks: &mut Vec<Mask>) {
     if !bytes.contains(&b'@') {
         return;
     }
@@ -633,7 +718,7 @@ fn userinfo(bytes: &[u8], masks: &mut Vec<(usize, usize, &'static str)>) {
                 MASKED
             };
 
-            masks.push((start, end, mask));
+            masks.push(Mask::plain(start, end, mask));
             at = end;
         }
 
@@ -700,6 +785,8 @@ mod tests {
         "token=\"\" status=500",
         // Documented: a quoted value outside a member that begins with a blank.
         "password: \" hunter2\"",
+        // A tracing target, which names a path and no field.
+        "axum_extra::extract::cookie: set cookie",
     ];
 
     #[test]
@@ -948,6 +1035,58 @@ mod tests {
             ("{\"password\":\" hunter2\"}", "{\"password\":\"REDACTED\"}"),
             // Documented: an unquoted value ends at a byte of `ends_value`.
             ("password=ab,cd", "password=REDACTED,cd"),
+            // A quoted name whose value is no string, outside a JSON member: a value.
+            (
+                "\"authorization\": bearer opaquetoken",
+                "\"authorization\": bearer REDACTED",
+            ),
+            (
+                "'authorization': bearer opaquetoken",
+                "'authorization': bearer REDACTED",
+            ),
+            (
+                "\"authorization\"=bearer opaquetoken",
+                "\"authorization\"=bearer REDACTED",
+            ),
+            (
+                "{\"message\":\"{\\\"authorization\\\": bearer opaquetoken}\"}",
+                "{\"message\":\"{\\\"authorization\\\": bearer REDACTED}\"}",
+            ),
+            // Any run of blanks after a known scheme.
+            (
+                "authorization: bearer  token",
+                "authorization: bearer  REDACTED",
+            ),
+            (
+                "authorization: Basic\tabc",
+                "authorization: Basic\tREDACTED",
+            ),
+            // A quoted value that begins with a byte that would end an unquoted one.
+            ("password=\"#Secret1\"", "password=\"REDACTED\""),
+            (
+                "Config { password: \"#Secret1\" }",
+                "Config { password: \"REDACTED\" }",
+            ),
+            // An escaped single quote is part of a single-quoted value, and so is a double quote of the string's level.
+            ("password='ab\\'cd'", "password='REDACTED'"),
+            (
+                "{\"message\":\"password='a\\\"b' next\"}",
+                "{\"message\":\"password='REDACTED' next\"}",
+            ),
+            // A value in quotes of the level of a string the name opened.
+            (
+                "url: \"password = \"pw\"\" status=500",
+                "url: \"password = \"REDACTED\"\" status=500",
+            ),
+            // The indices of an array after a name.
+            (
+                "GET /a?user[password][0]=x&page=2",
+                "GET /a?user[password][0]=REDACTED&page=2",
+            ),
+            (
+                "GET /a?user[password][]=x&page=2",
+                "GET /a?user[password][]=REDACTED&page=2",
+            ),
         ];
 
         for (text, expected) in cases {
@@ -1054,6 +1193,25 @@ mod tests {
         text.bytes().filter(|&byte| is_quoting(byte)).collect()
     }
 
+    /// The delimiters of `text` outside the masks of its quoted values, which cover their escapes.
+    fn delimiters_outside_quoted_values(text: &str) -> Vec<u8> {
+        let quoted: Vec<Mask> = masks(text.as_bytes(), &[])
+            .into_iter()
+            .filter(|mask| mask.quoted)
+            .collect();
+
+        text.bytes()
+            .enumerate()
+            .filter(|&(at, byte)| {
+                is_quoting(byte)
+                    && !quoted
+                        .iter()
+                        .any(|mask| (mask.start..mask.end).contains(&at))
+            })
+            .map(|(_, byte)| byte)
+            .collect()
+    }
+
     fn ansi(text: &str) -> Vec<&[u8]> {
         let bytes = text.as_bytes();
         let mut sequences = Vec::new();
@@ -1086,11 +1244,9 @@ mod tests {
             let text = line(&mut seed);
             let scrubbed = scan(&text);
 
-            let mut kept = delimiters(&text).into_iter();
-            assert!(
-                delimiters(&scrubbed)
-                    .iter()
-                    .all(|byte| kept.any(|other| other == *byte)),
+            assert_eq!(
+                delimiters(&scrubbed),
+                delimiters_outside_quoted_values(&text),
                 "{text:?} -> {scrubbed:?}"
             );
             assert_eq!(ansi(&scrubbed), ansi(&text), "{text:?} -> {scrubbed:?}");

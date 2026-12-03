@@ -39,11 +39,11 @@ use crate::text::scrubbed_bytes;
 /// `proxy-authorization`, `pwd`, `refresh_token`, `secret`, `set-cookie`, `sig`, `signature`, `token`,
 /// `x-amz-credential`, `x-amz-security-token`, `x-amz-signature`, `x-api-key`, `x-goog-credential` and
 /// `x-goog-signature`. `key`, `auth` and `sig`, which also name fields that are no secret, `key=user:42`, are masked
-/// only in a query or a fragment. A JSON value that is not a string, `"token":12345`, is kept.
+/// only in a query or a fragment. A member of a JSON line whose value is not a string, `"token":12345`, is kept.
 ///
-/// A name is read over letters, digits and `_ - . [ ]`, with blanks before its `=` or `:`. It is sensitive when it is
-/// listed, or when its last part after a `.` or a `[` is: `db.password=REDACTED`, `?user[password]=REDACTED`,
-/// `password = "REDACTED"`. [`with_keys`](Scrubbed::with_keys) adds the app's own, from its config as well, kept once
+/// A name is read over letters, digits and `_ - . [ ]`, with blanks before its `=` or `:`, and not after `::`, which
+/// writes a path. It is sensitive when it is listed, or when its last part after a `.` or a `[` is, the indices of an
+/// array aside: `db.password=REDACTED`, `?user[password][0]=REDACTED`, `password = "REDACTED"`. [`with_keys`](Scrubbed::with_keys) adds the app's own, from its config as well, kept once
 /// and shared by each writer [`to`](Scrubbed::to) makes:
 ///
 /// ```
@@ -60,8 +60,8 @@ use crate::text::scrubbed_bytes;
 ///
 /// Every other pair of a query stays, so that a log still says what was asked.
 ///
-/// After an `authorization` or a `proxy-authorization` name, a scheme of IANA's registry stays, such as `Basic`,
-/// `Bearer`, `Digest` or `Negotiate`, and the credential after it is masked: `authorization: Basic REDACTED`. Any
+/// After an `authorization` or a `proxy-authorization` name, a scheme of IANA's registry stays with its blanks, such as
+/// `Basic`, `Bearer`, `Digest` or `Negotiate`, and the credential after it is masked: `authorization: Basic REDACTED`. Any
 /// other word is the credential: `authorization: permission denied` shows as `authorization: REDACTED denied`.
 ///
 /// `Bearer`, written so, masks the word after it, but a `name=value`: `Bearer token expired` shows as
@@ -70,8 +70,9 @@ use crate::text::scrubbed_bytes;
 /// `realm="api"` stay.
 ///
 /// A value in quotes is masked whole, up to its closing quote, its blanks and its escapes with it:
-/// `password: "REDACTED"`, and `{"password":"REDACTED"}` for `{"password":"ab\"cd"}`. A quote that a value does not
-/// follow opens none: `detail="expected password: " user=ana` stays. Any other value ends at a quote, a backslash, a
+/// `password: "REDACTED"`, `{"password":"REDACTED"}` for `{"password":"ab\"cd"}`, and `password='REDACTED'` for
+/// `password='ab\'cd'`. A quote followed by a blank, or that closes the string the name is in, opens no value:
+/// `detail="expected password: " user=ana` and `Foo { hint: "password:", user: "ana" }` stay. Any other value ends at a quote, a backslash, a
 /// space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the scan never eats what follows it.
 ///
 /// So the scan masks some text that is no secret: prose with a blank before its `:`, `invalid token : expired` as

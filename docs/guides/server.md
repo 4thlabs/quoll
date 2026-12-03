@@ -677,12 +677,13 @@ tracing_subscriber::fmt()
   `token`, `x-amz-credential`, `x-amz-security-token`, `x-amz-signature`, `x-api-key`, `x-goog-credential` and
   `x-goog-signature`.
 - A name is read over letters, digits and `_ - . [ ]`, with blanks before its `=` or `:`. It is sensitive when it is
-  listed, or when its last part after a `.` or a `[` is: `db.password=REDACTED`, `?user[password]=REDACTED`, and
-  `password = "REDACTED"` as TOML writes it. The app's own keys may be compound too: `user.pin`, `filter[token]`.
+  listed, or when its last part after a `.` or a `[` is, the indices of an array aside: `db.password=REDACTED`,
+  `?user[password][0]=REDACTED`, and `password = "REDACTED"` as TOML writes it. A name after `::` writes a path, as a
+  tracing target does, and is no field. The app's own keys may be compound too: `user.pin`, `filter[token]`.
 - `key`, `auth` and `sig` also name fields that are no secret, such as `key=user:42`. They are masked only in a query
-  or a fragment. A JSON value that is not a string, `"token":12345`, is kept.
-- After an `authorization` or a `proxy-authorization` name, a scheme of IANA's registry stays, such as `Basic`,
-  `Bearer`, `Digest` or `Negotiate`, and the credential after it is masked: `authorization: Basic REDACTED`. Any
+  or a fragment. A member of a JSON line whose value is not a string, `"token":12345`, is kept.
+- After an `authorization` or a `proxy-authorization` name, a scheme of IANA's registry stays with its blanks, such as
+  `Basic`, `Bearer`, `Digest` or `Negotiate`, and the credential after it is masked: `authorization: Basic REDACTED`. Any
   other word is the credential: `authorization: permission denied` shows as `authorization: REDACTED denied`.
 - A `Bearer` token shows as `Bearer REDACTED`. `Bearer`, written so, masks the word after it, but a `name=value`:
   `Bearer token expired` shows as `Bearer REDACTED expired`. Written in another case, the token is masked after an
@@ -690,9 +691,10 @@ tracing_subscriber::fmt()
   digit or one of `-._~+/=`, or is 16 characters long or more. So `bearer token expired`, `realm="api"` and
   `bearer status=500` stay as they are.
 - A value in quotes is masked whole, up to its closing quote, its blanks and its escapes with it:
-  `password: "correct horse battery staple"` shows as `password: "REDACTED"`, and `{"password":"ab\"cd"}` as
-  `{"password":"REDACTED"}`. A quote that a value does not follow opens none: `detail="expected password: " user=ana`
-  stays as it is.
+  `password: "correct horse battery staple"` shows as `password: "REDACTED"`, `{"password":"ab\"cd"}` as
+  `{"password":"REDACTED"}`, and `password='ab\'cd'` as `password='REDACTED'`. A quote followed by a blank, or that
+  closes the string the name is in, opens no value: `detail="expected password: " user=ana` and
+  `Foo { hint: "password:", user: "ana" }` stay as they are.
 - Any other value ends at a quote, a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that
   the writer never eats the field after it.
 - So the writer masks some text that is no secret: prose with a blank before its `:`, `invalid token : expired` as
