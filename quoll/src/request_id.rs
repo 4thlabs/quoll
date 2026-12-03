@@ -12,8 +12,9 @@ pub(crate) const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-i
 
 /// A new id, written as a UUID v4, `8f14e45f-ceea-467a-9d1e-5b1c2b6b8e23`, which log tools read.
 ///
-/// Its 122 random bits are a keyed hash of a counter: the keys are drawn once per process by `RandomState`, so ids
-/// differ across processes and never repeat within one, and nothing can fail at a request, as a call to the system's
+/// Its 122 random bits are a keyed hash of a counter: the keys of its two halves are drawn once per process by
+/// `RandomState`, two SipHash keys that std derives one from the other, not independent. So ids differ across
+/// processes and almost never repeat within one, and nothing can fail at a request, as a call to the system's
 /// randomness may.
 pub(crate) fn made() -> HeaderValue {
     static KEYS: LazyLock<(RandomState, RandomState)> =

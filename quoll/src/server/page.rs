@@ -193,18 +193,18 @@ impl Page {
 
             tokio::task::spawn_blocking(move || -> Result<_, Refusal> {
                 let found = filter(&dir, &relative)?;
-                let located = dir.canonicalize().ok().and_then(|root| located(&root));
+                let on_disk = dir.canonicalize().ok().and_then(|root| located(&root));
 
-                Ok((found, located))
+                Ok((found, on_disk))
             })
             .await
         };
-        let (found, located) = match checked {
+        let (found, on_disk) = match checked {
             Ok(Ok(checked)) => checked,
             Ok(Err(refusal)) => return refusal.into_response(),
             Err(error) => return Error::internal(error).into_response(),
         };
-        let hashed = Hashed::of(&self.manifest, located).await;
+        let hashed = Hashed::of(&self.manifest, on_disk).await;
 
         let served = match found {
             Found::NoFile => fall_back(Arc::clone(&self.dir), request).await,
@@ -557,16 +557,32 @@ fn weight<'a>(parameters: impl Iterator<Item = &'a str>) -> f32 {
         .unwrap_or(1.0)
 }
 
-/// The names of the files Vite hashed, read from its manifest, again when the manifest changes: a cache of one key,
-/// the manifest's real path and its [`Stamp`], whose value is `None` when the manifest does not read.
+/// The names of the files Vite hashed, read from its manifest, again when the manifest changes: a cache keyed by the
+/// manifest's real path and its [`Stamp`], whose value is `None` when the manifest does not read.
 type Manifest = Cache<Option<Arc<HashSet<String>>>, (PathBuf, Stamp)>;
 
-/// The cache of the page's manifest, which reads it on a blocking thread each time its key changes.
+/// The cache of the page's manifest, which reads it on a blocking thread each time its key changes. It keeps two keys,
+/// so that a slow read of the manifest before a rewrite does not evict the new one as it ends. A read that panicked
+/// is logged once, and kept as a manifest that does not read.
 fn manifest() -> Manifest {
     Cache::builder()
-        .max_capacity(1)
+        .max_capacity(2)
         .build(|(), (real, _): (PathBuf, Stamp)| async move {
-            tokio::task::spawn_blocking(move || read_manifest(&real)).await
+            let read = tokio::task::spawn_blocking({
+                let real = real.clone();
+
+                move || read_manifest(&real)
+            })
+            .await;
+
+            Ok::<_, Infallible>(read.unwrap_or_else(|error| {
+                tracing::warn!(
+                    manifest = %real.display(),
+                    error = %error,
+                    "the page's Vite manifest was not read: its hashed files are told by their names"
+                );
+                None
+            }))
         })
 }
 
@@ -667,12 +683,10 @@ impl Hashed {
             }
         }
     }
-}
 
-impl Hashed {
-    /// How the files are told: by the manifest at `located` when it reads, else by their names.
-    async fn of(manifest: &Manifest, located: Option<(PathBuf, Stamp)>) -> Self {
-        let Some(key) = located else {
+    /// How the files are told: by the manifest at `on_disk`, where [`located`] found it, when it reads, else by their names.
+    async fn of(manifest: &Manifest, on_disk: Option<(PathBuf, Stamp)>) -> Self {
+        let Some(key) = on_disk else {
             return Self::Named;
         };
 

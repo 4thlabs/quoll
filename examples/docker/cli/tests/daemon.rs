@@ -16,7 +16,7 @@ use futures::StreamExt;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 
-use crate::support::run::{command, run, succeeded};
+use crate::support::run::{Ran, command, run};
 
 mod support {
     pub(crate) mod run;
@@ -89,13 +89,13 @@ async fn docker_cli(args: &[&str]) -> String {
 }
 
 /// The command line run with `args`, `input` its standard input, to its end, whatever its code.
-async fn ran_with_input(args: &[&str], input: &[u8]) -> std::process::Output {
+async fn ran_with_input(args: &[&str], input: &[u8]) -> Ran {
     run(command(args), input, BOUND).await
 }
 
 /// The command line run with `args`, `input` its standard input, to its end: its standard output.
 async fn docker_cli_with_input(args: &[&str], input: &[u8]) -> String {
-    succeeded(&ran_with_input(args, input).await)
+    ran_with_input(args, input).await.succeeded()
 }
 
 /// Reads `tunnel` until what it gave holds `wanted`: all it gave.
