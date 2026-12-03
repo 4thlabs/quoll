@@ -6,9 +6,12 @@
 //! worker, apart from the request, whose cancellation does not reach it. The cache's own load never runs, as a route's
 //! answers are never refreshed nor warm.
 //!
-//! A success is kept. Any other answer is the load's error, which the readers of that load share and nothing keeps. An
-//! answer that sets a cookie is kept by none and goes to its own request alone: the other readers of that load each
-//! run their own handler.
+//! A success is kept for the route's policy. Any other answer is no failure of the load: its readers share it, and it
+//! is kept for no time, so that the next reader runs the handler again. An answer that sets a cookie is kept for no
+//! time too, and goes to its own request alone: the other readers of that load each run their own handler.
+//!
+//! A write of the group forgets the group's answers once it succeeds, or once it is dropped before it ends: a write cut
+//! after its change, by a client that hangs up or by `server::timeout`, forgets them too.
 
 use std::fmt;
 use std::sync::Arc;
@@ -18,7 +21,7 @@ use axum::body::{Body, Bytes};
 use axum::response::{IntoResponse, Response};
 use http::request::Parts;
 use http::{Extensions, HeaderMap, StatusCode, header};
-use quoll_cache::{Cache, Key, Policy};
+use quoll_cache::{Cache, Expiry, Key, Policy};
 use tracing::{Instrument, Span};
 
 use super::{Challenges, Logged, challenged};
@@ -62,21 +65,25 @@ impl IntoResponse for Answer {
 /// What tells a request its own answer among the outcomes of a load: compared by address, while the request holds it.
 type Ticket = Arc<()>;
 
-/// An answer that is not kept: an error, for every reader of its load, or one that sets a cookie, for the request
-/// whose ticket it holds.
+/// What a load of a cached route gives.
 #[derive(Debug, Clone)]
-enum NotKept {
+enum Outcome {
+    /// A success, kept for the route's policy.
+    Kept(Answer),
+    /// Not a success: every reader of its load gets it, and it is kept for no time.
     Shared(Answer),
+    /// An answer that sets a cookie, for the request whose ticket it holds alone, and kept for no time.
     Own { answer: Answer, of: Ticket },
 }
 
-impl std::error::Error for NotKept {}
+/// The policy of an outcome: the route's for a success, else none, so that the next reader runs the handler again.
+struct Expiring(Policy);
 
-impl fmt::Display for NotKept {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Shared(answer) => write!(f, "the route answered {}, not kept", answer.0.status),
-            Self::Own { .. } => f.write_str("the route answered a `Set-Cookie`, not kept"),
+impl<K> Expiry<Outcome, K> for Expiring {
+    fn policy(&self, _: &K, outcome: &Outcome) -> Policy {
+        match outcome {
+            Outcome::Kept(_) => self.0,
+            Outcome::Shared(_) | Outcome::Own { .. } => Policy::fresh(Duration::ZERO),
         }
     }
 }
@@ -107,7 +114,7 @@ impl Detached {
         &self,
         ticket: Ticket,
         answer: Fut,
-    ) -> impl Future<Output = std::result::Result<Answer, NotKept>> + Send + 'static
+    ) -> impl Future<Output = Outcome> + Send + 'static
     where
         C: Challenges,
         Fut: Future<Output = Result<Response>> + Send + 'static,
@@ -135,13 +142,13 @@ impl Detached {
             let answer = read(bounded.await).await;
 
             if answer.0.headers.contains_key(header::SET_COOKIE) {
-                return Err(NotKept::Own { answer, of: ticket });
+                return Outcome::Own { answer, of: ticket };
             }
 
             if answer.0.status.is_success() {
-                Ok(answer)
+                Outcome::Kept(answer)
             } else {
-                Err(NotKept::Shared(answer))
+                Outcome::Shared(answer)
             }
         })
         .instrument(span)
@@ -150,7 +157,13 @@ impl Detached {
 
 /// The cache of one route, made with its router: two routers share none.
 pub struct RouteCache<K: Key> {
-    cache: Cache<Answer, K>,
+    cache: Cache<Outcome, K>,
+}
+
+impl<K: Key> fmt::Debug for RouteCache<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RouteCache").finish_non_exhaustive()
+    }
 }
 
 impl<K: Key> Clone for RouteCache<K> {
@@ -167,7 +180,7 @@ impl<K: Key> RouteCache<K> {
     pub fn new(fresh_ms: u64, stale_ms: u64, capacity: Option<usize>) -> Self {
         let policy =
             Policy::fresh(Duration::from_millis(fresh_ms)).stale(Duration::from_millis(stale_ms));
-        let builder = Cache::builder().expire_after(policy);
+        let builder = Cache::builder().expire_after(Expiring(policy));
         let builder = match capacity {
             Some(capacity) => builder.max_capacity(capacity),
             None => builder,
@@ -175,47 +188,97 @@ impl<K: Key> RouteCache<K> {
 
         // Each load is a request's own: nothing refreshes a route's answers, nor keeps them warm.
         let cache = builder.build(|(), _: K| async {
-            Err::<Answer, _>("a route's answer loads from a request alone")
+            Err::<Outcome, _>("a route's answer loads from a request alone")
         });
 
         Self { cache }
     }
 
-    /// The answer of `key`: kept, or loaded by `run`, the handler with this request's caller and arguments, which a
-    /// read that asks for a load runs, and which a request runs again when the answer of its load set another
+    /// The answer of `key`: kept, or loaded by `run`, the handler given this request's service, caller and key, which
+    /// a read that asks for a load runs, and which a request runs again when the answer of its load set another
     /// request's cookie.
-    pub async fn answer<C, F, Fut>(&self, key: K, detached: Detached, run: F) -> Response
+    pub async fn answer<C, S, A, F, Fut>(
+        &self,
+        key: K,
+        detached: Detached,
+        service: Arc<S>,
+        caller: A,
+        run: F,
+    ) -> Response
     where
         C: Challenges,
-        F: Fn() -> Fut,
+        F: Fn(Arc<S>, Arc<A>, K) -> Fut,
         Fut: Future<Output = Result<Response>> + Send + 'static,
     {
+        let caller = Arc::new(caller);
+        let start = |ticket| {
+            let answer = run(Arc::clone(&service), Arc::clone(&caller), key.clone());
+
+            detached.load::<C, _>(ticket, answer)
+        };
         let ticket = Ticket::default();
-        let load = detached.load::<C, _>(Arc::clone(&ticket), run());
-        let error = match self.cache.get_with(key, load).await {
-            Ok(answer) => return answer.into_response(),
-            Err(error) => error,
+        let asked = start(Arc::clone(&ticket));
+        let load = async move { Ok::<_, std::convert::Infallible>(asked.await) };
+        let outcome = match self.cache.get_with(key.clone(), load).await {
+            Ok(outcome) => outcome,
+            // The handler panicked: a failure of the server's own.
+            Err(error) => return Error::internal(error).into_response(),
         };
 
-        match error.downcast_ref::<NotKept>() {
-            Some(NotKept::Shared(answer)) => answer.clone().into_response(),
-            Some(NotKept::Own { answer, of }) if Arc::ptr_eq(of, &ticket) => {
-                answer.clone().into_response()
-            }
+        match outcome {
+            Outcome::Kept(answer) | Outcome::Shared(answer) => answer.into_response(),
+            Outcome::Own { answer, of } if Arc::ptr_eq(&of, &ticket) => answer.into_response(),
             // Another request's answer, which sets its cookie: this one runs its own handler, which nothing keeps.
-            Some(NotKept::Own { .. }) => match detached.load::<C, _>(ticket, run()).await {
-                Ok(answer) | Err(NotKept::Shared(answer) | NotKept::Own { answer, .. }) => {
+            Outcome::Own { .. } => match start(ticket).await {
+                Outcome::Kept(answer) | Outcome::Shared(answer) | Outcome::Own { answer, .. } => {
                     answer.into_response()
                 }
             },
-            // The handler panicked: a failure of the server's own.
-            None => Error::internal(error).into_response(),
         }
     }
+}
 
-    /// Forgets every answer: a write of the route's group succeeded.
-    pub fn forget_all(&self) {
+/// A cache a write of its group forgets.
+pub trait Forget: Send + Sync {
+    /// Forgets every answer.
+    fn forget_all(&self);
+}
+
+impl<K: Key> Forget for RouteCache<K> {
+    fn forget_all(&self) {
         self.cache.invalidate_all();
+    }
+}
+
+/// The call of a write of a group with cached routes, which forgets `caches` once it succeeds, or once it is dropped
+/// before it ends: the change may be made then, and forgetting too much only costs a reload. A write refused, with a
+/// 4xx or a 5xx, forgets nothing.
+pub async fn write<T>(caches: &[&dyn Forget], call: impl Future<Output = Result<T>>) -> Result<T> {
+    let mut forgets = Forgets {
+        caches,
+        armed: true,
+    };
+    let result = call.await;
+
+    forgets.armed = result.is_ok();
+    result
+}
+
+/// Forgets its caches as it is dropped, unless the write was refused.
+struct Forgets<'a> {
+    caches: &'a [&'a dyn Forget],
+    armed: bool,
+}
+
+impl Drop for Forgets<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+
+        for cache in self.caches {
+            cache.forget_all();
+        }
     }
 }
 

@@ -1,15 +1,18 @@
 //! `#[cache(...)]` on a `GET` route, served on a port and called by the real client, on paused time: the readers of
-//! one key share one run of the handler, the key holds the credential and the arguments, a success alone is kept,
-//! and a write of the group forgets the group's answers.
+//! one key share one run of the handler, the key holds the credential and the arguments, of one scheme or another or
+//! of none, a success alone is kept, and a write of the group forgets the group's answers, a write cut after its
+//! change included.
 
 #![cfg(all(feature = "server", feature = "client"))]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use quoll::server::{self, RequestId};
-use quoll::{Authenticate, Bearer, Created, Error, Response, Result};
+use quoll::{
+    Authenticate, Basic, BasicCredential, Bearer, Created, Error, Response, Result, Scoped,
+};
 use reqwest::StatusCode;
 use reqwest::header::{SET_COOKIE, WWW_AUTHENTICATE};
 use schemars::JsonSchema;
@@ -26,6 +29,8 @@ struct Note {
     owner: String,
     /// The run of the handler that answered it.
     run: u32,
+    /// The number of writes made when the run started.
+    version: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -44,6 +49,21 @@ quoll::api! {
         #[cache(fresh = 10s)]
         GET "/session" => session() -> String;
         POST "/notes" => create(note: NewNote) -> Created<Note>;
+        /// Makes its change, then takes longer than the server's timeout.
+        PUT "/notes/{id}" => rename(id: i64, title: String);
+    }
+
+    /// Answers kept by a credential of one scheme or another, or by none.
+    #[auth(Bearer | Basic)]
+    group Desk {
+        #[cache(fresh = 10s)]
+        GET "/desk" => desk() -> String;
+        #[auth(Bearer | Basic, scopes("admin"))]
+        #[cache(fresh = 10s)]
+        GET "/desk/admin" => admin() -> String;
+        #[auth(Bearer | Basic, optional)]
+        #[cache(fresh = 10s)]
+        GET "/desk/hello" => hello() -> String;
     }
 
     group Open {
@@ -56,11 +76,15 @@ quoll::api! {
 
 const SECOND: Duration = Duration::from_secs(1);
 
-/// The service of both groups: each run of a handler is counted, with the request id it ran with.
+/// The service of the groups `Notes` and `Open`: each run of a handler is counted, with the request id it ran with,
+/// and each write that succeeds.
 #[derive(Clone, Default)]
 struct App {
     runs: Arc<AtomicU32>,
     ids: Arc<Mutex<Vec<Option<String>>>>,
+    version: Arc<AtomicU32>,
+    /// Whether the note 9 is gone, which no write of the group says.
+    gone: Arc<AtomicBool>,
 }
 
 impl App {
@@ -89,9 +113,10 @@ impl Authenticate<Bearer> for App {
 
 impl NotesServer for App {
     async fn get(&self, owner: &String, id: i64) -> Result<Response<Note>> {
+        let version = self.version.load(Ordering::SeqCst);
         let run = self.run().await;
 
-        if id == 404 {
+        if id == 404 || (id == 9 && self.gone.load(Ordering::SeqCst)) {
             return Err(Error::not_found("no such note"));
         }
 
@@ -99,6 +124,7 @@ impl NotesServer for App {
             id,
             owner: owner.clone(),
             run,
+            version,
         }))
     }
 
@@ -113,11 +139,21 @@ impl NotesServer for App {
             return Err(Error::bad_request("a note has a title"));
         }
 
+        let version = self.version.fetch_add(1, Ordering::SeqCst) + 1;
+
         Ok(Response::new(Note {
             id: 1,
             owner: owner.clone(),
             run: 0,
+            version,
         }))
+    }
+
+    async fn rename(&self, _owner: &String, _id: i64, _title: String) -> Result<Response<()>> {
+        self.version.fetch_add(1, Ordering::SeqCst);
+        sleep(10 * SECOND).await;
+
+        Ok(Response::new(()))
     }
 }
 
@@ -134,18 +170,94 @@ impl OpenServer for App {
     }
 }
 
-/// A served api, with the layers of a server, and its service.
+/// Who a request of the group `Desk` comes from.
+struct User {
+    name: String,
+    admin: bool,
+}
+
+impl Scoped for User {
+    fn has_scope(&self, scope: &str) -> bool {
+        scope == "admin" && self.admin
+    }
+}
+
+/// The service of the group `Desk`, which counts the runs of its handlers.
+#[derive(Clone, Default)]
+struct Front {
+    runs: Arc<AtomicU32>,
+}
+
+impl Front {
+    fn answer(&self, user: Option<&User>) -> Result<Response<String>> {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        let name = user.map_or("anonymous", |user| user.name.as_str());
+
+        Ok(Response::new(format!("{name} {run}")))
+    }
+}
+
+impl Authenticate<Bearer> for Front {
+    type Caller = User;
+
+    async fn authenticate(&self, token: String) -> Result<User> {
+        match token.as_str() {
+            "ana" => Ok(User {
+                name: token,
+                admin: false,
+            }),
+            "admin" => Ok(User {
+                name: token,
+                admin: true,
+            }),
+            _ => Err(Error::unauthorized("unknown token")),
+        }
+    }
+}
+
+impl Authenticate<Basic> for Front {
+    type Caller = User;
+
+    async fn authenticate(&self, login: BasicCredential) -> Result<User> {
+        if login.user != "ana" || login.password != "secret" {
+            return Err(Error::unauthorized("unknown login"));
+        }
+
+        Ok(User {
+            name: login.user,
+            admin: false,
+        })
+    }
+}
+
+impl DeskServer for Front {
+    async fn desk(&self, user: &User) -> Result<Response<String>> {
+        self.answer(Some(user))
+    }
+
+    async fn admin(&self, user: &User) -> Result<Response<String>> {
+        self.answer(Some(user))
+    }
+
+    async fn hello(&self, user: Option<&User>) -> Result<Response<String>> {
+        self.answer(user)
+    }
+}
+
+/// A served api, with the layers of a server, and its services.
 struct Served {
     url: String,
     app: App,
+    desk: Front,
 }
 
 impl Served {
     async fn start() -> Self {
-        let app = App::default();
+        let (app, desk) = (App::default(), Front::default());
         let router = Api::router(ApiServices {
             notes: app.clone(),
             open: app.clone(),
+            desk: desk.clone(),
         });
         let router = server::builder()
             .with(server::request_id())
@@ -154,7 +266,7 @@ impl Served {
             .into_router(router);
         let url = quoll::test::spawn(router).await;
 
-        Self { url, app }
+        Self { url, app, desk }
     }
 
     fn client(&self, token: &str) -> ApiClient {
@@ -162,6 +274,23 @@ impl Served {
             .with(quoll::client::bearer(token))
             .build::<Api>(&self.url)
             .expect("a client")
+    }
+
+    fn basic(&self, user: &str, password: &str) -> ApiClient {
+        quoll::client::builder()
+            .with(quoll::client::basic(user, password))
+            .build::<Api>(&self.url)
+            .expect("a client")
+    }
+
+    fn anonymous(&self) -> ApiClient {
+        quoll::client::builder()
+            .build::<Api>(&self.url)
+            .expect("a client")
+    }
+
+    fn desk_runs(&self) -> u32 {
+        self.desk.runs.load(Ordering::SeqCst)
     }
 
     fn runs(&self) -> u32 {
@@ -422,6 +551,7 @@ async fn each_router_has_its_own_caches() {
     let second = quoll::test::spawn(Api::router(ApiServices {
         notes: app.clone(),
         open: app,
+        desk: Front::default(),
     }))
     .await;
 
@@ -432,4 +562,128 @@ async fn each_router_has_its_own_caches() {
         .expect("a client");
 
     assert_eq!(other.open().count().await.unwrap(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_cut_after_its_change_forgets_the_answers_of_its_group() {
+    let served = Served::start().await;
+    let ana = served.client("ana");
+
+    assert_eq!(ana.notes().get(1).await.unwrap().version, 0);
+
+    let cut = ana.notes().rename(1, "milk".into()).await.unwrap_err();
+
+    assert_eq!(cut.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
+    assert_eq!(
+        ana.notes().get(1).await.unwrap().version,
+        1,
+        "the new value"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_while_a_load_runs_leaves_that_load_unkept() {
+    let served = Served::start().await;
+    let ana = served.client("ana");
+    let notes = ana.notes();
+
+    let (read, ()) = tokio::join!(notes.get(1), async {
+        sleep(SECOND / 2).await;
+        notes
+            .create(NewNote {
+                title: "milk".into(),
+            })
+            .await
+            .unwrap();
+    });
+
+    assert_eq!(
+        read.unwrap().version,
+        0,
+        "its readers get the load's answer"
+    );
+    assert_eq!(
+        notes.get(1).await.unwrap().version,
+        1,
+        "the answer of before the write is not served after it"
+    );
+    assert_eq!(served.runs(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_with_no_credential_share_the_answers_of_an_optional_route() {
+    let served = Served::start().await;
+    let anonymous = served.anonymous();
+
+    assert_eq!(anonymous.desk().hello().await.unwrap(), "anonymous 1");
+    assert_eq!(anonymous.desk().hello().await.unwrap(), "anonymous 1");
+    assert_eq!(served.client("ana").desk().hello().await.unwrap(), "ana 2");
+
+    let refused = served
+        .raw(reqwest::Method::GET, "/desk/hello", "mallory")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(served.desk_runs(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_credentials_of_two_schemes_are_two_keys() {
+    let served = Served::start().await;
+    let (bearer, basic) = (served.client("ana"), served.basic("ana", "secret"));
+
+    assert_eq!(bearer.desk().desk().await.unwrap(), "ana 1");
+    assert_eq!(
+        basic.desk().desk().await.unwrap(),
+        "ana 2",
+        "another credential of the same caller"
+    );
+    assert_eq!(basic.desk().desk().await.unwrap(), "ana 2", "kept");
+    assert_eq!(bearer.desk().desk().await.unwrap(), "ana 1", "kept");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cached_route_checks_its_scopes_at_each_request() {
+    let served = Served::start().await;
+
+    assert_eq!(
+        served.client("admin").desk().admin().await.unwrap(),
+        "admin 1"
+    );
+    assert_eq!(
+        served.client("admin").desk().admin().await.unwrap(),
+        "admin 1"
+    );
+
+    let refused = served.client("ana").desk().admin().await.unwrap_err();
+
+    assert_eq!(refused.status(), Some(StatusCode::FORBIDDEN));
+    assert_eq!(served.desk_runs(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_reload_that_is_not_a_success_is_no_failure_and_replaces_the_answer() {
+    let (log, _capture) = support::log::capture(false);
+    let served = Served::start().await;
+    let ana = served.client("ana");
+
+    assert_eq!(ana.notes().get(9).await.unwrap().run, 1);
+    served.app.gone.store(true, Ordering::SeqCst);
+
+    // Stale: the kept answer at once, and a reload that answers 404, which no reader waits for.
+    advance(30 * SECOND).await;
+    assert_eq!(ana.notes().get(9).await.unwrap().run, 1);
+    sleep(2 * SECOND).await;
+    assert_eq!(served.runs(), 2);
+
+    let log = log.text();
+
+    assert!(!log.contains("WARN"), "{log}");
+
+    let gone = ana.notes().get(9).await.unwrap_err();
+
+    assert_eq!(gone.status(), Some(StatusCode::NOT_FOUND));
+    assert_eq!(served.runs(), 3, "the 404 is kept for no time");
 }

@@ -506,10 +506,7 @@ fn route_call(routes: &Ident, index: usize, route: &Route, caches: &Caches) -> T
 
     let function = &route.name;
     let args = route.params.iter().map(|param| &param.name);
-    let call = caches.forgetting(
-        route,
-        quote! { #service.#function(#caller_arg #(#args),*).await },
-    );
+    let call = caches.call(route, quote! { #service.#function(#caller_arg #(#args),*) });
     let answer = match route.reply.as_deref() {
         None => quote_spanned! {route.span=> ::quoll::__private::server::no_content(#call) },
         Some(returned) => {

@@ -150,7 +150,7 @@ impl Caches {
     }
 
     /// The answer of a cached route, `answer` being the handler's: the key made of the credential and the arguments,
-    /// and the run of the handler, with this request's caller and arguments, which the load of the key runs.
+    /// and the run of the handler, which the cache gives this request's service, caller and key.
     pub(super) fn answer(
         &self,
         index: usize,
@@ -168,68 +168,54 @@ impl Caches {
             credential,
         } = names;
         let (cache, key_type) = (&cached.cache, &cached.key);
-        let key = Ident::new("key", Span::mixed_site());
-        let run = Ident::new("run", Span::mixed_site());
         let challenges =
             crate::scheme::schemes_type(route.auth.as_ref().map_or(&[], |auth| &auth.schemes));
         let args: Vec<&Ident> = route.params.iter().map(|param| &param.name).collect();
-        let (credential_field, credential_pattern, shared_caller, cloned_caller) = match route.auth
+        let (credential_field, credential_pattern, given_caller, caller_pattern) = match route.auth
         {
             Some(_) => (
                 quote! { #credential, },
                 quote! { _, },
-                quote! { let #caller = ::std::sync::Arc::new(#caller); },
-                quote! { let #caller = ::std::sync::Arc::clone(&#caller); },
+                quote! { #caller },
+                quote! { #caller },
             ),
-            None => Default::default(),
+            None => (quote! {}, quote! {}, quote! { () }, quote! { _ }),
         };
 
         quote! {
-            let #key = #key_type(#credential_field #(#args),*);
-            #shared_caller
-            let #run = {
-                let #key = ::core::clone::Clone::clone(&#key);
-
-                move || {
-                    let #service = ::std::sync::Arc::clone(&#service);
-                    #cloned_caller
-                    let #key_type(#credential_pattern #(#args),*) = ::core::clone::Clone::clone(&#key);
-
-                    async move { #answer }
-                }
-            };
-
             ::core::result::Result::Ok(
-                #cache.answer::<#challenges, _, _>(#key, #request.detached(), #run).await
+                #cache
+                    .answer::<#challenges, _, _, _, _>(
+                        #key_type(#credential_field #(#args),*),
+                        #request.detached(),
+                        ::std::sync::Arc::clone(&#service),
+                        #given_caller,
+                        move |#service, #caller_pattern, #key_type(#credential_pattern #(#args),*)| {
+                            async move { #answer }
+                        },
+                    )
+                    .await
             )
         }
     }
 
-    /// The call of a write's handler, which forgets the answers of the group's cached routes once it succeeds: a write
-    /// refused, with a 4xx or a 5xx, forgets nothing.
-    pub(super) fn forgetting(&self, route: &Route, call: TokenStream) -> TokenStream {
+    /// The call of a handler, `call` not awaited: a write's goes through `write`, which forgets the answers of the
+    /// group's cached routes as it says.
+    pub(super) fn call(&self, route: &Route, call: TokenStream) -> TokenStream {
         if !self.forgets(route) {
-            return call;
+            return quote! { #call.await };
         }
 
-        let result = Ident::new("result", Span::mixed_site());
         let caches = self.routes.iter().map(|cached| &cached.cache);
 
-        quote! {
-            {
-                let #result = #call;
-
-                if #result.is_ok() {
-                    #(#caches.forget_all();)*
-                }
-
-                #result
-            }
-        }
+        quote! { ::quoll::__private::server::write(&[#(&#caches),*], #call).await }
     }
 
+    /// Whether `route` is a write of a group with cached routes: a route of another method than `GET`, `HEAD` and
+    /// `OPTIONS`.
     fn forgets(&self, route: &Route) -> bool {
-        !self.routes.is_empty() && !matches!(route.method, Method::Get | Method::Head)
+        !self.routes.is_empty()
+            && !matches!(route.method, Method::Get | Method::Head | Method::Options)
     }
 
     /// The caches a route's handler holds: its own, or the group's for a write.
