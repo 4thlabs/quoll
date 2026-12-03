@@ -71,13 +71,13 @@ cargo quoll dev                                                    # the notes s
   `quoll::log::Scrubbed`, which the guides and the examples give their `tracing` subscriber. It has no feature and no
   dependency, and users never name it: its API follows quoll's. The scan reads the strings of a line first, as a
   stack of quote levels, then the pairs on them. A mask covers a run with no byte of `is_quoting`, the content of one
-  string from after its opening quote to its closing quote's backslashes, or the rest of an unquoted auth-param list
-  up to the end of its string, and never an ANSI code: a new rule of the scan keeps that. Its tests hold the scan's
-  corpus, false positives and the findings of the reviews included, and in `text/random.rs` three checks on random
-  lines. The generator's oracle writes records in six formats, nested up to three deep, and the line it expects with
-  their secrets masked. The property test checks that the delimiters of a scrubbed line are a subsequence of the
-  line's, that its ANSI codes are kept and that JSON still parses. The prefilter's test checks that the full scan masks
-  nothing where the prefilter finds no name.
+  string from after its opening quote to its closing quote's backslashes, or the rest of an unquoted field up to the
+  end of its string, and never an ANSI code: a new rule of the scan keeps that. Its tests hold the scan's corpus, false
+  positives and the findings of the reviews included, and three checks on random lines. The generator's oracle writes
+  records in seven formats, nested up to three deep, and the line it expects with their secrets masked. The property
+  test checks that the delimiters of a scrubbed line are a subsequence of the line's, that its ANSI codes are kept and
+  that JSON still parses. The prefilter's test checks that the full scan masks nothing where the prefilter finds no
+  name.
 
   Secrets are kept out at their source and at the logger, never in the error types. An error that quoll or
   quoll-cache keeps is the error given. A helper that adds a secret takes it back out on the way up, as

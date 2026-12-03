@@ -695,21 +695,16 @@ tracing_subscriber::fmt()
 - The writer reads the strings of a line first, at each level of escaping, so that a JSON line in a JSON string is
   read as one. A value in quotes is masked whole, up to its own closing quote, its blanks and its escapes with it:
   `password: "correct horse battery staple"` shows as `password: "REDACTED"`, `{"password":"ab\"cd"}` as
-  `{"password":"REDACTED"}`, and `password='ab\'cd'` as `password='REDACTED'`. A quote that closes the string the
-  name is in opens no value: `detail="expected password: " user=ana` and `Foo { hint: "password:", user: "ana" }` stay
-  as they are.
-- Any other value ends at a quote, a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that
-  the writer never eats the field after it.
-- So the writer masks some text that is no secret:
-  - prose with a blank before its `:`: `invalid token : expired` shows as `invalid token : REDACTED`;
-  - a field whose last part is listed, `?filter[key]=REDACTED`, and a tracing target whose last part is listed, which
-    masks the first word of the message: `oauth2::token: REDACTED the token`;
-  - a word in quotes before a `:`: `expected "token": got nothing` shows as `expected "token": REDACTED nothing`;
-  - after a name, an apostrophe that opens no value: `password: 'til tomorrow, status=500` shows as
-    `password: 'REDACTED`;
-  - the fields after parameters that are not quoted, in the same string: `authorization: Digest a="b" status=500`
-    shows as `authorization: Digest REDACTED`;
-  - the attributes of a quoted `set-cookie`.
+  `{"password":"REDACTED"}`, `password='ab\'cd'` as `password='REDACTED'`, and a backtick value as
+  ``password=`REDACTED` ``. A quote that closes the string the name is in opens no value:
+  `detail="expected password: " user=ana` and `Foo { hint: "password:", user: "ana" }` stay as they are, while
+  `he said "hi password="!Secret1"` shows as `he said "hi password="REDACTED"`.
+- A value that is a list, an object or a wrapper has every string in it masked but its keys, and every word but its
+  names and types: `{"password":["REDACTED","REDACTED"]}`, `secret: [REDACTED, REDACTED]`,
+  `password: Secret { inner: "REDACTED" }`, `token: Some(REDACTED)`.
+- Any other value is masked at least up to a quote, a backslash, a space, a control byte, or one of
+  `' & # ; , < > ) ] } |`, so that the writer never eats the field after it. A credential with no scheme is masked
+  whole, `authorization=REDACTED` for a JWT, and so is a cookie, its pairs joined by `;`.
 - After a port, an `@` in the path reads as the end of a password: `http://localhost:3000/@ana` shows as
   `http://REDACTED:REDACTED@ana`. An `@` in the query, `?email=ana@x.example`, ends no password.
 
@@ -719,9 +714,21 @@ In these cases, part of a secret reaches the log.
 
 - A value that is not quoted shows its part after a byte that ends it: `password=ab,cd` shows as
   `password=REDACTED,cd`.
-- A value that begins with a blank, after a quote that closes the string its name is in, is not masked:
-  `detail=say "hi token=" a b" status=1` stays as it is.
 - A member of a JSON line whose value is a number is kept: `"token":12345`.
+
+In these, the writer masks text that is no secret:
+
+- prose with a blank before its `:`: `invalid token : expired` shows as `invalid token : REDACTED`;
+- a field whose last part is listed, `?filter[key]=REDACTED`, and a tracing target whose last part is listed, which
+  masks the first word of the message: `oauth2::token: REDACTED the token`;
+- a word in quotes before a `:`: `expected "token": got nothing` shows as `expected "token": REDACTED nothing`;
+- after a name, an apostrophe that opens no value: `password: 'til tomorrow, status=500` shows as
+  `password: 'REDACTED`;
+- the fields after parameters that are not quoted, in the same string: `authorization: Digest a="b" status=500`
+  shows as `authorization: Digest REDACTED`;
+- after a name, a quoted text that begins with a blank, when a later quote is followed by a blank:
+  `Foo { a: "token: ", b: 1, c: " d" }` shows as `Foo { a: "token: "REDACTED" d" }`;
+- the attributes of a quoted `set-cookie`.
 
 The app keeps the headers it logs out of these cases when it marks them sensitive with `HeaderValue::set_sensitive`,
 so that their `Debug` shows `Sensitive`. quoll's client marks the ones it adds.
