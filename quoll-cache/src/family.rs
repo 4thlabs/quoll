@@ -124,8 +124,8 @@ where
         V: PartialEq,
     {
         let (told, (hash, key)) = self
-            .with_at(key, Touch::Other, |table, at| {
-                (table.get_mut(at).follow(), table.stored(at))
+            .with_at(key, Touch::Follow, |table, at| {
+                (table.follow(at), table.stored(at))
             })
             .expect("a touch that is no read makes the entry");
         let follower = Follower {

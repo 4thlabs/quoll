@@ -140,22 +140,17 @@ where
                 // Woken early by a change that is due sooner, or by its entry dropped.
                 let _ = tokio::time::timeout_at(until, wake.notified()).await;
             }
-            Step::Load {
-                id,
-                ends,
-                own,
-                valued,
-            } => {
+            Step::Load { id, ends, own } => {
                 drop(inner);
-                load(guard, id, ends, own, valued).await;
+                load(guard, id, ends, own).await;
             }
         }
     }
 }
 
 /// One load: the loader awaited and the policy chosen, a panic of either caught, then the value kept and told, and
-/// given to the readers. `valued`: the key keeps a value, which no other load can change while this one runs.
-async fn load<K, V>(guard: &Guard<K, V>, id: u64, ends: Ends<V>, own: Option<Own<V>>, valued: bool)
+/// given to the readers.
+async fn load<K, V>(guard: &Guard<K, V>, id: u64, ends: Ends<V>, own: Option<Own<V>>)
 where
     K: Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
@@ -186,10 +181,17 @@ where
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(Error::panicked()));
-    // A key with no value that fails waits as its policy with no value says. An `Expiry` that panics there makes the
-    // load's answer a panic, and the key waits as a cache with no `expire_after` does.
+    // A followed key with no value that fails waits as its policy with no value says, which the `Expiry` gives out of
+    // the lock: a key nobody follows retries nothing, and its `Expiry` is not asked. An `Expiry` that panics there
+    // makes the load's answer a panic, and the key waits as a cache with no `expire_after` does.
+    let wants_cold = loaded.is_err()
+        && guard.inner.upgrade().is_some_and(|inner| {
+            inner
+                .lock(guard.hash)
+                .wants_cold(guard.hash, &guard.key, id)
+        });
     let (loaded, cold) = match loaded {
-        Err(error) if !valued => {
+        Err(error) if wants_cold => {
             let cold = panic::catch_unwind(AssertUnwindSafe(|| chooser(key, None)));
 
             match cold {

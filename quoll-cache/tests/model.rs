@@ -281,6 +281,8 @@ enum Rt {
 #[derive(Clone, Copy, PartialEq)]
 enum Touch {
     Read,
+    /// A follower: the key made is followed at once, and evicts nothing.
+    Follow,
     Other,
 }
 
@@ -359,6 +361,14 @@ impl Model {
             && !self.followed(entry)
     }
 
+    /// The keys that the capacity counts: those nobody follows.
+    fn unfollowed(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| !self.followed(entry))
+            .count()
+    }
+
     /// Evictable: no running load, no orphan, no asked load whose worker exists, and no follower.
     fn evictable(&self, entry: &Entry) -> bool {
         entry.loading.is_none()
@@ -393,12 +403,16 @@ impl Model {
 
         self.entries.insert(k, Entry::default());
         self.order.push(k);
-        self.evict(Some(k));
+
+        if touch != Touch::Follow {
+            self.evict(Some(k));
+        }
     }
 
-    /// Row 19: past the capacity, the oldest evictable key goes, but `new`, the key just made.
+    /// Row 19: past the capacity, which counts the keys nobody follows, the oldest evictable key goes, but `new`, the
+    /// key just made.
     fn evict(&mut self, new: Option<u8>) {
-        while self.entries.len() > self.cap {
+        while self.unfollowed() > self.cap {
             let oldest = self
                 .order
                 .iter()
@@ -410,7 +424,7 @@ impl Model {
         }
     }
 
-    /// Holds 7: past the capacity, every key loads or is about to, but the one made last.
+    /// Holds 7: past the capacity, every key nobody follows loads or is about to, but the one made last.
     fn bounded(&self) {
         let evictable = self
             .entries
@@ -419,9 +433,9 @@ impl Model {
             .count();
 
         assert!(
-            self.entries.len() <= self.cap || evictable <= 1,
-            "the model holds {} keys past a capacity of {}, {evictable} of them evictable",
-            self.entries.len(),
+            self.unfollowed() <= self.cap || evictable <= 1,
+            "the model holds {} keys nobody follows past a capacity of {}, {evictable} of them evictable",
+            self.unfollowed(),
             self.cap
         );
     }
@@ -597,7 +611,7 @@ impl Model {
                 self.settle(key, Rt::Main);
             }
             Op::Follow { key, off, lazy } => {
-                self.entry_for(key, Touch::Other);
+                self.entry_for(key, Touch::Follow);
 
                 let f = self.followers.len();
 
@@ -669,11 +683,21 @@ impl Model {
                 self.lazy.retain(|&l| l != f);
                 self.earlier.retain(|&l| l != f);
 
-                // Row 11: an entry left with nothing goes. With its last follower gone, the key counts toward the
-                // capacity again: row 19.
+                // Row 11: with its last follower gone, the key counts toward the capacity again, as the key read last,
+                // and gives up its value in a cache of capacity zero; an entry left with nothing goes; then row 19.
                 let k = follower.key;
+                let last = !self.followed(&self.entries[&k]);
+
+                if last {
+                    self.order.retain(|&o| o != k);
+                    self.order.push(k);
+
+                    if self.cap == 0 {
+                        self.entries.get_mut(&k).expect("followed").kept = None;
+                    }
+                }
+
                 let entry = &self.entries[&k];
-                let last = !self.followed(entry);
 
                 if !entry.worker && self.is_empty(entry) {
                     self.remove_entry(k);
@@ -757,8 +781,8 @@ impl Model {
         self.settle(k, Rt::Main);
     }
 
-    /// Row 12: the asked load, the worker and the followers stay, the followers told no value, which tells them
-    /// nothing; a followed key loads at once (Reload time).
+    /// Row 12: the asked load, the worker and the followers stay, the followers told no value; a followed key reloads
+    /// (Reload time), and a failing key stays failing.
     fn invalidate(&mut self, k: u8) {
         let Some(old) = self.entries.get_mut(&k).map(std::mem::take) else {
             return;
@@ -776,6 +800,12 @@ impl Model {
             entry.on_b = old.on_b;
             entry.orphan_runs = orphan_runs;
             entry.followers = old.followers;
+            // A followed key that is failing stays failing: its reload waits as its retry does.
+            if followed && old.failed.is_some() {
+                entry.tried = old.tried;
+                entry.failed = old.failed;
+                entry.failure = old.failure;
+            }
             self.settle(k, Rt::Main);
         } else {
             self.remove_entry(k);
@@ -841,12 +871,15 @@ impl Model {
                 });
                 true
             }
+            // With no value, the policy of no value is asked for a followed key alone: a key nobody follows retries
+            // nothing.
             End::Err | End::ErrBadDisplay | End::Panic => {
-                let policy = entry
-                    .kept
-                    .map_or(POLICIES[COLD[k as usize]], |kept| kept.policy);
+                let policy = match entry.kept {
+                    Some(kept) => Some(kept.policy),
+                    None => followed.then_some(POLICIES[COLD[k as usize]]),
+                };
 
-                entry.failed = Some(policy.retry_after(entry.failed));
+                entry.failed = policy.map(|policy| policy.retry_after(entry.failed));
                 entry.failure.replace(got).is_none()
             }
         };
