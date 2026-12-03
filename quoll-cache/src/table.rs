@@ -56,6 +56,24 @@ pub(crate) type Outcome<V> = Result<Arc<Kept<V>>, Error>;
 /// Where a load sends its outcome, for its readers.
 pub(crate) type Ends<V> = watch::Sender<Option<Outcome<V>>>;
 
+/// The load a read gave for the load it asks: its own input, held by that load alone.
+pub(crate) type Own<V> = futures_util::future::BoxFuture<'static, Result<V, Error>>;
+
+/// A load asked for: where it sends its outcome, and the read's own load when a read asked it.
+pub(crate) struct Asked<V> {
+    pub(crate) ends: Ends<V>,
+    pub(crate) own: Option<Own<V>>,
+}
+
+impl<V> Asked<V> {
+    fn new(own: Option<Own<V>>) -> Self {
+        Self {
+            ends: watch::Sender::new(None),
+            own,
+        }
+    }
+}
+
 /// The end of a load, which its readers wait for.
 pub(crate) type Done<V> = watch::Receiver<Option<Outcome<V>>>;
 
@@ -113,7 +131,7 @@ pub(crate) struct Entry<V> {
     failed: Option<Duration>,
     loading: Option<Loading<V>>,
     /// The load asked for, by a refresh or a read, which the worker starts once it is free.
-    next: Option<Ends<V>>,
+    next: Option<Asked<V>>,
     /// The end of a `refresh_after` window.
     window: Option<Instant>,
     worker: Option<Worker>,
@@ -165,7 +183,11 @@ pub(crate) enum Found<V> {
 /// What a worker does next.
 pub(crate) enum Step<V> {
     /// Runs the load `id`, which sends its outcome to `ends`.
-    Load { id: u64, ends: Ends<V> },
+    Load {
+        id: u64,
+        ends: Ends<V>,
+        own: Option<Own<V>>,
+    },
     /// Sleeps until then, or until it is woken.
     Sleep(Instant),
     /// Exits: its key has nothing left to do, or is no longer its own.
@@ -218,9 +240,14 @@ impl<V> Entry<V> {
     }
 
     /// The value at once while it is fresh or stale, a stale one asking for a reload, else the load to wait for.
-    pub(crate) fn read(&mut self, now: Instant, runtime: bool) -> Found<V> {
+    pub(crate) fn read(
+        &mut self,
+        now: Instant,
+        runtime: bool,
+        own: &mut Option<Own<V>>,
+    ) -> Found<V> {
         let Some(kept) = self.kept.clone() else {
-            return self.join(runtime);
+            return self.join(runtime, own);
         };
         let age = now.saturating_duration_since(kept.at);
 
@@ -231,19 +258,25 @@ impl<V> Entry<V> {
         if age < kept.policy.usable_for() {
             // A running load reloads it already. After a failure, the reload waits.
             if self.loading.is_none() && self.reload_due().is_some_and(|due| due <= now) {
-                self.next.get_or_insert_with(|| watch::Sender::new(None));
+                self.next.get_or_insert_with(|| Asked::new(own.take()));
             }
 
             return Found::Ready(kept);
         }
 
-        self.join(runtime)
+        self.join(runtime, own)
     }
 
     /// Asks for a load, which starts once the running one ends, and gives its end.
     pub(crate) fn refresh(&mut self) -> Done<V> {
+        self.ask(&mut None)
+    }
+
+    /// Asks for a load, with the read's own load when no other was asked, and gives its end.
+    fn ask(&mut self, own: &mut Option<Own<V>>) -> Done<V> {
         self.next
-            .get_or_insert_with(|| watch::Sender::new(None))
+            .get_or_insert_with(|| Asked::new(own.take()))
+            .ends
             .subscribe()
     }
 
@@ -311,7 +344,7 @@ impl<V> Entry<V> {
     }
 
     /// The end of the running load, else of the load asked for, which this read asks for when no other did.
-    fn join(&mut self, runtime: bool) -> Found<V> {
+    fn join(&mut self, runtime: bool, own: &mut Option<Own<V>>) -> Found<V> {
         if let Some(loading) = &self.loading {
             return Found::Wait(loading.done.clone());
         }
@@ -321,7 +354,7 @@ impl<V> Entry<V> {
             return Found::NoRuntime;
         }
 
-        Found::Wait(self.refresh())
+        Found::Wait(self.ask(own))
     }
 
     /// When a load with no reader may start: `fresh` after the last load ended, or its wait when it failed. `None`
@@ -654,7 +687,7 @@ impl<K, V> Table<K, V> {
 
         let id = self.ids;
         let entry = self.entries.get_mut(at);
-        let ends = if let Some(next) = entry.next.take() {
+        let asked = if let Some(next) = entry.next.take() {
             // A window that has ended is this load too: its events came before it starts.
             if entry.window.is_some_and(|end| end <= now) {
                 entry.window = None;
@@ -663,14 +696,14 @@ impl<K, V> Table<K, V> {
             Some(next)
         } else if entry.window.is_some_and(|end| end <= now) {
             entry.window = None;
-            Some(watch::Sender::new(None))
+            Some(Asked::new(None))
         } else if entry.warm_due().is_some_and(|due| due <= now) {
-            Some(watch::Sender::new(None))
+            Some(Asked::new(None))
         } else {
             None
         };
 
-        if let Some(ends) = ends {
+        if let Some(Asked { ends, own }) = asked {
             self.ids += 1;
             self.loads += 1;
             entry.loading = Some(Loading {
@@ -678,7 +711,7 @@ impl<K, V> Table<K, V> {
                 done: ends.subscribe(),
             });
 
-            return Step::Load { id, ends };
+            return Step::Load { id, ends, own };
         }
 
         match entry.due(now) {
@@ -814,7 +847,7 @@ impl<K, V> Table<K, V> {
         worker: u64,
         stopped: bool,
         dropped: &mut Vec<Removed<K, V>>,
-    ) -> Option<Ends<V>> {
+    ) -> Option<Asked<V>> {
         let at = self.own(hash, key, worker)?;
         let entry = self.entries.get_mut(at);
 

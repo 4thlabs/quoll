@@ -74,6 +74,15 @@ where
     }
 
     pub(crate) async fn get(&self, key: K) -> Result<V, Error> {
+        self.get_with(key, None).await
+    }
+
+    /// A read whose load, when it asks one, is `own` rather than the cache's.
+    pub(crate) async fn get_with(
+        &self,
+        key: K,
+        mut own: Option<crate::table::Own<V>>,
+    ) -> Result<V, Error> {
         let now = Instant::now();
         let runtime = Handle::try_current().is_ok();
         let touch = if runtime {
@@ -82,8 +91,11 @@ where
             Touch::ReadFound
         };
         let found = self
-            .with_entry(key, touch, |entry| entry.read(now, runtime))
+            .with_entry(key, touch, |entry| entry.read(now, runtime, &mut own))
             .unwrap_or(Found::NoRuntime);
+
+        // Not asked: the read's own load is dropped unpolled, out of the lock.
+        drop(own);
 
         match found {
             // The user's `Clone` runs out of the lock.

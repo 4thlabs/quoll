@@ -5,10 +5,11 @@
 //! and 7) shows through the keys that load again and the followers that end. The model checks holds 7 on itself.
 //!
 //! The loads are the test's: each one waits for the test to end it, with a value, an error, an error whose `Display`
-//! panics, or a panic. A load never ended is a load that stalls. The steps are the calls `get`, `refresh` (awaited or
-//! not, on or off a runtime), `refresh_after`, `changes` (polled at once or one step later), a `Changes` dropped,
-//! `invalidate` and `invalidate_all`, and the events: a load's end, time advanced, and a refresh from a second runtime
-//! that nothing drives, which then stops.
+//! panics, or a panic. A load never ended is a load that stalls. The steps are the calls `get`, `get_with`, whose own
+//! load is tagged with its reader, `refresh` (awaited or not, on or off a runtime), `refresh_after`, `changes` (polled
+//! at once or one step later), a `Changes` dropped, `invalidate` and `invalidate_all`, and the events: a load's end,
+//! time advanced, and a refresh from a second runtime that nothing drives, which then stops. The model also checks
+//! whose load each load is, a read's own or the cache's, and how many own loads are alive.
 //!
 //! The seed is fixed: `MODEL_SEED`, 167 by default. `MODEL_CASES` sets the number of cases, 2 000 by default: a run
 //! of 20 000 cases or more, with other seeds, is a command for a release:
@@ -143,6 +144,8 @@ enum End {
 #[derive(Clone, Debug)]
 enum Op {
     Get(u8),
+    /// A `get_with`, whose own load is tagged with its reader.
+    GetWith(u8),
     Refresh {
         key: u8,
         awaited: bool,
@@ -227,6 +230,8 @@ struct Entry {
     loading: Option<u64>,
     /// The load asked for, and the readers that wait for it.
     asked: Option<Vec<usize>>,
+    /// The reader whose own load the asked load runs, when a `get_with` asked it.
+    asked_by: Option<usize>,
     window: Option<Duration>,
     worker: bool,
     /// Its worker was spawned on the runtime that nothing drives.
@@ -239,6 +244,8 @@ struct Entry {
 struct Load {
     key: u8,
     awaiters: Vec<usize>,
+    /// The reader whose own load this is, else the cache's.
+    by: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -361,6 +368,7 @@ impl Model {
     fn evicted(&mut self, k: u8) {
         let entry = self.remove_entry(k);
 
+        // The asked load goes, a read's own load with it.
         for r in entry.asked.unwrap_or_default() {
             self.readers[r] = Some(Got::Dropped);
         }
@@ -426,11 +434,18 @@ impl Model {
         }
     }
 
-    fn start(&mut self, k: u8, awaiters: Vec<usize>) {
+    fn start(&mut self, k: u8, awaiters: Vec<usize>, by: Option<usize>) {
         let id = self.next_load;
 
         self.next_load += 1;
-        self.loads.insert(id, Load { key: k, awaiters });
+        self.loads.insert(
+            id,
+            Load {
+                key: k,
+                awaiters,
+                by,
+            },
+        );
         self.entries.get_mut(&k).expect("an entry").loading = Some(id);
         self.started[k as usize] += 1;
     }
@@ -452,17 +467,20 @@ impl Model {
                 let due = self.due(entry);
                 let entry = self.entries.get_mut(&k).expect("found");
 
+                // Row 14: the asked load runs the read's own load when a `get_with` asked it, else the cache's.
                 if let Some(asked) = entry.asked.take() {
+                    let by = entry.asked_by.take();
+
                     if entry.window.is_some_and(|end| end <= now) {
                         entry.window = None;
                     }
 
-                    self.start(k, asked);
+                    self.start(k, asked, by);
                 } else if entry.window.is_some_and(|end| end <= now) {
                     entry.window = None;
-                    self.start(k, Vec::new());
+                    self.start(k, Vec::new(), None);
                 } else if warm.is_some_and(|due| due <= now) {
-                    self.start(k, Vec::new());
+                    self.start(k, Vec::new(), None);
                 } else if due.is_none() {
                     entry.worker = false;
 
@@ -536,7 +554,8 @@ impl Model {
 
     fn step(&mut self, op: &Op) {
         match *op {
-            Op::Get(k) => self.get(k),
+            Op::Get(k) => self.get(k, false),
+            Op::GetWith(k) => self.get(k, true),
             Op::Refresh { key, awaited, off } => {
                 self.entry_for(key, Touch::Other);
 
@@ -619,6 +638,8 @@ impl Model {
                     entry.on_b = false;
                     entry.orphan_runs = false;
 
+                    entry.asked_by = None;
+
                     for r in entry.asked.take().unwrap_or_default() {
                         self.readers[r] = Some(Got::Dropped);
                     }
@@ -681,7 +702,8 @@ impl Model {
         self.tell(f, kept, failure);
     }
 
-    fn get(&mut self, k: u8) {
+    /// Rows 1 to 4. `with`: a `get_with`, whose own load is the load it asks, else dropped unpolled.
+    fn get(&mut self, k: u8, with: bool) {
         self.entry_for(k, Touch::Read);
 
         let r = self.readers.len();
@@ -701,9 +723,12 @@ impl Model {
             }
 
             if age < kept.policy.usable() {
-                if entry.loading.is_none() && Self::reload_due(entry).is_some_and(|due| due <= now)
+                if entry.loading.is_none()
+                    && entry.asked.is_none()
+                    && Self::reload_due(entry).is_some_and(|due| due <= now)
                 {
-                    entry.asked.get_or_insert_default();
+                    entry.asked = Some(Vec::new());
+                    entry.asked_by = with.then_some(r);
                 }
 
                 self.readers[r] = Some(Got::Val(kept.load));
@@ -712,9 +737,13 @@ impl Model {
             }
         }
 
-        match entry.loading {
-            Some(id) => self.loads.get_mut(&id).expect("runs").awaiters.push(r),
-            None => entry.asked.get_or_insert_default().push(r),
+        match (entry.loading, &mut entry.asked) {
+            (Some(id), _) => self.loads.get_mut(&id).expect("runs").awaiters.push(r),
+            (None, Some(asked)) => asked.push(r),
+            (None, None) => {
+                entry.asked = Some(vec![r]);
+                entry.asked_by = with.then_some(r);
+            }
         }
 
         self.settle(k, Rt::Main);
@@ -735,6 +764,7 @@ impl Model {
             let entry = self.entries.get_mut(&k).expect("in place");
 
             entry.asked = old.asked;
+            entry.asked_by = old.asked_by;
             entry.worker = old.worker;
             entry.on_b = old.on_b;
             entry.orphan_runs = orphan_runs;
@@ -830,6 +860,26 @@ impl Model {
         self.loads.values().filter(|load| load.key == k).count()
     }
 
+    /// The reader of each load running, by key: the reader whose own load it is, else `None`.
+    fn running_by(&self, k: u8) -> Option<Option<usize>> {
+        self.loads
+            .values()
+            .find(|load| load.key == k)
+            .map(|load| load.by)
+    }
+
+    /// The reads' own loads alive: asked, or running, an orphan among them. Every other was dropped.
+    fn own_loads(&self) -> usize {
+        let asked = self
+            .entries
+            .values()
+            .filter(|entry| entry.asked_by.is_some())
+            .count();
+        let running = self.loads.values().filter(|load| load.by.is_some()).count();
+
+        asked + running
+    }
+
     fn workers(&self) -> usize {
         self.entries
             .values()
@@ -870,6 +920,7 @@ impl ReferenceStateMachine for Reference {
         ];
         let mut ops: Vec<(u32, BoxedStrategy<Op>)> = vec![
             (3, key.clone().prop_map(Op::Get).boxed()),
+            (2, key.clone().prop_map(Op::GetWith).boxed()),
             (
                 2,
                 (key.clone(), any::<bool>(), off)
@@ -997,6 +1048,8 @@ impl std::error::Error for LoadError {}
 struct Running {
     key: u8,
     id: u64,
+    /// The reader whose own load this is, else `None`: the cache's.
+    by: Option<usize>,
     end: Option<oneshot::Sender<End>>,
 }
 
@@ -1004,6 +1057,57 @@ struct Running {
 struct Registry {
     next: u64,
     loads: Vec<Running>,
+    /// The reads' own loads alive, polled or not.
+    own: usize,
+}
+
+/// A read's own load, alive until it is dropped.
+struct Own(Shared<Registry>);
+
+impl Own {
+    fn new(registry: &Shared<Registry>) -> Self {
+        registry.lock().unwrap().own += 1;
+        Self(Arc::clone(registry))
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().own -= 1;
+    }
+}
+
+/// A load: it registers once polled, then waits for the test to end it.
+async fn loading(registry: Shared<Registry>, key: u8, by: Option<usize>) -> Result<Val, LoadError> {
+    let (id, ended) = {
+        let mut registry = registry.lock().unwrap();
+        let (end, ended) = oneshot::channel();
+
+        registry.next += 1;
+
+        let id = registry.next;
+
+        registry.loads.push(Running {
+            key,
+            id,
+            by,
+            end: Some(end),
+        });
+        (id, ended)
+    };
+
+    match ended.await {
+        Ok(End::Ok { content, policy }) => Ok(Val {
+            id,
+            content,
+            policy,
+        }),
+        Ok(End::Err) => Err(LoadError { bad_display: false }),
+        Ok(End::ErrBadDisplay) => Err(LoadError { bad_display: true }),
+        Ok(End::Panic) => panic!("quoll-model: the load panics"),
+        // A load the test never ends stalls.
+        Err(_) => std::future::pending().await,
+    }
 }
 
 type Shared<T> = Arc<Mutex<T>>;
@@ -1113,6 +1217,16 @@ impl Sut {
         self.followers[f].1 = Some(task);
     }
 
+    fn running_by(&self, k: u8) -> Option<Option<usize>> {
+        let registry = self.registry.lock().unwrap();
+
+        registry
+            .loads
+            .iter()
+            .find(|load| load.key == k && load.end.is_some())
+            .map(|load| load.by)
+    }
+
     fn running(&self, k: u8) -> Vec<u64> {
         let registry = self.registry.lock().unwrap();
 
@@ -1214,36 +1328,7 @@ impl StateMachineTest for CacheTest {
                 .source(&registry)
                 .expire_after(ByValue)
                 .max_capacity(model.cap)
-                .build(|registry: Shared<Registry>, key: u8| async move {
-                    let (id, ended) = {
-                        let mut registry = registry.lock().unwrap();
-                        let (end, ended) = oneshot::channel();
-
-                        registry.next += 1;
-
-                        let id = registry.next;
-
-                        registry.loads.push(Running {
-                            key,
-                            id,
-                            end: Some(end),
-                        });
-                        (id, ended)
-                    };
-
-                    match ended.await {
-                        Ok(End::Ok { content, policy }) => Ok(Val {
-                            id,
-                            content,
-                            policy,
-                        }),
-                        Ok(End::Err) => Err(LoadError { bad_display: false }),
-                        Ok(End::ErrBadDisplay) => Err(LoadError { bad_display: true }),
-                        Ok(End::Panic) => panic!("quoll-model: the load panics"),
-                        // A load the test never ends stalls.
-                        Err(_) => std::future::pending().await,
-                    }
-                })
+                .build(|registry: Shared<Registry>, key: u8| loading(registry, key, None))
         };
 
         Sut {
@@ -1268,6 +1353,18 @@ impl StateMachineTest for CacheTest {
                 let cache = sut.cache.clone();
 
                 sut.reader(async move { cache.get(k).await });
+            }
+            Op::GetWith(k) => {
+                let cache = sut.cache.clone();
+                let own = Own::new(&sut.registry);
+                let load = loading(Arc::clone(&sut.registry), k, Some(sut.readers.len()));
+                let load = async move {
+                    let _own = own;
+
+                    load.await
+                };
+
+                sut.reader(async move { cache.get_with(k, load).await });
             }
             Op::Refresh { key, awaited, off } => {
                 let cache = sut.cache.clone();
@@ -1376,6 +1473,13 @@ impl StateMachineTest for CacheTest {
                 "key {k}: loads started, the cache's then the model's"
             );
 
+            // Rows 2, 4 and 14: the load runs the own load of the read that asked it, else the cache's.
+            assert_eq!(
+                sut.running_by(k),
+                model.running_by(k),
+                "key {k}: whose load runs, the cache's then the model's"
+            );
+
             if let (Some(&sut_id), Some((&model_id, _))) = (
                 running.first(),
                 model.loads.iter().find(|(_, load)| load.key == k),
@@ -1412,6 +1516,13 @@ impl StateMachineTest for CacheTest {
                 follower.key
             );
         }
+
+        // Rows 1, 3 and 5: a read that asks no load drops its own; a load that ends or goes drops it.
+        assert_eq!(
+            sut.registry.lock().unwrap().own,
+            model.own_loads(),
+            "the reads' own loads alive: the cache's, then the model's"
+        );
 
         let alive = sut.runtime.metrics().num_alive_tasks();
 

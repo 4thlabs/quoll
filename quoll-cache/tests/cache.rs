@@ -1810,3 +1810,161 @@ async fn a_window_that_ends_during_a_load_joins_the_refresh_queued_after_it() {
         "the ended window loaded with the refresh"
     );
 }
+
+/// A cache of names whose own load is the cache's: "cache".
+fn named() -> Cache<&'static str, u32> {
+    Cache::builder()
+        .expire_after(Policy::fresh(10 * SECOND).stale(60 * SECOND))
+        .build(|(), _: u32| async { Ok::<_, String>("cache") })
+}
+
+/// The caller of a read, which its own load holds.
+struct Caller(&'static str);
+
+fn caller(name: &'static str) -> Arc<Caller> {
+    Arc::new(Caller(name))
+}
+
+/// A read's own load, for `caller`, after a second: it holds `caller` until it is dropped, and counts its polls.
+fn own(
+    caller: &Arc<Caller>,
+    polls: &Arc<AtomicU64>,
+) -> impl Future<Output = Result<&'static str, String>> + Send + 'static {
+    let (caller, polls) = (Arc::clone(caller), Arc::clone(polls));
+
+    async move {
+        polls.fetch_add(1, Ordering::SeqCst);
+        sleep(SECOND).await;
+        Ok(caller.0)
+    }
+}
+
+// Model: rows 1, 2, 4 and 14.
+#[tokio::test(start_paused = true)]
+async fn a_read_runs_its_own_load_where_it_asks_one() {
+    let names = named();
+    let polls = Arc::new(AtomicU64::new(0));
+    let (ana, bob, carl) = (caller("ana"), caller("bob"), caller("carl"));
+
+    assert_eq!(names.get_with(1, own(&ana, &polls)).await.ok(), Some("ana"));
+    assert_eq!(Arc::strong_count(&ana), 1, "dropped as its load ends");
+
+    assert_eq!(names.get_with(1, own(&bob, &polls)).await.ok(), Some("ana"));
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "fresh: bob's is not polled"
+    );
+    assert_eq!(Arc::strong_count(&bob), 1, "and dropped");
+
+    advance(30 * SECOND).await;
+    assert_eq!(
+        names.get_with(1, own(&carl, &polls)).await.ok(),
+        Some("ana")
+    );
+    sleep(2 * SECOND).await;
+    assert_eq!(
+        names.get(1).await.ok(),
+        Some("carl"),
+        "stale: carl's reloads"
+    );
+    assert_eq!(Arc::strong_count(&carl), 1);
+
+    assert_eq!(
+        names.refresh(1).await.ok(),
+        Some("cache"),
+        "a refresh runs the cache's"
+    );
+}
+
+// Model: row 3.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_joins_a_load_drops_its_own_unpolled() {
+    let names = named();
+    let polls = Arc::new(AtomicU64::new(0));
+    let (ana, bob) = (caller("ana"), caller("bob"));
+
+    let (first, second) = tokio::join!(
+        names.get_with(1, own(&ana, &polls)),
+        names.get_with(1, own(&bob, &polls)),
+    );
+
+    assert_eq!((first.ok(), second.ok()), (Some("ana"), Some("ana")));
+    assert_eq!(polls.load(Ordering::SeqCst), 1, "one load, ana's");
+    assert_eq!((Arc::strong_count(&ana), Arc::strong_count(&bob)), (1, 1));
+}
+
+// Model: rows 4, 6, 12 and 18.
+#[tokio::test(start_paused = true)]
+async fn a_refresh_that_comes_before_the_load_starts_gets_the_reads_value() {
+    let names = named();
+    let polls = Arc::new(AtomicU64::new(0));
+    let (ana, bob) = (caller("ana"), caller("bob"));
+    let first = tokio::spawn({
+        let names = names.clone();
+        let load = own(&ana, &polls);
+
+        async move { names.get_with(1, load).await }
+    });
+
+    sleep(SECOND / 2).await;
+    // Ana's load runs on as an orphan: bob's load waits for it, and the refresh joins bob's.
+    names.invalidate(&1);
+
+    let second = tokio::spawn({
+        let names = names.clone();
+        let load = own(&bob, &polls);
+
+        async move { names.get_with(1, load).await }
+    });
+
+    tokio::task::yield_now().await;
+
+    let refreshed = names.refresh(1).await;
+    let second = second.await.unwrap();
+
+    assert_eq!(first.await.unwrap().ok(), Some("ana"));
+    assert_eq!((second.ok(), refreshed.ok()), (Some("bob"), Some("bob")));
+    assert_eq!(polls.load(Ordering::SeqCst), 2);
+}
+
+// Model: row 5.
+#[test]
+fn a_read_off_a_runtime_drops_its_own_load() {
+    let names = {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+
+        named()
+    };
+    let polls = Arc::new(AtomicU64::new(0));
+    let ana = caller("ana");
+    let read = futures_util::FutureExt::now_or_never(names.get_with(1, own(&ana, &polls)));
+
+    assert!(read.is_some_and(|read| read.is_err()), "no runtime");
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    assert_eq!(Arc::strong_count(&ana), 1);
+}
+
+// Model: rows 4 and 16.
+#[tokio::test(start_paused = true)]
+async fn one_value_runs_the_reads_own_load_and_gives_its_error() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND), &source);
+
+    let failed = value
+        .get_with(async { Err::<u64, _>("the read's own load failed") })
+        .await
+        .unwrap_err();
+
+    assert_eq!(failed.to_string(), "the read's own load failed");
+    assert_eq!(source.loads(), 0, "the cache's load never ran");
+    assert_eq!(
+        value.get_with(async { Ok::<_, String>(7) }).await.ok(),
+        Some(7)
+    );
+    assert_eq!(value.get().await.ok(), Some(7), "kept");
+}
