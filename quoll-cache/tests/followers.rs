@@ -367,6 +367,45 @@ async fn a_cache_of_capacity_zero_keeps_nothing_and_its_followers_end_at_the_fir
     assert_eq!(source.loads(), 2);
 }
 
+// A refresh asked while a load runs keeps its key past the bound of a cache of capacity zero, until that refresh's
+// load ends: the value of the first load is not kept meanwhile, for the reads nor for the followers.
+// Model: Kept, rows 6, 15 and 19, `max_capacity(0)`.
+#[tokio::test(start_paused = true)]
+async fn a_cache_of_capacity_zero_keeps_no_value_while_a_refresh_waits() {
+    let source = Source::new();
+    let value: Cache<Value> = Cache::builder()
+        .source(&source)
+        .max_capacity(0)
+        .expire_after(LONG)
+        .build(|source: Arc<Source>, _| source.load());
+    let mut tab = value.changes();
+    let first = tokio::spawn({
+        let value = value.clone();
+
+        async move { value.get().await.map(|value| value.version).ok() }
+    });
+
+    source.started(1).await;
+    source.version.store(2, SeqCst);
+
+    let refreshed = value.refresh();
+
+    assert_eq!(first.await.unwrap(), Some(1));
+    source.started(2).await;
+    assert_eq!(
+        value.get().await.map(|value| value.version).ok(),
+        Some(2),
+        "the read waits for the refresh's load: the first value is not kept"
+    );
+    assert_eq!(source.loads(), 2, "the read joined the refresh's load");
+    assert_eq!(refreshed.await.map(|value| value.version).ok(), Some(2));
+    assert_eq!(
+        next(&mut tab).await,
+        "end",
+        "told no value, and ended as its key was evicted"
+    );
+}
+
 // A follower that waits while its key's worker panics at each step: on a runtime without timers, the worker panics as
 // it goes to sleep until its warm reload.
 // Model: row 10, and the limit of a runtime without timers.

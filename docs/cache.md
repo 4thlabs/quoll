@@ -125,7 +125,8 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
   is `fresh(Duration::MAX)`.
 - **Usable**: fresh or stale. A reader gets a usable value at once.
 - **Kept**: a load that succeeds keeps its value, and the value before it goes. A value expired at once is kept as any
-  expired value is.
+  expired value is, until the key is evicted. A cache of capacity zero keeps no value: its loads answer their readers
+  alone.
 - **Wait**: the first failure in a row waits `retry`. Each failure after it doubles the wait, up to `fresh` or up to
   `retry`, whichever is longer.
 - **Warm**: a value whose policy is `warm()`, or whose key has a follower, unless its `fresh` is zero.
@@ -187,7 +188,7 @@ follower that waits in `next()` is told the state as soon as it changes, and onl
    and a call from a runtime started that worker.
 6. **A key has an entry only while it holds something.**
 7. **The capacity.** A cache holds no more keys than its capacity, but for the keys whose load runs or is about to
-   start, and the key just made.
+   start, an orphan's key included, and the key just made.
 8. **No load comes from elsewhere.** Every load comes from a row: a read with no usable value, a stale read, a
    refresh, a window, or a warm reload.
 
@@ -195,14 +196,14 @@ follower that waits in `next()` is told the state as soon as it changes, and onl
 
 | Input | Where the model takes it |
 | --- | --- |
-| a `fresh` of zero, no `stale` | expired at once (Age), and kept as any value is (Kept): a read loads again (row 4), and the readers of one load share it (row 3) |
+| a `fresh` of zero, no `stale` | expired at once (Age), and kept as any value is (Kept): a read loads again (row 4), and the readers of one load share it (row 3); the last value of each key stays until it is evicted (row 19), up to 10 000 keys by default |
 | a `fresh` of zero with `warm()` | not warm (Warm): `Policy::fresh(Duration::ZERO).warm()` is `Policy::fresh(Duration::ZERO)` |
 | a tiny `fresh` with `warm()` | the reload time is never under 100 ms after the last load (Reload time): a value fresh for less than about 112 ms is expired for a while before its reload, and a read then waits for a load |
 | `stale(Duration::MAX)`, or no `expire_after` | never expired (Age) |
 | a window, a reload or a wait of 100 years or more | Never: row 8, and no due time |
-| `retry(Duration::ZERO)` | a wait of zero: a stale read reloads at once (row 2), and a warm reload waits the 100 ms of Reload time |
+| `retry(Duration::ZERO)` | a wait of zero: a stale read reloads at once (row 2), and a warm reload waits the 100 ms of Reload time; against a source that keeps failing, a warm or followed key loads 10 times a second with no reader, each failure a `WARN` (row 16) |
 | a `retry` above `fresh` | the wait is never under `retry` (Wait) |
-| `max_capacity(0)` | each key is evicted as its load ends (row 19): its readers share that load, and its followers get `None`; each `build` logs it at `WARN` |
+| `max_capacity(0)` | no value is kept (Kept), and each key is evicted as its last load ends (row 19): its readers share that load, and its followers are told no value, then `None`; each `build` logs it at `WARN` |
 | a call off a runtime | A call of the key: rows 4 to 7 |
 | an undriven `current_thread` runtime | its worker does not run: the key's loads stall (holds 2) |
 | a runtime that stops | row 20 |
@@ -210,7 +211,7 @@ follower that waits in `next()` is told the state as soon as it changes, and onl
 | a key's `Hash` or `Eq` that panics | the call panics before any change (holds 4) |
 | a `PartialEq` or a `Display` that panics | caught and logged at `WARN`; a `PartialEq` that panics counts as a change |
 | a value's `Clone` that panics | the reader that clones it panics, alone |
-| a `Drop` that panics | not caught: it panics where the last handle of what it drops goes |
+| a `Drop` that panics | not caught: it panics where the last handle of what it drops goes; in a key's worker, it may stop the key's work until the key's next call |
 
 Outside the model, and documented as limits: a runtime without timers panics the worker of a key that sleeps, and a
 key's `Eq` that calls its own cache takes the cache's lock again.
@@ -248,7 +249,8 @@ const SWR: Policy = Policy::fresh(MINUTE).stale(Duration::from_secs(600));
 const AHEAD: Policy = Policy::fresh(MINUTE).warm();
 /// An informer: loaded at the start, reloaded at each event, and every 9 minutes as the net for a lost event.
 const INFORMER: Policy = Policy::fresh(Duration::from_secs(600)).stale(Duration::MAX).warm();
-/// Coalescing alone.
+/// Coalescing alone. Each value is kept, expired, until the capacity evicts it: give such a cache a small
+/// `max_capacity`.
 const COALESCE: Policy = Policy::fresh(Duration::ZERO);
 /// Stale-while-revalidate on a source slow to come back: tried again 10 s after a failure, 20 s, 40 s, then a minute.
 const PATIENT: Policy = Policy::fresh(MINUTE)
@@ -506,6 +508,9 @@ fn main() {
 - The cache never catches a `Drop`: of a value, of a key, of a load's error, of the load, the `Expiry` and the source
   it holds, or of a caught panic's payload. A `Drop` runs wherever the last handle of what it drops goes, out of the
   cache's lock. A `Drop` that panics is the app's bug, as everywhere in Rust.
+- A `Drop` that panics in a key's worker, of the value a load replaced or of a key it evicted, ends that worker as a
+  panic does. The key's work may then stop until the key's next call: its warm reloads and its window wait for that
+  call, and a follower that waits in `next()` is not woken.
 - In a quoll handler, `?` turns an `Error` into a `quoll::Error`. The one the load gave, when it was one, keeps its
   status, its headers and its text.
 - Any other error, or a panic, is answered 502 with the status alone, as an internal error is:
@@ -535,11 +540,15 @@ async fn main() {
 
 - A cache holds 10 000 keys at most. `max_capacity(n)` sets another bound.
 - A new key past the bound, and the end of each load past it, evict the key least recently read, with its value and
-  its warm reloads (row 19). A key whose load runs or is about to start is not evicted: the keys that load together
-  stay past the bound until their loads end.
-- `max_capacity(0)` keeps nothing: each key is evicted as its load ends. Its readers share that load, and its
-  followers end with `None`. Each `build` of such a cache logs it at `WARN`: "max_capacity(0): this cache keeps
-  nothing".
+  its warm reloads (row 19). A key whose load runs or is about to start is not evicted, nor one whose load still runs
+  after an invalidation, nor the key just made: the keys that load together stay past the bound until their loads
+  end.
+- `max_capacity(0)` keeps no value: a load answers its readers alone, and each key is evicted as its last load ends.
+  Its followers are told no value, and end with `None` then. A refresh asked while a load runs keeps the key until
+  that refresh's load ends, still with no value. Each `build` of such a cache logs it at `WARN`: "max_capacity(0):
+  this cache keeps nothing".
+- A cache of values usable for no time, `Policy::fresh(Duration::ZERO)`, keeps the last value of each key until it
+  is evicted. For coalescing alone, a small `max_capacity` bounds that memory.
 - `changes(key)` and `refresh_after(key, window)` on a key with no entry yet make one, which counts toward the bound
   as a read key does. Many such keys that are never read evict the values that are.
 - The bound counts keys, not bytes.

@@ -95,8 +95,9 @@ pub(crate) struct Table<K, V> {
     capacity: usize,
     /// The ids of the loads and of the workers, unique in the cache: an orphan's ids never match a new entry's.
     ids: u64,
-    /// The entries whose load runs. When every entry but a new one loads, an eviction has nothing to look for, and a
-    /// burst of new keys past the bound does not scan the table for each one.
+    /// The entries whose load runs. When every entry but a new one loads, an eviction has nothing to look for, and
+    /// when every entry but the one whose load ended loads, it has that one alone: a burst of loads past the bound
+    /// does not scan the table for each new key, nor as each load ends.
     loads: usize,
 }
 
@@ -170,7 +171,7 @@ pub(crate) enum Step<V> {
 }
 
 /// What a load replaced: the value, the error and the state told before, whose `Drop`, the user's, runs out of the
-/// lock.
+/// lock. In a cache of capacity zero, the value is the load's own, which it does not keep.
 pub(crate) type Replaced<V> = (Option<Arc<Kept<V>>>, Option<Error>, Option<Told<V>>);
 
 /// What the end of a load gives back out of the lock. Nothing in it is left to do for the entry: what follows the
@@ -437,7 +438,7 @@ impl<K, V> Table<K, V> {
                 let key = Arc::new(key.take().expect("a key to store"));
                 let at = self.entries.insert(hash, key, Entry::new());
 
-                self.evict(Some(at), dropped);
+                self.evict(Some(at), None, dropped);
                 Some(at)
             }
         }
@@ -448,40 +449,63 @@ impl<K, V> Table<K, V> {
     }
 
     /// Evicts the keys least recently read past the capacity, but `new`, the key just made, and the keys whose load
-    /// runs or is about to start: their readers and a new read would get two loads. Run as a key is made and as each
-    /// load ends, so that the table is past its bound only by the keys that load and the key just made.
-    fn evict(&mut self, new: Option<At>, dropped: &mut Vec<Removed<K, V>>) {
+    /// runs or is about to start: their readers and a new read would get two loads. Run as a key is made, with `new`,
+    /// and as each load ends, with `ended`, the key whose load it was, so that the table is past its bound only by the
+    /// keys that load and the key just made.
+    fn evict(&mut self, new: Option<At>, ended: Option<At>, dropped: &mut Vec<Removed<K, V>>) {
         if self.entries.len() <= self.capacity {
             return;
         }
 
+        let idle = self.entries.len() - self.loads - usize::from(new.is_some());
+
+        debug_assert!(
+            idle > 1
+                || self.loads
+                    == self
+                        .entries
+                        .oldest_first()
+                        .filter(|&at| self.entries.get(at).loading.is_some())
+                        .count(),
+            "the count of the loads that run"
+        );
+
         // Every entry but `new` loads: none can be evicted, and a burst of new keys does not scan the table for each.
-        if self.entries.len() <= self.loads + usize::from(new.is_some()) {
-            debug_assert_eq!(
-                self.loads,
-                self.entries
-                    .oldest_first()
-                    .filter(|&at| self.entries.get(at).loading.is_some())
-                    .count(),
-                "the count of the loads that run"
-            );
+        if idle == 0 {
+            return;
+        }
+
+        // Every entry but `ended` loads: it is the one to look at, and the loads of a burst, as each ends, do not scan
+        // the table for it.
+        if let Some(ended) = ended
+            && idle == 1
+        {
+            if self.evictable(ended) {
+                dropped.push(self.entries.remove(ended));
+            }
+
             return;
         }
 
         while self.entries.len() > self.capacity {
-            // A load asked for with no worker waits for a runtime: evicted, it ends for whoever awaits it.
-            let oldest = self.entries.oldest_first().find(|&at| {
-                let entry = self.entries.get(at);
-
-                Some(at) != new
-                    && entry.loading.is_none()
-                    && !entry.orphan_runs
-                    && (entry.next.is_none() || entry.worker.is_none())
-            });
+            let oldest = self
+                .entries
+                .oldest_first()
+                .find(|&at| Some(at) != new && self.evictable(at));
             let Some(oldest) = oldest else { break };
 
             dropped.push(self.entries.remove(oldest));
         }
+    }
+
+    /// Whether the entry at `at` may be evicted: no load runs on it, its orphan's included, and no load is asked of a
+    /// worker. A load asked for with no worker waits for a runtime: evicted, it ends for whoever awaits it.
+    fn evictable(&self, at: At) -> bool {
+        let entry = self.entries.get(at);
+
+        entry.loading.is_none()
+            && !entry.orphan_runs
+            && (entry.next.is_none() || entry.worker.is_none())
     }
 
     /// Removes the entry at `at`, for an invalidation: its value, its window, its warm reloads and what follows its
@@ -619,7 +643,7 @@ impl<K, V> Table<K, V> {
         // The worker is free: the load it ran has ended. The end of an orphan's load leaves the entry one that the
         // capacity may evict, as the end of any load does.
         if mem::take(&mut self.entries.get_mut(at).orphan_runs) {
-            self.evict(None, dropped);
+            self.evict(None, Some(at), dropped);
 
             if self.entries.find_same(hash, key) != Some(at) {
                 return Step::Exit;
@@ -720,15 +744,22 @@ impl<K, V> Table<K, V> {
         let failed = outcome.is_err();
         let replaced = match outcome {
             // Every value is kept, one usable for no time as an expired one: a read loads again.
-            Ok(kept) => {
+            Ok(kept) if self.capacity > 0 => {
                 entry.failed = None;
                 (entry.kept.replace(kept), entry.failure.take())
+            }
+            // A cache of capacity zero keeps none, even for a key that stays past the bound for the load asked of it:
+            // its readers have their answer, and the next read and the followers see no value. The value goes out with
+            // what the load replaced.
+            Ok(kept) => {
+                entry.failed = None;
+                (Some(kept), entry.failure.take())
             }
             // Nothing is kept of a failed load: the value before it stays, and the next load with no reader waits.
             Err(error) => (None, Self::failed(entry, error)),
         };
 
-        self.evict(None, dropped);
+        self.evict(None, Some(at), dropped);
 
         // Evicted, the key tells its followers nothing more: they end.
         let Some(entry) = self
@@ -802,7 +833,7 @@ impl<K, V> Table<K, V> {
 
         self.leave(at, dropped);
         // Its load ended with its worker: the table past its bound evicts.
-        self.evict(None, dropped);
+        self.evict(None, None, dropped);
         next
     }
 }

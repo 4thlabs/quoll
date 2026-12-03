@@ -197,7 +197,7 @@ fn a_refresh_from_a_thread_with_no_runtime_runs_at_the_next_call_not_on_the_runt
 // Model: a call of the key, rows 4 and 6.
 #[test]
 fn a_read_on_a_driven_runtime_runs_the_load_a_thread_with_no_runtime_asked_for() {
-    // Nothing is kept: each read loads.
+    // Each read loads: the value is kept, expired at once.
     let (loads, value) = counting(Policy::fresh(Duration::ZERO), Duration::ZERO);
     let before = current();
 
@@ -380,7 +380,7 @@ fn a_refresh_from_a_thread_with_no_runtime_once_the_last_one_stopped_waits_for_t
 #[test]
 fn a_read_that_must_load_from_a_thread_with_no_runtime_once_the_last_one_stopped_returns_an_error()
 {
-    // Nothing is kept: each read loads.
+    // Each read loads: the value is kept, expired at once.
     let (_, value) = counting(Policy::fresh(Duration::ZERO), Duration::ZERO);
 
     paused().block_on(value.get()).unwrap();
