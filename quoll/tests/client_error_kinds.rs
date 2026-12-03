@@ -16,10 +16,13 @@ use quoll::{ByteStream, Call, Error, ErrorKind, Events, JsonLines, Problem, Text
 use reqwest_middleware::{Middleware, Next};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
+use crate::support::head::read_head;
+
 mod support {
+    pub(crate) mod head;
     pub(crate) mod log;
 }
 
@@ -107,15 +110,7 @@ async fn raw(then: Then) -> (String, Arc<AtomicUsize>) {
 
 /// Reads the head of one request on `connection`, then does `then`: the connection, when it is held.
 async fn serve(mut connection: TcpStream, then: Then) -> Option<TcpStream> {
-    let mut head = Vec::new();
-    let mut byte = [0; 1];
-
-    while !head.ends_with(b"\r\n\r\n") {
-        match connection.read(&mut byte).await {
-            Ok(1) => head.push(byte[0]),
-            _ => return None,
-        }
-    }
+    read_head(&mut connection).await?;
 
     match then {
         Then::Answer(bytes) => {

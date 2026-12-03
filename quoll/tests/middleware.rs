@@ -22,7 +22,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+use crate::support::dead::dead_url;
+
 mod support {
+    pub(crate) mod dead;
     pub(crate) mod log;
 }
 
@@ -848,23 +851,6 @@ async fn trace_opens_a_span_named_by_the_operation() -> Result<()> {
     }
     assert!(spans[1].contains("otel.name=GET"), "{}", spans[1]);
     Ok(())
-}
-
-/// A URL where nothing answers: a port kept bound, whose every connection is closed at once, with no response. A port
-/// freed instead could be taken by another test, which would answer.
-async fn dead_url() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a free port");
-    let address = listener.local_addr().expect("an address");
-
-    tokio::spawn(async move {
-        while let Ok((connection, _)) = listener.accept().await {
-            drop(connection);
-        }
-    });
-
-    format!("http://{address}")
 }
 
 #[tokio::test]

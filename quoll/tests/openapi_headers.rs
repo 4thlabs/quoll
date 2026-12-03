@@ -6,6 +6,12 @@ use std::sync::LazyLock;
 
 use serde_json::{Value, json};
 
+use crate::support::openapi::assert_valid;
+
+mod support {
+    pub(crate) mod openapi;
+}
+
 /// The version of the api the contract follows.
 const VERSION: &str = "2023-06-01";
 
@@ -61,14 +67,7 @@ fn fixed(name: &str, value: &str) -> Value {
 
 #[test]
 fn the_document_is_valid_openapi_3_1() {
-    let schema: Value = serde_json::from_str(include_str!("openapi/schema-3.1.json")).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    let errors: Vec<String> = validator
-        .iter_errors(&DOCUMENT)
-        .map(|error| format!("{} at {}", error, error.instance_path()))
-        .collect();
-
-    assert!(errors.is_empty(), "{errors:#?}");
+    assert_valid(&DOCUMENT);
 }
 
 #[test]

@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use gists::Gists as _;
-use quoll::Result;
+use quoll::{Result, test};
 use serde::{Deserialize, Serialize};
 
 /// The headers the third party received, by their names in lowercase.
@@ -114,21 +114,6 @@ fn echo() -> axum::Router {
     })
 }
 
-/// `router` served on a port, and its URL.
-async fn serve(router: axum::Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a port is free");
-    let url = format!(
-        "http://{}",
-        listener.local_addr().expect("the listener has an address")
-    );
-
-    tokio::spawn(async move { axum::serve(listener, router).await });
-
-    url
-}
-
 /// The value of `name` in `echo`, if it was sent.
 fn sent<'a>(echo: &'a Echo, name: &str) -> Option<&'a str> {
     echo.get(name).map(String::as_str)
@@ -136,7 +121,7 @@ fn sent<'a>(echo: &'a Echo, name: &str) -> Option<&'a str> {
 
 #[tokio::test]
 async fn a_route_sends_its_apis_headers() -> Result<()> {
-    let hub = Hub::client(&serve(echo()).await)?;
+    let hub = Hub::client(&test::spawn(echo()).await)?;
 
     let echo = hub.repos().list().await?;
 
@@ -148,7 +133,7 @@ async fn a_route_sends_its_apis_headers() -> Result<()> {
 
 #[tokio::test]
 async fn the_nearest_header_to_the_call_wins() -> Result<()> {
-    let hub = Hub::client(&serve(echo()).await)?;
+    let hub = Hub::client(&test::spawn(echo()).await)?;
 
     let readme = hub.repos().readme().await?;
     let given = hub.repos().versioned(Some("2026-01-01".into())).await?;
@@ -166,7 +151,7 @@ async fn the_nearest_header_to_the_call_wins() -> Result<()> {
 
 #[tokio::test]
 async fn none_leaves_a_header_or_all_of_them() -> Result<()> {
-    let hub = Hub::client(&serve(echo()).await)?;
+    let hub = Hub::client(&test::spawn(echo()).await)?;
 
     let plain = hub.repos().plain().await?;
     let stable = hub.repos().stable().await?;
@@ -186,8 +171,8 @@ async fn none_leaves_a_header_or_all_of_them() -> Result<()> {
 
 #[tokio::test]
 async fn a_content_type_keeps_the_body_and_adds_a_parameter() -> Result<()> {
-    let hub = Hub::client(&serve(echo()).await)?;
-    let chat = Chat::client(&serve(echo()).await)?;
+    let hub = Hub::client(&test::spawn(echo()).await)?;
+    let chat = Chat::client(&test::spawn(echo()).await)?;
     let repo = || Repo {
         name: "quoll".into(),
     };
@@ -211,7 +196,7 @@ async fn a_content_type_keeps_the_body_and_adds_a_parameter() -> Result<()> {
 
 #[tokio::test]
 async fn a_group_of_another_block_takes_its_apis_headers() -> Result<()> {
-    let hub = Hub::client(&serve(echo()).await)?;
+    let hub = Hub::client(&test::spawn(echo()).await)?;
 
     let list = hub.gists().list().await?;
     let bare = hub.gists().bare().await?;
@@ -229,8 +214,8 @@ async fn a_group_of_another_block_takes_its_apis_headers() -> Result<()> {
 #[tokio::test]
 async fn a_group_of_another_block_leaves_nothing_where_its_api_does_not_fix_the_header()
 -> Result<()> {
-    let hub = Hub::client(&serve(echo()).await)?;
-    let other = Other::client(&serve(echo()).await)?;
+    let hub = Hub::client(&test::spawn(echo()).await)?;
+    let other = Other::client(&test::spawn(echo()).await)?;
 
     let at_hub = hub.gists().unversioned().await?;
     let list = other.gists().list().await?;

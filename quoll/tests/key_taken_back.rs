@@ -13,8 +13,14 @@ use std::sync::{Arc, Mutex};
 use http::Extensions;
 use quoll::client::{Attempt, TokenSource};
 use reqwest_middleware::{ClientBuilder, Middleware, Next};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+
+use crate::support::head::read_head;
+
+mod support {
+    pub(crate) mod head;
+}
 
 quoll::api! {
     api Sky = "/api";
@@ -161,16 +167,8 @@ async fn unavailable() -> String {
 
     tokio::spawn(async move {
         while let Ok((mut connection, _)) = listener.accept().await {
-            let mut head = Vec::new();
-            let mut buffer = [0; 1024];
-
-            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-                match connection.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => head.extend_from_slice(&buffer[..read]),
-                }
-            }
-
+            // A client gone before the end of its head is answered all the same: that write fails.
+            let _ = read_head(&mut connection).await;
             let _ = connection
                 .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy")
                 .await;

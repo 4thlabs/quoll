@@ -2,7 +2,7 @@
 //! contract, which answers as Docker does, its quirks included.
 
 use std::collections::HashMap;
-use std::process::{Output, Stdio};
+use std::process::Output;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,7 +16,12 @@ use futures::stream;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+
+use crate::support::run::{command, run, succeeded};
+
+mod support {
+    pub(crate) mod run;
+}
 
 /// A bound, so that a command that does not end fails the test rather than hang it.
 const BOUND: Duration = Duration::from_secs(60);
@@ -397,52 +402,17 @@ async fn on_tcp() -> (String, Shared) {
 
 /// The command line run with `args` against the daemon at `docker_host`, to its end.
 async fn docker_cli(docker_host: &str, args: &[&str]) -> Output {
-    let run = Command::new(env!("CARGO_BIN_EXE_docker-cli"))
-        .args(args)
-        .env("DOCKER_HOST", docker_host)
-        .env_remove("DOCKER_TLS_VERIFY")
-        .kill_on_drop(true)
-        .output();
-
-    tokio::time::timeout(BOUND, run)
-        .await
-        .expect("the command line ends")
-        .expect("the command line runs")
+    docker_cli_with_input(docker_host, args, b"").await
 }
 
 /// The command line run with `args` against the daemon at `docker_host`, `input` its standard input, to its end.
 async fn docker_cli_with_input(docker_host: &str, args: &[&str], input: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_docker-cli"))
-        .args(args)
+    let mut command = command(args);
+
+    command
         .env("DOCKER_HOST", docker_host)
-        .env_remove("DOCKER_TLS_VERIFY")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("the command line runs");
-    let mut stdin = child.stdin.take().expect("piped");
-
-    stdin.write_all(input).await.expect("the input");
-    drop(stdin);
-
-    tokio::time::timeout(BOUND, child.wait_with_output())
-        .await
-        .expect("the command line ends")
-        .expect("the command line runs")
-}
-
-/// The standard output of a command that succeeded.
-fn succeeded(output: &Output) -> String {
-    assert!(
-        output.status.success(),
-        "{:?}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    String::from_utf8(output.stdout.clone()).expect("UTF-8")
+        .env_remove("DOCKER_TLS_VERIFY");
+    run(command, input, BOUND).await
 }
 
 /// The queries the daemon got for `path`.

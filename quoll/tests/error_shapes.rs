@@ -7,7 +7,7 @@ use std::fmt;
 
 use gists::Gists as _;
 use http::header::{ETAG, IF_NONE_MATCH};
-use quoll::{Call, Error, Problem, Response, Result};
+use quoll::{Call, Error, Problem, Response, Result, test};
 use reqwest::StatusCode;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -157,24 +157,9 @@ fn hub() -> axum::Router {
         )
 }
 
-/// `router` served on a port, and its URL.
-async fn serve(router: axum::Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("a port is free");
-    let url = format!(
-        "http://{}",
-        listener.local_addr().expect("the listener has an address")
-    );
-
-    tokio::spawn(async move { axum::serve(listener, router).await });
-
-    url
-}
-
 #[tokio::test]
 async fn an_error_answer_reads_as_the_apis_shape() -> Result<()> {
-    let hub = Hub::client(&serve(hub()).await)?;
+    let hub = Hub::client(&test::spawn(hub()).await)?;
 
     let found: quoll::Result<Repo, HubError> = hub.repos().get("quoll".into()).await;
     let error = hub.repos().get("secret".into()).await.expect_err("a 401");
@@ -201,7 +186,7 @@ async fn an_error_answer_reads_as_the_apis_shape() -> Result<()> {
 
 #[tokio::test]
 async fn a_body_that_is_not_the_shape_keeps_its_status_and_its_body() -> Result<()> {
-    let hub = Hub::client(&serve(hub()).await)?;
+    let hub = Hub::client(&test::spawn(hub()).await)?;
 
     let error = hub.repos().get("down".into()).await.expect_err("a 502");
 
@@ -214,7 +199,7 @@ async fn a_body_that_is_not_the_shape_keeps_its_status_and_its_body() -> Result<
 
 #[tokio::test]
 async fn the_nearest_error_to_a_route_wins() -> Result<()> {
-    let hub = Hub::client(&serve(hub()).await)?;
+    let hub = Hub::client(&test::spawn(hub()).await)?;
 
     let token: quoll::Result<String, OAuthError> = hub.repos().token("x".into()).await;
     let mirror: quoll::Result<Repo> = hub.mirror().get("quoll".into()).await;
@@ -242,7 +227,7 @@ async fn the_nearest_error_to_a_route_wins() -> Result<()> {
 
 #[tokio::test]
 async fn the_whole_answer_has_the_error_of_the_shape_as_its_body() -> Result<()> {
-    let hub = Hub::client(&serve(hub()).await)?;
+    let hub = Hub::client(&test::spawn(hub()).await)?;
 
     let refused = hub.repos().get("secret".into()).response().await?;
     let fresh = hub.repos().topics("quoll".into(), None).response().await?;
@@ -357,11 +342,11 @@ impl MirrorsServer for Proxy {
 
 #[tokio::test]
 async fn an_error_of_the_shape_goes_up_into_a_handlers_error_and_answers_502() -> Result<()> {
-    let hub = Hub::client(&serve(hub()).await)?;
+    let hub = Hub::client(&test::spawn(hub()).await)?;
     let router = Front::router(FrontServices {
         mirrors: Proxy { hub },
     });
-    let front = Front::client(&serve(router).await)?;
+    let front = Front::client(&test::spawn(router).await)?;
 
     let error = front
         .mirrors()

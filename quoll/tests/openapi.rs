@@ -14,6 +14,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::schema::{assert_valid, errors};
+
+// rustfmt looks for the modules of this file in `tests/openapi/`, the folder of its schema, where rustc does not:
+// a path sends both to the same file.
+#[path = "support/openapi.rs"]
+mod schema;
+
 /// A note.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct Note {
@@ -265,14 +272,7 @@ fn responses(path: &str, method: &str) -> Vec<&'static str> {
 
 #[test]
 fn the_document_is_valid_openapi_3_1() {
-    let schema: Value = serde_json::from_str(include_str!("openapi/schema-3.1.json")).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    let errors: Vec<String> = validator
-        .iter_errors(&DOCUMENT)
-        .map(|error| format!("{} at {}", error, error.instance_path()))
-        .collect();
-
-    assert!(errors.is_empty(), "{errors:#?}");
+    assert_valid(&DOCUMENT);
 
     for (name, schema) in DOCUMENT["components"]["schemas"].as_object().unwrap() {
         assert!(
@@ -284,15 +284,13 @@ fn the_document_is_valid_openapi_3_1() {
 
 #[test]
 fn the_validator_refuses_a_document_that_is_not_openapi() {
-    let schema: Value = serde_json::from_str(include_str!("openapi/schema-3.1.json")).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
     let mut document = DOCUMENT.clone();
     document["paths"]["/api/lines"]["get"]["responses"]["200"]
         .as_object_mut()
         .unwrap()
         .remove("description");
 
-    assert!(!validator.is_valid(&document));
+    assert!(!errors(&document).is_empty());
 }
 
 #[test]

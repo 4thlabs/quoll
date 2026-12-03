@@ -6,7 +6,6 @@
 //! runners that have Docker: there, a daemon that does not answer fails it.
 
 use std::error::Error as _;
-use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use docker_api::{
@@ -15,7 +14,13 @@ use docker_api::{
 use docker_cli::Host;
 use futures::StreamExt;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
+
+use crate::support::run::{command, run, succeeded};
+
+mod support {
+    pub(crate) mod run;
+}
 
 /// A bound, so that a command or a stream that does not end fails the test rather than hang it.
 const BOUND: Duration = Duration::from_secs(120);
@@ -80,56 +85,17 @@ impl Drop for Removed {
 
 /// The command line run with `args`, to its end: its standard output.
 async fn docker_cli(args: &[&str]) -> String {
-    let run = Command::new(env!("CARGO_BIN_EXE_docker-cli"))
-        .args(args)
-        .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(BOUND, run)
-        .await
-        .expect("the command line ends")
-        .expect("the command line runs");
-
-    assert!(
-        output.status.success(),
-        "{args:?}, {:?}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).expect("UTF-8")
+    docker_cli_with_input(args, b"").await
 }
 
 /// The command line run with `args`, `input` its standard input, to its end, whatever its code.
 async fn ran_with_input(args: &[&str], input: &[u8]) -> std::process::Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_docker-cli"))
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("the command line runs");
-    let mut stdin = child.stdin.take().expect("piped");
-
-    stdin.write_all(input).await.expect("the input");
-    drop(stdin);
-
-    tokio::time::timeout(BOUND, child.wait_with_output())
-        .await
-        .expect("the command line ends")
-        .expect("the command line runs")
+    run(command(args), input, BOUND).await
 }
 
 /// The command line run with `args`, `input` its standard input, to its end: its standard output.
 async fn docker_cli_with_input(args: &[&str], input: &[u8]) -> String {
-    let output = ran_with_input(args, input).await;
-
-    assert!(
-        output.status.success(),
-        "{args:?}, {:?}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).expect("UTF-8")
+    succeeded(&ran_with_input(args, input).await)
 }
 
 /// Reads `tunnel` until what it gave holds `wanted`: all it gave.
@@ -157,15 +123,9 @@ async fn read_until(tunnel: &mut quoll::TcpTunnel, wanted: &str) -> String {
         .unwrap_or_else(|_| panic!("the tunnel never gave {wanted:?}"))
 }
 
-/// The command line run with `args`, left running, its standard output and its error piped.
+/// The command line run with `args`, left running, its standard streams piped.
 fn spawned(args: &[&str]) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_docker-cli"))
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("the command line runs")
+    command(args).spawn().expect("the command line runs")
 }
 
 /// Reads the lines of `lines` until one holds each of `wanted`.
