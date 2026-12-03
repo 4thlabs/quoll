@@ -75,7 +75,7 @@ struct Place {
     host: Option<&'static str>,
 }
 
-const PLACES: [Place; 9] = [
+const PLACES: [Place; 11] = [
     Place {
         name: "userinfo",
         text: "https://ana:pw-u1@h.example/p?page=2",
@@ -128,6 +128,18 @@ const PLACES: [Place; 9] = [
         name: "single-quoted value",
         text: "login with password='pw-s1'",
         secret: "pw-s1",
+        host: None,
+    },
+    Place {
+        name: "spaced name, TOML",
+        text: "password = \"pw-t1\"",
+        secret: "pw-t1",
+        host: None,
+    },
+    Place {
+        name: "spaced name, JSON",
+        text: "{\"token\" : \"tok-t2\", \"status\" : 500}",
+        secret: "tok-t2",
         host: None,
     },
 ];

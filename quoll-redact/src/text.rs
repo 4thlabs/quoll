@@ -216,8 +216,8 @@ fn is_json(line: &[u8]) -> bool {
 
 /// Each `name=value` or `name: value` whose name is sensitive: its value, up to the first byte of [`ends_value`].
 ///
-/// It reads each `=` and `:` of the line, then the name before it, past a closing quote, escaped or not, and ANSI
-/// sequences: `token=`, `"token":`, `\"token\":`, `ESC[3mtoken ESC[0m ESC[2m=`.
+/// It reads each `=` and `:` of the line, then the name before it, past blanks, a closing quote, escaped or not, and
+/// ANSI sequences: `token=`, `password = `, `"token":`, `"token" :`, `\"token\":`, `ESC[3mtoken ESC[0m ESC[2m=`.
 fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize, &'static str)>) {
     let longest = SENSITIVE
         .iter()
@@ -246,7 +246,19 @@ fn values(bytes: &[u8], keys: &[&str], json: bool, masks: &mut Vec<(usize, usize
         // The name's closing quote, and the backslashes that escape it.
         let mut name_quote = None;
 
-        end -= ansi_before(bytes, end);
+        // Blanks may sit before the separator, `password = "..."` as TOML writes it, `"token" : "..."`, among the ANSI
+        // sequences of a field. Each blank is read back by the one separator after it, so the scan stays linear.
+        loop {
+            let ansi = ansi_before(bytes, end);
+
+            if ansi > 0 {
+                end -= ansi;
+            } else if end > 0 && matches!(bytes[end - 1], b' ' | b'\t') {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
         if end > 0 && matches!(bytes[end - 1], b'"' | b'\'') {
             let quote = bytes[end - 1];
 

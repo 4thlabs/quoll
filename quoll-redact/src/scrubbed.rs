@@ -74,7 +74,6 @@ use crate::text::scrubbed_bytes;
 /// - A quoted value outside a JSON member is masked only up to its first space:
 ///   `password: "correct horse battery staple"` shows as `password: "REDACTED horse battery staple"`.
 /// - A name is read over letters, digits, `_` and `-` alone: see [`with_keys`](Scrubbed::with_keys).
-/// - A name with a space before its `=` or `:` is not matched: `password = "hunter2"`, `"token" : "abc"`.
 /// - Among the credentials of a header, only a `Bearer` token is masked: `authorization: Basic dXNlcjpwYXNzd29yZA==`,
 ///   `x-api-key: abc123` and cookies stay, unless the app marks the header sensitive, so that its `Debug` shows
 ///   `Sensitive`.
@@ -163,7 +162,7 @@ mod tests {
     }
 
     /// Texts that hold a secret, and what the writer makes of them.
-    const SECRET: [(&str, &str); 13] = [
+    const SECRET: [(&str, &str); 16] = [
         (
             "postgres://app:Zx9/k+Q@db:5432/notes",
             "postgres://REDACTED:REDACTED@db:5432/notes",
@@ -209,6 +208,13 @@ mod tests {
         (
             "{\"dsn\":\"token: 'abc'\"}",
             "{\"dsn\":\"token: 'REDACTED'\"}",
+        ),
+        // Blanks between a name and its `=` or `:`, as TOML and config dumps write them.
+        ("password = \"hunter2\"", "password = \"REDACTED\""),
+        ("{\"token\" : \"abc\"}", "{\"token\" : \"REDACTED\"}"),
+        (
+            "\u{1b}[3mtoken\u{1b}[0m \t= abc status=500",
+            "\u{1b}[3mtoken\u{1b}[0m \t= REDACTED status=500",
         ),
         // A password with a `/` and no port: its end reads as a host and a path, as WHATWG's parser reads it.
         ("https://tok/en@h.example/p", "https://tok/en@h.example/p"),

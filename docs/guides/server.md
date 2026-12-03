@@ -699,8 +699,6 @@ about fixing them.
   `token="abc def"` as `token="REDACTED def"`.
 - A name is read over letters, digits, `_` and `-` alone. A key given to `with_keys` with any other byte, such as
   `user.pin` or `filter[token]`, has no effect.
-- A name with a space before its `=` or `:` is not matched: `password = "hunter2"`, as TOML and config dumps write
-  it, or `"token" : "abc"`.
 - Only `Bearer` tokens are masked among credentials written in a header. `authorization: Basic dXNlcjpwYXNzd29yZA==`,
   `x-api-key: abc123` and cookies stay as they are, unless the app marks the header sensitive with
   `HeaderValue::set_sensitive`, so that its `Debug` shows `Sensitive`. quoll's client marks the ones it adds.
