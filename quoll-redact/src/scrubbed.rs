@@ -149,7 +149,8 @@ impl<W: Write> Scrubbed<W> {
     /// Scrubs what is written to `inner`, the values of `keys` masked too: the names of the app's own keys that hold a
     /// secret, compared in any case. A key may be compound, over letters, digits and `_ - . [ ]`: `user.pin` or
     /// `filter[token]`. It matches a name written as it is, its joiners included, or one that ends with it after a
-    /// `.`, a `::` or a `[`: `user.pin` masks `user.pin` and `a.user.pin`, not `user::pin`.
+    /// `.`, a `::` or a `[`: `user.pin` masks `user.pin` and `a.user.pin`, not `user::pin`. A key with other
+    /// characters is taken, and matches no name.
     pub fn with_keys(inner: W, keys: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let keys: Arc<[String]> = keys.into_iter().map(Into::into).collect();
 
@@ -229,6 +230,19 @@ mod tests {
         assert_eq!(
             writer.into_inner(),
             b"https://x.example/p?session=REDACTED&page=2"
+        );
+    }
+
+    #[test]
+    fn a_key_with_characters_outside_ascii_is_read_as_bytes() {
+        let mut writer = Scrubbed::with_keys(Vec::new(), ["pässword", "user.ä[0]", "日本"]);
+
+        writer
+            .write_all("password=abc pässword=x 日本=y".as_bytes())
+            .expect("a Vec takes every write");
+        assert_eq!(
+            String::from_utf8(writer.into_inner()).expect("the writer keeps UTF-8"),
+            "password=REDACTED pässword=x 日本=y"
         );
     }
 
