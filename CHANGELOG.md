@@ -39,6 +39,8 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.13.0" }
 
 - **`Scrubbed` masks a single-quoted value in a JSON line**: `{"message":"login with password='REDACTED'"}`
   ([#162](https://github.com/4thlabs/quoll/issues/162)).
+- **`Scrubbed` reads a name with blanks before its `=` or `:`**: `password = "REDACTED"`, `"token" : "REDACTED"`
+  ([#162](https://github.com/4thlabs/quoll/issues/162)).
 
 ## [0.13.0] - 2026-12-03
 
