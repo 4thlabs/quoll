@@ -12,7 +12,7 @@ use crate::text::scrubbed_bytes;
 ///
 /// - the userinfo of each URL, of any scheme: `https://REDACTED:REDACTED@h.example/p`;
 /// - the value of each sensitive name, in a query, a fragment, a hash route, logfmt, a JSON member or a `Debug`:
-///   `?token=REDACTED&page=2`, `"password":"REDACTED"`, `password: Some("REDACTED")`;
+///   `?token=REDACTED&page=2`, `"password":"REDACTED"`, `password: "REDACTED"`;
 /// - each `Bearer` token: `Bearer REDACTED`.
 ///
 /// `tracing_subscriber`'s fmt layer writes each event in one write, which the writer scrubs whole, and makes a writer
@@ -75,13 +75,18 @@ use crate::text::scrubbed_bytes;
 /// The scan reads the strings of a line first, at each level of escaping, so that a JSON line in a JSON string is read
 /// as one. A value in quotes is masked whole, up to its own closing quote, its blanks and its escapes with it:
 /// `password: "REDACTED"`, `{"password":"REDACTED"}` for `{"password":"ab\"cd"}`, `password='REDACTED'` for
-/// `password='ab\'cd'`, and ``password=`REDACTED` `` for a backtick. A quote that closes the string the name is in opens
-/// no value: `detail="expected password: " user=ana` and `Foo { hint: "password:", user: "ana" }` stay, while
-/// `he said "hi password="!Secret1"` shows as `he said "hi password="REDACTED"`.
+/// `password='ab\'cd'`, and ``password=`REDACTED` `` for a backtick. A quote after a letter, `b"REDACTED"`, after a raw
+/// string's `r#`, `r#"REDACTED"#`, or after a `&`, `&"REDACTED"`, opens the value as it would alone. A quote that
+/// closes the string the name is in opens no value: `detail="expected password: " user=ana` and
+/// `Foo { hint: "password:", user: "ana" }` stay, while `he said "hi password="!Secret1"` shows as
+/// `he said "hi password="REDACTED"`.
 ///
-/// A value that is a list, an object or a wrapper has every string in it masked but its keys, and every word but its
-/// names and types: `{"password":["REDACTED","REDACTED"]}`, `secret: [REDACTED, REDACTED]`,
-/// `password: Secret { inner: "REDACTED" }`, `token: Some(REDACTED)`. Any other value is masked at least up to a quote,
+/// A value that is a container is masked whole, up to the bracket that closes its first: a list, an object, a tuple,
+/// `<...>`, or a wrapper such as `Some(...)` or `Secret { ... }`. `password: Secret { inner: "x", n: 1 }` shows as
+/// `password: REDACTED`. A bracket in a string of the container, in `"`, `'` or a backtick, does not count, and a
+/// container that never closes is masked up to the end of the string it is in. As a member of a JSON line, it shows
+/// as a string, so that the line still parses: `{"password":["a","b"]}` as `{"password":"REDACTED"}`. Debug's `None`
+/// stays. Any other value is masked at least up to a quote,
 /// a backslash, a space, a control byte, or one of `' & # ; , < > ) ] } |`, so that the scan never eats what follows
 /// it. A credential with no scheme is masked whole, `authorization=REDACTED` for a JWT, and so is a cookie, its pairs
 /// joined by `;`.
@@ -92,6 +97,8 @@ use crate::text::scrubbed_bytes;
 ///
 /// - A value that is not quoted shows its part after a byte that ends it: `password=ab,cd` as `password=REDACTED,cd`.
 /// - A member of a JSON line whose value is a number is kept: `"token":12345`.
+/// - A quoted value ends at its first closing quote, a word after it or not: `password: "a"b c"` as
+///   `password: "REDACTED"b c"`.
 ///
 /// In these, the scan masks text that is no secret:
 ///
@@ -104,7 +111,9 @@ use crate::text::scrubbed_bytes;
 ///   `authorization: Digest REDACTED`;
 /// - after a name, a quoted text that begins with a blank, when a later quote is followed by a blank:
 ///   `Foo { a: "token: ", b: 1, c: " d" }` as `Foo { a: "token: "REDACTED" d" }`;
-/// - the attributes of a quoted `set-cookie`.
+/// - the attributes of a quoted `set-cookie`;
+/// - a container that never closes, up to the end of the string it is in: an apostrophe in it, `password: [it's]`,
+///   opens a string that its `]` is part of.
 ///
 /// The app keeps the headers it logs out of these cases when it marks them sensitive, so that their `Debug` shows
 /// `Sensitive`.
@@ -129,7 +138,8 @@ impl<W: Write> Scrubbed<W> {
 
     /// Scrubs what is written to `inner`, the values of `keys` masked too: the names of the app's own keys that hold a
     /// secret, compared in any case. A key may be compound, over letters, digits and `_ - . [ ]`: `user.pin` or
-    /// `filter[token]`.
+    /// `filter[token]`. It also matches a name that ends with it after a `.`, a `::` or a `[`: `user.pin` masks
+    /// `a.user.pin`.
     pub fn with_keys(inner: W, keys: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let keys: Arc<[String]> = keys.into_iter().map(Into::into).collect();
 
