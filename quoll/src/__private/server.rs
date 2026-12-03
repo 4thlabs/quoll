@@ -665,7 +665,8 @@ impl Request {
     ///
     /// # Errors
     ///
-    /// A 400 when a parameter is not UTF-8 once decoded.
+    /// A 400 when a parameter is not UTF-8 once decoded. A 500 when the request was not routed through a path with
+    /// parameters, as for a handler called outside the api's router.
     pub async fn path(&mut self) -> Result<PathParams> {
         RawPathParams::from_request_parts(&mut self.parts, &())
             .await

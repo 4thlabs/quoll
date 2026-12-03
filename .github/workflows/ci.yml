@@ -28,6 +28,14 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  # The macro checks a fixed header with a mirror of quoll's grammar, tested on a copy of quoll's answers: each crate
+  # builds its tests from its own files.
+  mirrors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmp quoll/src/grammar/answers.txt quoll-macros/src/model/answers.txt
+
   # Every job below runs once per combination of the quoll features, none, each alone and both, with the guides left
   # out: they turn quoll's features on, which cargo would unify into the whole build. quoll-redact and quoll-cache run
   # alone too, outside that unification, with the features of their own dependencies alone. The guides run on their
@@ -212,7 +220,7 @@ jobs:
   # The one check branch protection requires: it fails when any job above failed or was skipped.
   ci:
     if: always()
-    needs: [fmt, clippy, test, doc, msrv, cli, examples, web]
+    needs: [fmt, mirrors, clippy, test, doc, msrv, cli, examples, web]
     runs-on: ubuntu-latest
     steps:
       - run: |
