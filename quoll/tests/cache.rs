@@ -52,6 +52,9 @@ quoll::api! {
         /// Answers a 503 that sets a cookie.
         #[cache(fresh = 10s)]
         GET "/flaky" => flaky() -> String;
+        /// Takes 4 s.
+        #[cache(fresh = 10s)]
+        GET "/report" => report() -> u32;
         POST "/notes" => create(note: NewNote) -> Created<Note>;
         /// Makes its change, then takes longer than the server's timeout.
         PUT "/notes/{id}" => rename(id: i64, title: String);
@@ -86,6 +89,8 @@ const SECOND: Duration = Duration::from_secs(1);
 struct App {
     runs: Arc<watch::Sender<u32>>,
     ended: Arc<watch::Sender<u32>>,
+    /// The runs of `get` that left: returned, panicked or cut.
+    left: Arc<watch::Sender<u32>>,
     ids: Arc<Mutex<Vec<Option<String>>>>,
     version: Arc<AtomicU32>,
     /// Whether the note 9 is gone, which no write of the group says.
@@ -99,6 +104,7 @@ impl Default for App {
         Self {
             runs: Arc::new(watch::Sender::new(0)),
             ended: Arc::new(watch::Sender::new(0)),
+            left: Arc::new(watch::Sender::new(0)),
             ids: Arc::default(),
             version: Arc::default(),
             gone: Arc::default(),
@@ -124,6 +130,16 @@ impl App {
     }
 }
 
+/// Counts a run of `get` that leaves, as it is dropped: in the poll of the key's worker that keeps or logs what the run
+/// answered, before the test told of it runs.
+struct Leaves(Arc<watch::Sender<u32>>);
+
+impl Drop for Leaves {
+    fn drop(&mut self) {
+        self.0.send_modify(|left| *left += 1);
+    }
+}
+
 impl Authenticate<Bearer> for App {
     type Caller = String;
 
@@ -137,6 +153,7 @@ impl Authenticate<Bearer> for App {
 
 impl NotesServer for App {
     async fn get(&self, owner: &String, id: i64) -> Result<Response<Note>> {
+        let _leaves = Leaves(Arc::clone(&self.left));
         let version = self.version.load(Ordering::SeqCst);
         let run = self.run().await;
 
@@ -144,12 +161,24 @@ impl NotesServer for App {
             return Err(Error::not_found("no such note"));
         }
 
-        if id == 9 && self.down.load(Ordering::SeqCst) {
+        let down = self.down.load(Ordering::SeqCst);
+
+        if id == 9 && down {
             return Err(Error::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the store is down",
             ));
         }
+
+        if id == 7 && down {
+            return Err(Error::internal(std::io::Error::other("the disk is gone")));
+        }
+
+        if id == 8 && down {
+            sleep(60 * SECOND).await;
+        }
+
+        assert!(!(id == 6 && down), "the handler of note 6 panicked");
 
         Ok(Response::new(Note {
             id,
@@ -170,6 +199,13 @@ impl NotesServer for App {
         let down = Error::new(StatusCode::SERVICE_UNAVAILABLE, "the store is down");
 
         Err(down.with_header("set-cookie", format!("session={run}")))
+    }
+
+    async fn report(&self, _owner: &String) -> Result<Response<u32>> {
+        let run = self.run().await;
+
+        sleep(3 * SECOND).await;
+        Ok(Response::new(run))
     }
 
     async fn create(&self, owner: &String, note: NewNote) -> Result<Response<Note>> {
@@ -291,16 +327,25 @@ struct Served {
 
 impl Served {
     async fn start() -> Self {
+        Self::with_timeouts(&[5 * SECOND]).await
+    }
+
+    /// A served api with a `server::timeout` of each duration, the first outermost.
+    async fn with_timeouts(durations: &[Duration]) -> Self {
         let (app, desk) = (App::default(), Front::default());
         let router = Api::router(ApiServices {
             notes: app.clone(),
             open: app.clone(),
             desk: desk.clone(),
         });
-        let router = server::builder()
+        let builder = server::builder()
             .with(server::request_id())
-            .with(server::trace())
-            .with(server::timeout(5 * SECOND))
+            .with(server::trace());
+        let router = durations
+            .iter()
+            .fold(builder, |builder, &duration| {
+                builder.with(server::timeout(duration))
+            })
             .into_router(router);
         let url = quoll::test::spawn(router).await;
 
@@ -333,6 +378,17 @@ impl Served {
 
     fn runs(&self) -> u32 {
         *self.app.runs.borrow()
+    }
+
+    fn left(&self) -> u32 {
+        *self.app.left.borrow()
+    }
+
+    /// Once `count` runs of `get` have left.
+    async fn gets_left(&self, count: u32) {
+        let mut left = self.app.left.subscribe();
+
+        left.wait_for(|left| *left >= count).await.unwrap();
     }
 
     /// Once `count` runs of the handlers of `App` have started.
@@ -755,12 +811,11 @@ async fn a_stale_reload_that_answers_a_5xx_is_a_failure_and_the_stale_answer_is_
     served.ended(2).await;
     assert_eq!(served.runs(), 2);
 
-    let log = log.text();
+    let errors = failures(&log.text(), "ERROR");
 
-    assert!(
-        log.contains("WARN") && log.contains("the route answered 503"),
-        "{log}"
-    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("request_id="), "{errors:?}");
+    assert!(failures(&log.text(), "WARN").is_empty(), "{}", log.text());
     assert_eq!(
         ana.notes().get(9).await.unwrap().run,
         1,
@@ -808,4 +863,139 @@ async fn a_5xx_that_sets_a_cookie_goes_to_its_own_request_alone() {
 
     assert_ne!(cookies[0], cookies[1], "each its own cookie");
     assert_eq!(served.runs(), 2);
+}
+
+/// The lines of `log` at `level`.
+fn failures(log: &str, level: &str) -> Vec<String> {
+    log.lines()
+        .filter(|line| line.split_whitespace().nth(1) == Some(level))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timeout_of_any_length_bounds_a_load_by_the_shortest_layer() {
+    let unbounded = Served::with_timeouts(&[Duration::MAX]).await;
+    let late = unbounded.client("ana").open().slow().await.unwrap();
+
+    assert_eq!(late, "late", "no bound, and no overflow");
+
+    for durations in [[5 * SECOND, Duration::MAX], [Duration::MAX, 5 * SECOND]] {
+        let nested = Served::with_timeouts(&durations).await;
+        let cut = nested.client("ana").open().slow().await.unwrap_err();
+
+        assert_eq!(
+            cut.status(),
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+            "{durations:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_load_that_starts_after_an_orphan_is_bounded_from_its_own_start() {
+    let served = Served::start().await;
+    let ana = served.client("ana");
+    let notes = ana.notes();
+    let report = || notes.report();
+
+    // The timeout is 5 s. A asks the first load, 0 to 4 s, and a write as it runs makes it an orphan. B asks the
+    // second load then, its own timeout at 5 s. The second load starts at 4 s, once the orphan ends, and runs to 8 s,
+    // bounded at 9 s. C joins it at 4 s, its own timeout at 9 s.
+    let (a, (b, c)) = tokio::join!(report(), async {
+        served.started(1).await;
+        ana.notes()
+            .create(NewNote {
+                title: "milk".into(),
+            })
+            .await
+            .unwrap();
+
+        tokio::join!(report(), async {
+            served.started(2).await;
+            report().await
+        })
+    });
+
+    assert_eq!(a.unwrap(), 1, "the orphan answers its reader");
+    assert_eq!(
+        b.unwrap_err().status(),
+        Some(StatusCode::SERVICE_UNAVAILABLE),
+        "B's own timeout, at 5 s"
+    );
+    assert_eq!(c.unwrap(), 2, "C's, at 8 s: the load is bounded at 9 s");
+    assert_eq!(report().await.unwrap(), 2, "kept");
+    assert_eq!(served.runs(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_failure_of_a_stale_reload_is_one_error_in_its_requests_span() {
+    let (log, _capture) = support::log::capture(false);
+    let served = Served::start().await;
+    let get = |id: &'static str, note: i64| {
+        served
+            .raw(reqwest::Method::GET, &format!("/notes/{note}"), "ana")
+            .header("x-request-id", id)
+            .send()
+    };
+
+    // An internal 500, a public 503, a run past its bound, a panic.
+    for note in [7, 9, 8, 6] {
+        served.app.down.store(false, Ordering::SeqCst);
+        get("first", note).await.unwrap();
+
+        let (before, left) = (log.text().len(), served.left());
+
+        served.app.down.store(true, Ordering::SeqCst);
+        advance(30 * SECOND).await;
+
+        let stale = get("stale-reader", note).await.unwrap();
+
+        assert_eq!(
+            stale.status(),
+            StatusCode::OK,
+            "note {note}: stale, at once"
+        );
+        served.gets_left(left + 1).await;
+
+        let text = log.text()[before..].to_owned();
+        let errors = failures(&text, "ERROR");
+
+        assert_eq!(errors.len(), 1, "note {note}: {text}");
+        assert!(
+            errors[0].contains("request_id=stale-reader"),
+            "note {note}: {text}"
+        );
+        assert!(failures(&text, "WARN").is_empty(), "note {note}: {text}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_readers_of_a_failed_load_log_it_once() {
+    let (log, _capture) = support::log::capture(false);
+    let served = Served::start().await;
+    let ana = served.client("ana");
+
+    served.app.down.store(true, Ordering::SeqCst);
+
+    // A panic, and an internal 500.
+    for note in [6, 7] {
+        let before = log.text().len();
+        let notes = ana.notes();
+        let (first, second) = tokio::join!(notes.get(note), notes.get(note));
+
+        assert_eq!(
+            first.unwrap_err().status(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        assert_eq!(
+            second.unwrap_err().status(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+
+        let text = log.text()[before..].to_owned();
+
+        assert_eq!(failures(&text, "ERROR").len(), 1, "note {note}: {text}");
+        assert!(failures(&text, "WARN").is_empty(), "note {note}: {text}");
+    }
 }

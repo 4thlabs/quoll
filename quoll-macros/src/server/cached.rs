@@ -2,9 +2,9 @@
 //! that derives `Clone`, `Eq` and `Hash` from the route's credential and arguments, and the writes of the group, which
 //! forget the group's cached answers once their handler succeeds.
 //!
-//! A field of the key is the type the contract writes, so that an argument or a credential with no `Hash` or `Eq` is
-//! one error of rustc's per missing trait, on its type: the derived impls exist whatever their fields, and nothing
-//! else asks for those traits.
+//! A field of the key is an argument's type as the server receives it, each `&X` of the contract its owned `X`, spanned
+//! on the contract's type, so that an argument or a credential with no `Hash` or `Eq` is one error of rustc's per
+//! missing trait, on its type: the derived impls exist whatever their fields, and nothing else asks for those traits.
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};

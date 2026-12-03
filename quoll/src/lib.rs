@@ -442,13 +442,14 @@
 //! - The request is authenticated first, at each request: a credential refused never reads the cache.
 //! - The key is the credential the request carries and the route's arguments: two credentials never share an answer.
 //!   A route with no authentication shares its answers between all its callers. Each argument, and the credential of
-//!   each scheme of the route, implements `Clone`, `Eq` and `Hash`.
+//!   each scheme of the route, implements `Clone`, `Eq`, `Hash`, `Send` and `Sync`.
 //! - The readers of one key share one run of the handler, in a task of its own: the request that cancels does not stop
-//!   it. The run has the caller, the arguments, the span and the [`RequestId`] of the request that
-//!   asks it, and the deadline of its [`server::timeout`], or 60 s: past it, it answers 503.
+//!   it. The run has the caller, the arguments, the span and the [`RequestId`] of the request that asks it. It is
+//!   bounded from its own start by the shortest [`server::timeout`], or 60 s: past it, it answers 503. Each reader
+//!   keeps its own timeout while it waits, and the run goes on when a reader times out.
+//! - A run logs its failure once, at `ERROR`, in the span of the request that asked it.
 //! - A success, `2xx`, is kept with its status, its headers and its body. Any other answer goes to the readers of its
-//!   run, and is not kept. A `4xx` replaces a stale answer. A `5xx` is a failure: a stale answer is still served, and
-//!   the failure is logged. An answer with a `Set-Cookie`, whatever its status, goes to its own request alone, is never
+//!   run, and is not kept. A `4xx` replaces a stale answer. A `5xx` is a failure: a stale answer is still served. An answer with a `Set-Cookie`, whatever its status, goes to its own request alone, is never
 //!   kept, and replaces a stale answer as a `4xx` does.
 //! - A write of the group, a route of another method than `GET`, `HEAD` and `OPTIONS`, forgets every kept answer of
 //!   the group's cached routes once its handler succeeds, for every caller, or once it is dropped before it ends, cut

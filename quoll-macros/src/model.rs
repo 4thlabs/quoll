@@ -467,10 +467,16 @@ impl Route {
         if let Some(cache) = &cache
             && method != Method::Get
         {
-            return Err(Error::new_spanned(
-                &cache.tokens,
-                "only a `GET` route is cached: a write of the group forgets the group's cached answers",
-            ));
+            let message = match method {
+                Method::Head | Method::Options => {
+                    "`#[cache(...)]` goes on a `GET` route: a `HEAD` reads the answer its `GET` keeps"
+                }
+                _ => {
+                    "only a `GET` route is cached: a write of the group forgets the group's cached answers"
+                }
+            };
+
+            return Err(Error::new_spanned(&cache.tokens, message));
         }
 
         // A route's attribute replaces its group's.

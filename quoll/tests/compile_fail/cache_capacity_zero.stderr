@@ -1,0 +1,5 @@
+error: a capacity of 0 keeps no answer: write `capacity = 1` or more, or remove `#[cache(...)]`
+ --> tests/compile_fail/cache_capacity_zero.rs:5:41
+  |
+5 |         #[cache(fresh = 30s, capacity = 0)]
+  |                                         ^

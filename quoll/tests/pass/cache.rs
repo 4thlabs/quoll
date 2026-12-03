@@ -30,6 +30,9 @@ quoll::api! {
     pub group Open {
         #[cache(fresh = 10s)]
         GET "/count" => count() -> u32;
+        /// Stale at once: each read gets the answer kept, and reloads it.
+        #[cache(fresh = 0s, stale = 1min)]
+        GET "/total" => total() -> u32;
     }
 }
 

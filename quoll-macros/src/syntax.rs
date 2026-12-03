@@ -1009,7 +1009,16 @@ fn parse_cache(attr: &Attribute) -> Result<CacheAttr> {
                 ));
             }
 
-            set_once(&mut capacity, value.base10_parse::<usize>()?, &meta)?;
+            let keys = value.base10_parse::<usize>()?;
+
+            if keys == 0 {
+                return Err(Error::new(
+                    value.span(),
+                    "a capacity of 0 keeps no answer: write `capacity = 1` or more, or remove `#[cache(...)]`",
+                ));
+            }
+
+            set_once(&mut capacity, keys, &meta)?;
             return Ok(());
         }
 
@@ -1032,13 +1041,20 @@ fn parse_cache(attr: &Attribute) -> Result<CacheAttr> {
             .ok_or_else(|| Error::new(value.span(), "this duration is too long"))?;
 
         if meta.path.is_ident("fresh") {
-            set_once(&mut fresh, ms, &meta)
+            set_once(&mut fresh, (ms, value.span()), &meta)
         } else {
             set_once(&mut stale, ms, &meta)
         }
     })?;
 
-    let fresh = fresh.ok_or_else(|| Error::new_spanned(attr, WRITE))?;
+    let (fresh, fresh_span) = fresh.ok_or_else(|| Error::new_spanned(attr, WRITE))?;
+
+    if fresh == 0 && stale.unwrap_or(0) == 0 {
+        return Err(Error::new(
+            fresh_span,
+            "a `fresh` of zero with no `stale` keeps no answer: write a `fresh` above zero, or a `stale`",
+        ));
+    }
 
     Ok(CacheAttr {
         fresh_ms: fresh,

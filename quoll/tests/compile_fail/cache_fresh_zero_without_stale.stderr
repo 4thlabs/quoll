@@ -1,0 +1,5 @@
+error: a `fresh` of zero with no `stale` keeps no answer: write a `fresh` above zero, or a `stale`
+ --> tests/compile_fail/cache_fresh_zero_without_stale.rs:5:25
+  |
+5 |         #[cache(fresh = 0s)]
+  |                         ^^
