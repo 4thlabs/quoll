@@ -7,6 +7,8 @@
 //! cannot receive, a `&mut X` or a `&dyn Trait`, is refused for the server alone, so that a contract with a client
 //! alone compiles as before.
 
+use std::convert::Infallible;
+
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, quote_spanned};
 use syn::{
@@ -44,47 +46,52 @@ pub(crate) fn owned(ty: &Type) -> Result<Owned> {
 /// Replaces each `&X` of `ty` by its owned type, keeping in `refused` the first one the server cannot receive. A
 /// qualified path, `<&str as Trait>::Assoc`, is left as it is written: its `&` names the trait's impl, not a value.
 fn rewrite(ty: &mut Type, refused: &mut Option<Error>) -> Result<()> {
+    let Type::Reference(reference) = ty else {
+        return each_inner(ty, &mut |inner| rewrite(inner, refused));
+    };
+
+    check_lifetime(reference)?;
+
+    if refused.is_none() {
+        *refused = check(reference).err();
+    }
+
+    *ty = owned_of(reference, refused)?;
+
+    Ok(())
+}
+
+/// Calls `f` on each type `ty` holds, the one a `&` borrows among them: not in a qualified path, which is left as it
+/// is written.
+fn each_inner<E>(
+    ty: &mut Type,
+    f: &mut impl FnMut(&mut Type) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
     match ty {
-        Type::Reference(reference) => {
-            check_lifetime(reference)?;
-
-            if refused.is_none() {
-                *refused = check(reference).err();
-            }
-
-            *ty = owned_of(reference, refused)?;
-        }
-        Type::Path(path) => {
-            if path.qself.is_some() {
-                return Ok(());
-            }
-
+        Type::Reference(reference) => f(&mut reference.elem),
+        Type::Path(path) if path.qself.is_none() => {
             for segment in &mut path.path.segments {
                 let PathArguments::AngleBracketed(args) = &mut segment.arguments else {
                     continue;
                 };
                 for arg in &mut args.args {
                     match arg {
-                        GenericArgument::Type(inner) => rewrite(inner, refused)?,
-                        GenericArgument::AssocType(assoc) => rewrite(&mut assoc.ty, refused)?,
+                        GenericArgument::Type(inner) => f(inner)?,
+                        GenericArgument::AssocType(assoc) => f(&mut assoc.ty)?,
                         _ => {}
                     }
                 }
             }
-        }
-        Type::Tuple(tuple) => {
-            for elem in &mut tuple.elems {
-                rewrite(elem, refused)?;
-            }
-        }
-        Type::Array(array) => rewrite(&mut array.elem, refused)?,
-        Type::Slice(slice) => rewrite(&mut slice.elem, refused)?,
-        Type::Paren(paren) => rewrite(&mut paren.elem, refused)?,
-        Type::Group(group) => rewrite(&mut group.elem, refused)?,
-        _ => {}
-    }
 
-    Ok(())
+            Ok(())
+        }
+        Type::Tuple(tuple) => tuple.elems.iter_mut().try_for_each(f),
+        Type::Array(array) => f(&mut array.elem),
+        Type::Slice(slice) => f(&mut slice.elem),
+        Type::Paren(paren) => f(&mut paren.elem),
+        Type::Group(group) => f(&mut group.elem),
+        _ => Ok(()),
+    }
 }
 
 /// A reference's lifetime is elided, `'_`, or `'static`, which compiled before in a contract that has only a client.
@@ -237,40 +244,15 @@ pub(crate) fn with_lifetime(ty: &Type, lifetime: &Lifetime) -> Type {
 /// Calls `f` on each `&` of `ty`, the outer one first, at each place [`rewrite`] replaces one: not in a qualified
 /// path, which is left as it is written.
 fn each_reference(ty: &mut Type, f: &mut impl FnMut(&mut TypeReference)) {
-    match ty {
-        Type::Reference(reference) => {
-            f(reference);
-            each_reference(&mut reference.elem, f);
-        }
-        Type::Path(path) => {
-            if path.qself.is_some() {
-                return;
-            }
-
-            for segment in &mut path.path.segments {
-                let PathArguments::AngleBracketed(args) = &mut segment.arguments else {
-                    continue;
-                };
-                for arg in &mut args.args {
-                    match arg {
-                        GenericArgument::Type(inner) => each_reference(inner, f),
-                        GenericArgument::AssocType(assoc) => each_reference(&mut assoc.ty, f),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        Type::Tuple(tuple) => {
-            for elem in &mut tuple.elems {
-                each_reference(elem, f);
-            }
-        }
-        Type::Array(array) => each_reference(&mut array.elem, f),
-        Type::Slice(slice) => each_reference(&mut slice.elem, f),
-        Type::Paren(paren) => each_reference(&mut paren.elem, f),
-        Type::Group(group) => each_reference(&mut group.elem, f),
-        _ => {}
+    if let Type::Reference(reference) = ty {
+        f(reference);
     }
+
+    let Ok(()) = each_inner(ty, &mut |inner| {
+        each_reference(inner, f);
+
+        Ok::<(), Infallible>(())
+    });
 }
 
 #[cfg(test)]

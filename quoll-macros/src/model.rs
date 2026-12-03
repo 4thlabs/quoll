@@ -811,25 +811,39 @@ pub(crate) fn is_token(text: &str) -> bool {
 
 /// A header's name is one HTTP takes, and that quoll leaves to the contract.
 pub(crate) fn check_header_name(header: &LitStr) -> Result<()> {
+    check_name(
+        header,
+        "Last-Event-ID",
+        &[],
+        "so no argument takes it: read what the route needs from another header",
+    )
+}
+
+/// A header's name is a `token` of RFC 9110, as in `example`, and none of [`RESERVED_HEADERS`] but the ones of
+/// `taken`; `why` ends the message that refuses a reserved one.
+pub(crate) fn check_name(header: &LitStr, example: &str, taken: &[&str], why: &str) -> Result<()> {
     let name = header.value();
 
     if !is_token(&name) {
         return Err(Error::new(
             header.span(),
             format!(
-                "`{name}` is not the name of a header: a name is ASCII letters, digits and the signs ! # $ % & ' * + - . ^ _ ` | ~, as in \"Last-Event-ID\""
+                "`{name}` is not the name of a header: a name is ASCII letters, digits and the signs ! # $ % & ' * + - . ^ _ ` | ~, as in \"{example}\""
             ),
         ));
     }
     if let Some(reserved) = RESERVED_HEADERS
         .iter()
+        .filter(|reserved| {
+            !taken
+                .iter()
+                .any(|taken| taken.eq_ignore_ascii_case(reserved))
+        })
         .find(|reserved| reserved.eq_ignore_ascii_case(&name))
     {
         return Err(Error::new(
             header.span(),
-            format!(
-                "the header `{reserved}` is written by quoll or by HTTP itself, so no argument takes it: read what the route needs from another header"
-            ),
+            format!("the header `{reserved}` is written by quoll or by HTTP itself, {why}"),
         ));
     }
 
@@ -1179,25 +1193,16 @@ impl Api {
     ///
     /// As [`Api::new`], for the one group.
     pub(crate) fn alone(group: Group, sides: Sides) -> Result<Self> {
-        let mut errors = ErrorList::default();
-        let mut api = Self {
-            docs: Docs::default(),
-            vis: Visibility::Inherited,
-            name: Ident::new("__QuollAlone", Span::call_site()),
-            prefix: String::new(),
-            schemes: Vec::new(),
-            listed: Vec::new(),
-            groups: vec![group],
-            openapi: sides.openapi,
-            server: sides.server,
-            client: sides.client,
-            error: None,
-            headers: Headers::default(),
-        };
-        api.check_unique(&mut errors);
-        auth::resolve(&mut api, &mut errors);
-
-        errors.finish().map(|()| api)
+        Self::new(
+            Docs::default(),
+            Visibility::Inherited,
+            Ident::new("__QuollAlone", Span::call_site()),
+            &LitStr::new("", Span::call_site()),
+            Vec::new(),
+            Vec::new(),
+            vec![group],
+            sides,
+        )
     }
 
     /// The name a group of the list goes by, the last segment of its path, which gives its field and the names of its

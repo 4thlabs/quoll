@@ -16,7 +16,8 @@
 //! ```
 
 use syn::{
-    Attribute, Error, Expr, Ident, Lit, LitStr, Meta, Result, Token, Type, Visibility, braced,
+    Attribute, Error, Expr, Ident, Lit, LitStr, Meta, MetaList, Result, Token, Type, Visibility,
+    braced,
     ext::IdentExt,
     parenthesized,
     parse::{Parse, ParseStream},
@@ -639,54 +640,22 @@ fn parse_route(input: ParseStream, group_auth: Option<&Auth>) -> Result<Result<R
     };
     input.parse::<Token![;]>()?;
 
-    let (auth, mut attr_error) = match auth.map(|(_, auth)| auth).transpose() {
-        Ok(auth) => (auth, None),
-        Err(error) => (None, Some(error)),
-    };
+    let mut attr_errors = ErrorList::default();
+    let auth = auth.and_then(|(_, auth)| keep(&mut attr_errors, auth));
     for attr in api_only(&openapi, &server, &client).into_iter().flatten() {
-        gather(&mut attr_error, elsewhere(attr, "a route"));
+        attr_errors.push(elsewhere(attr, "a route"));
     }
-
-    let error = match error.map(|(_, error)| error).transpose() {
-        Ok(error) => error,
-        Err(refused) => {
-            gather(&mut attr_error, refused);
-            None
-        }
-    };
-
-    let headers = match headers {
-        Ok(headers) => headers,
-        Err(refused) => {
-            gather(&mut attr_error, refused);
-            Headers::default()
-        }
-    };
-
-    let cache = match cache.map(|(_, cache)| cache).transpose() {
-        Ok(cache) => cache,
-        Err(refused) => {
-            gather(&mut attr_error, refused);
-            None
-        }
-    };
+    let error = error.and_then(|(_, error)| keep(&mut attr_errors, error));
+    let headers = keep(&mut attr_errors, headers).unwrap_or_default();
+    let cache = cache.and_then(|(_, cache)| keep(&mut attr_errors, cache));
 
     let mut field_errors = ErrorList::default();
     let fields: Vec<BodyField> = body
         .iter()
-        .filter_map(|attr| {
-            parse_body(attr)
-                .map_err(|error| field_errors.push(error))
-                .ok()
-        })
+        .filter_map(|attr| keep(&mut field_errors, parse_body(attr)))
         .collect();
-    let fields = match field_errors.finish().and_then(|()| fields::unique(fields)) {
-        Ok(fields) => fields,
-        Err(refused) => {
-            gather(&mut attr_error, refused);
-            Vec::new()
-        }
-    };
+    let fields = field_errors.finish().and_then(|()| fields::unique(fields));
+    let fields = keep(&mut attr_errors, fields).unwrap_or_default();
 
     let route = Route::resolve(
         RouteDecl {
@@ -705,23 +674,11 @@ fn parse_route(input: ParseStream, group_auth: Option<&Auth>) -> Result<Result<R
         group_auth,
     );
 
-    let Some(mut error) = attr_error else {
-        return Ok(route);
-    };
-
-    if let Err(other) = route {
-        error.combine(other);
-    }
-
-    Ok(Err(error))
-}
-
-/// Adds `refused` to the mistakes of a route's attributes.
-fn gather(attr_error: &mut Option<Error>, refused: Error) {
-    match attr_error {
-        Some(error) => error.combine(refused),
-        None => *attr_error = Some(refused),
-    }
+    // The mistakes of the attributes come before the route's own.
+    Ok(match route {
+        Ok(route) => attr_errors.finish().map(|()| route),
+        Err(error) => Err(attr_errors.fail(error)),
+    })
 }
 
 fn parse_method(input: ParseStream) -> Result<Method> {
@@ -871,103 +828,52 @@ fn parse_attrs(input: ParseStream) -> Result<Attrs> {
     let mut cache: Option<(Attribute, Result<CacheAttr>)> = None;
 
     for attr in attrs {
-        if attr.path().is_ident("cache") {
-            once(
+        let name = attr.path().get_ident().map(Ident::to_string);
+
+        match name.as_deref() {
+            Some("cache") => once(
                 &mut cache,
                 attr,
                 parse_cache,
                 "a route takes one `#[cache(...)]`: remove this one",
-            );
-            continue;
-        }
-
-        if attr.path().is_ident("body") {
-            body.push(attr);
-            continue;
-        }
-
-        if attr.path().is_ident("header") {
-            match parse_header(&attr) {
-                Ok(header) => headers.push(header),
-                Err(error) => header_errors.push(error),
-            }
-            continue;
-        }
-
-        if attr.path().is_ident("error") {
-            once(
+            ),
+            Some("body") => body.push(attr),
+            Some("header") => headers.extend(keep(&mut header_errors, parse_header(&attr))),
+            Some("error") => once(
                 &mut error,
                 attr,
                 parse_error,
                 "an item takes one `#[error(...)]`: remove this one",
-            );
-            continue;
-        }
-
-        if attr.path().is_ident("openapi") {
-            once(
+            ),
+            Some("openapi") => once(
                 &mut openapi,
                 attr,
                 parse_openapi,
                 "an api takes one `#[openapi(...)]`: remove this one",
-            );
-            continue;
-        }
-
-        if attr.path().is_ident("server") {
-            once(
+            ),
+            Some("server") => once(
                 &mut server,
                 attr,
                 parse_server,
                 "an item takes one `#[server(...)]`: remove this one",
-            );
-            continue;
-        }
-
-        if attr.path().is_ident("client") {
-            once(
+            ),
+            Some("client") => once(
                 &mut client,
                 attr,
                 parse_client,
                 "an item takes one `#[client(...)]`: remove this one",
-            );
-            continue;
-        }
-
-        if attr.path().is_ident("auth") {
-            once(
+            ),
+            Some("auth") => once(
                 &mut auth,
                 attr,
                 parse_auth,
                 "an item takes one `#[auth(...)]`: remove this one",
-            );
-            continue;
+            ),
+            _ => lines.push(doc_line(attr)?),
         }
-
-        let line = match &attr.meta {
-            Meta::NameValue(meta) if meta.path.is_ident("doc") => match &meta.value {
-                Expr::Lit(expr) => match &expr.lit {
-                    Lit::Str(line) => Some(line.value()),
-                    _ => None,
-                },
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some(line) = line else {
-            return Err(Error::new_spanned(
-                attr,
-                "an attribute is not supported here: only `///` comments are kept, `#[auth(...)]` on a group or a route, `#[error(...)]` and `#[header(...)]` on the api, a group or a route, `#[body(...)]` on a route, `#[cache(...)]` on a `GET` route, and `#[openapi(none)]`, `#[server(none)]` and `#[client(none)]` on the api",
-            ));
-        };
-
-        lines.push(line);
     }
 
-    let headers = match header_errors.finish() {
-        Ok(()) => Headers::new(headers),
-        Err(error) => Err(error),
-    };
+    let headers = header_errors.finish().and_then(|()| Headers::new(headers));
 
     Ok(Attrs {
         docs: Docs(lines),
@@ -980,6 +886,22 @@ fn parse_attrs(input: ParseStream) -> Result<Attrs> {
         body,
         cache,
     })
+}
+
+/// The line of a `///` comment, or the refusal of any other attribute, which stops the reading.
+fn doc_line(attr: Attribute) -> Result<String> {
+    if let Meta::NameValue(meta) = &attr.meta
+        && meta.path.is_ident("doc")
+        && let Expr::Lit(expr) = &meta.value
+        && let Lit::Str(line) = &expr.lit
+    {
+        return Ok(line.value());
+    }
+
+    Err(Error::new_spanned(
+        attr,
+        "an attribute is not supported here: only `///` comments are kept, `#[auth(...)]` on a group or a route, `#[error(...)]` and `#[header(...)]` on the api, a group or a route, `#[body(...)]` on a route, `#[cache(...)]` on a `GET` route, and `#[openapi(none)]`, `#[server(none)]` and `#[client(none)]` on the api",
+    ))
 }
 
 /// What a `#[cache(fresh = 30s, stale = 5min, capacity = 1000)]` says: durations of an integer and a unit, `ms`, `s`,
@@ -1107,17 +1029,19 @@ fn once<T>(
     });
 }
 
+/// The parentheses of `attr`, `#[name(...)]`, or `message` spanned on the attribute when it has none.
+fn list_of(attr: &Attribute, message: String) -> Result<&MetaList> {
+    attr.meta
+        .require_list()
+        .map_err(|_| Error::new_spanned(attr, message))
+}
+
 /// What a `#[body(...)]` says: a field the route fixes in its body, `#[body("stream" = true)]`, its value a bool, a
 /// number or a string.
 fn parse_body(attr: &Attribute) -> Result<BodyField> {
     const WRITE: &str = "write `#[body(\"stream\" = true)]`, the field's name then its value";
 
-    let Meta::List(list) = &attr.meta else {
-        return Err(Error::new_spanned(
-            attr,
-            format!("`#[body]` names a field: {WRITE}"),
-        ));
-    };
+    let list = list_of(attr, format!("`#[body]` names a field: {WRITE}"))?;
     let refused = || {
         Error::new_spanned(
             &list.tokens,
@@ -1199,12 +1123,7 @@ fn field_value(lit: &Lit, negative: bool) -> Result<FieldValue> {
 fn parse_header(attr: &Attribute) -> Result<HeaderAttr> {
     const WRITE: &str = "write `#[header(\"X-GitHub-Api-Version\" = \"2022-11-28\")]`, with a string or a constant's name for the value, `#[header(\"Name\" = none)]` to leave a header, or `#[header(none)]` to leave them all";
 
-    let Meta::List(list) = &attr.meta else {
-        return Err(Error::new_spanned(
-            attr,
-            format!("`#[header]` names a header: {WRITE}"),
-        ));
-    };
+    let list = list_of(attr, format!("`#[header]` names a header: {WRITE}"))?;
     let refused = || {
         Error::new_spanned(
             &list.tokens,
@@ -1262,20 +1181,17 @@ fn parse_error(attr: &Attribute) -> Result<Type> {
     const WRITE: &str =
         "write `#[error(GitHubError)]`, the type the body of an error answer reads as";
 
-    let Meta::List(list) = &attr.meta else {
-        return Err(Error::new_spanned(
-            attr,
-            format!("`#[error]` names the type of the errors: {WRITE}"),
-        ));
-    };
-
+    let list = list_of(
+        attr,
+        format!("`#[error]` names the type of the errors: {WRITE}"),
+    )?;
     let refused = || {
         Error::new_spanned(
             &list.tokens,
             format!("`#[error(...)]` takes a type: {WRITE}"),
         )
     };
-    let ty: Type = syn::parse2(list.tokens.clone()).map_err(|_| refused())?;
+    let ty: Type = list.parse_args().map_err(|_| refused())?;
 
     // A type a struct holds, by its path: not `_`, `impl Trait`, `dyn Trait` nor `!`, which no body reads as.
     match &ty {
@@ -1309,13 +1225,8 @@ fn parse_client(attr: &Attribute) -> Result<()> {
 
 /// Checks that `attr`, `#[name(...)]`, says `none`, the one word it takes.
 fn parse_none(attr: &Attribute, name: &str, says: &str, write: &str) -> Result<()> {
-    let Meta::List(list) = &attr.meta else {
-        return Err(Error::new_spanned(
-            attr,
-            format!("`#[{name}]` {says}: {write}"),
-        ));
-    };
-    let word: Ident = syn::parse2(list.tokens.clone()).map_err(|_| {
+    let list = list_of(attr, format!("`#[{name}]` {says}: {write}"))?;
+    let word: Ident = list.parse_args().map_err(|_| {
         Error::new_spanned(
             &list.tokens,
             format!("`#[{name}(...)]` takes `none`: {write}"),
@@ -1337,12 +1248,7 @@ const WRITE_AUTH: &str = "write `#[auth(Bearer)]`, `#[auth(Bearer | Key)]`, `#[a
 
 /// What an `#[auth(...)]` says: `none`, or schemes, `A | B`, then its options, `optional` or `scopes("...")`.
 fn parse_auth(attr: &Attribute) -> Result<Auth> {
-    let Meta::List(list) = &attr.meta else {
-        return Err(Error::new_spanned(
-            attr,
-            format!("`#[auth]` takes a scheme: {WRITE_AUTH}"),
-        ));
-    };
+    let list = list_of(attr, format!("`#[auth]` takes a scheme: {WRITE_AUTH}"))?;
 
     list.parse_args_with(|input: ParseStream| {
         let first = parse_scheme_path(input)?;
@@ -1517,6 +1423,12 @@ mod tests {
         syn::parse2::<Contract>(tokens).map(|contract| contract.0)
     }
 
+    /// Asserts that the first of the messages `all` says `expected`.
+    #[track_caller]
+    fn assert_says(all: &[String], expected: &str) {
+        assert!(all[0].contains(expected), "{expected:?} in {all:?}");
+    }
+
     fn messages(tokens: proc_macro2::TokenStream) -> Vec<String> {
         parse(tokens)
             .expect_err("the contract is wrong")
@@ -1678,13 +1590,13 @@ mod tests {
             pub api Api = "/api";
             pub group G { POST "/x" => f(a: A, b: B); }
         });
-        assert!(two[0].contains("one body"), "{two:?}");
+        assert_says(&two, "one body");
 
         let get = messages(quote! {
             pub api Api = "/api";
             pub group G { GET "/x" => f(a: A); }
         });
-        assert!(get[0].contains("GET takes no body"), "{get:?}");
+        assert_says(&get, "GET takes no body");
     }
 
     #[test]
@@ -1800,19 +1712,13 @@ mod tests {
             pub api Api = "/api";
             pub group G { GET "/a?page={page}" => a(page: u32, query filter: Filter); }
         });
-        assert!(
-            with_string[0].contains("the route's string has a query too"),
-            "{with_string:?}"
-        );
+        assert_says(&with_string, "the route's string has a query too");
 
         let two = messages(quote! {
             pub api Api = "/api";
             pub group G { GET "/a" => a(query filter: Filter, query more: More); }
         });
-        assert!(
-            two[0].contains("one query struct, and `filter` is already it"),
-            "{two:?}"
-        );
+        assert_says(&two, "one query struct, and `filter` is already it");
 
         for ty in [
             quote! { Option<Filter> },
@@ -1984,22 +1890,19 @@ mod tests {
             pub api Api = "/api";
             pub group G { GET "/a" => a(header(X) page: u32); }
         });
-        assert!(ident[0].contains("named by a string"), "{ident:?}");
+        assert_says(&ident, "named by a string");
 
         let more = messages(quote! {
             pub api Api = "/api";
             pub group G { GET "/a" => a(header("X", "Y") page: u32); }
         });
-        assert!(more[0].contains("takes its name alone"), "{more:?}");
+        assert_says(&more, "takes its name alone");
 
         let nameless = messages(quote! {
             pub api Api = "/api";
             pub group G { GET "/a" => a(header("X"): u32); }
         });
-        assert!(
-            nameless[0].contains("followed by the argument's name"),
-            "{nameless:?}"
-        );
+        assert_says(&nameless, "followed by the argument's name");
     }
 
     #[test]
@@ -2023,7 +1926,7 @@ mod tests {
             pub group B { GET "/notes/{note}" => other(note: i64); }
         });
 
-        assert!(all[0].contains("already the route `A::get`"), "{all:?}");
+        assert_says(&all, "already the route `A::get`");
     }
 
     #[test]
@@ -2033,16 +1936,16 @@ mod tests {
             pub group A { GET "/a" => f(); GET "/b" => f(); }
         });
 
-        assert!(all[0].contains("`f` already"), "{all:?}");
+        assert_says(&all, "`f` already");
     }
 
     #[test]
     fn a_contract_needs_exactly_one_api() {
         let none = messages(quote! { pub group G { GET "/a" => f(); } });
-        assert!(none[0].contains("names its api"), "{none:?}");
+        assert_says(&none, "names its api");
 
         let two = messages(quote! { pub api A = "/a"; pub api B = "/b"; });
-        assert!(two[0].contains("has one api"), "{two:?}");
+        assert_says(&two, "has one api");
     }
 
     #[test]
@@ -2088,14 +1991,14 @@ mod tests {
             pub api Api = "/api";
             pub group G { GET "/x" => f() -> #unit; }
         });
-        assert!(all[0].contains("no `->`"), "{all:?}");
+        assert_says(&all, "no `->`");
 
         let vec = group(quote! { Vec<i64> });
         let all = messages(quote! {
             pub api Api = "/api";
             pub group G { GET "/x/{ids}" => f(ids: #vec); }
         });
-        assert!(all[0].contains("read from text"), "{all:?}");
+        assert_says(&all, "read from text");
     }
 
     #[test]
@@ -2109,7 +2012,7 @@ mod tests {
             pub group H { }
         });
         assert_eq!(all.len(), 2, "{all:?}");
-        assert!(all[0].contains("no argument named `x`"), "{all:?}");
+        assert_says(&all, "no argument named `x`");
         assert!(all[1].contains("only `///` comments"), "{all:?}");
 
         let missing = messages(quote! {
@@ -2129,7 +2032,7 @@ mod tests {
         });
 
         assert_eq!(all.len(), 2, "{all:?}");
-        assert!(all[0].contains("the prefix"), "{all:?}");
+        assert_says(&all, "the prefix");
         assert!(all[1].contains("`f` already"), "{all:?}");
     }
 
@@ -2139,14 +2042,14 @@ mod tests {
             pub api Api = "/api";
             pub group G { GET "/a" => get(); GET "/b" => r#get(); }
         });
-        assert!(functions[0].contains("`r#get` already"), "{functions:?}");
+        assert_says(&functions, "`r#get` already");
 
         let groups = messages(quote! {
             pub api Api = "/api";
             pub group Notes { }
             pub group r#Notes { }
         });
-        assert!(groups[0].contains("already defined"), "{groups:?}");
+        assert_says(&groups, "already defined");
     }
 
     #[test]
@@ -2156,7 +2059,7 @@ mod tests {
             pub group Notes { }
         });
 
-        assert!(all[0].contains("is the name of the api"), "{all:?}");
+        assert_says(&all, "is the name of the api");
     }
 
     #[test]
@@ -2220,38 +2123,33 @@ mod tests {
                 pub api Api = "/api";
                 pub group G { GET "/x" => f() -> #name; }
             });
-            assert!(
-                bare[0].contains(&format!(
-                    "`{wrapper}` wraps the type of each item: write `{wrapper}<Note>`"
-                )),
-                "{bare:?}"
+            assert_says(
+                &bare,
+                &format!("`{wrapper}` wraps the type of each item: write `{wrapper}<Note>`"),
             );
 
             let two = messages(quote! {
                 pub api Api = "/api";
                 pub group G { GET "/x" => f() -> #name<Note, Job>; }
             });
-            assert!(
-                two[0].contains(&format!("`{wrapper}` wraps one type, each item")),
-                "{two:?}"
-            );
+            assert_says(&two, &format!("`{wrapper}` wraps one type, each item"));
 
             let body = messages(quote! {
                 pub api Api = "/api";
                 pub group G { POST "/x" => f(notes: #name<Note>); }
             });
-            assert!(
-                body[0].contains(&format!(
+            assert_says(
+                &body,
+                &format!(
                     "`{wrapper}` is a stream a route answers, and a route does not read a stream as its body"
-                )),
-                "{body:?}"
+                ),
             );
 
             let path = messages(quote! {
                 pub api Api = "/api";
                 pub group G { GET "/x/{id}" => f(id: #name<i64>); }
             });
-            assert!(path[0].contains("is read from text"), "{path:?}");
+            assert_says(&path, "is read from text");
         }
     }
 
@@ -2261,9 +2159,9 @@ mod tests {
             pub api Api = "/api";
             pub group G { POST "/x" => f(login: Form); }
         });
-        assert!(
-            bare[0].contains("`Form` wraps the type of the form: write `Form<Note>`"),
-            "{bare:?}"
+        assert_says(
+            &bare,
+            "`Form` wraps the type of the form: write `Form<Note>`",
         );
 
         let api = parse(quote! {
@@ -2292,19 +2190,16 @@ mod tests {
             pub api Api = "/api";
             pub group G { POST "/x" => f() -> Accepted; }
         });
-        assert!(
-            bare[0].contains("`Accepted` wraps the type of the body: write `Accepted<Note>`"),
-            "{bare:?}"
+        assert_says(
+            &bare,
+            "`Accepted` wraps the type of the body: write `Accepted<Note>`",
         );
 
         let two = messages(quote! {
             pub api Api = "/api";
             pub group G { POST "/x" => f() -> Accepted<Job, Note>; }
         });
-        assert!(
-            two[0].contains("`Accepted` wraps one type, the body"),
-            "{two:?}"
-        );
+        assert_says(&two, "`Accepted` wraps one type, the body");
     }
 
     #[test]
@@ -2322,7 +2217,7 @@ mod tests {
                 pub api Api = "/api";
                 pub group G { HEAD "/x" => f() -> #result; }
             });
-            assert!(all[0].contains("a HEAD answer has no body"), "{all:?}");
+            assert_says(&all, "a HEAD answer has no body");
         }
     }
 
@@ -2595,7 +2490,7 @@ mod tests {
         });
 
         assert_eq!(all.len(), 4, "{all:?}");
-        assert!(all[0].contains("`#[auth]` takes a scheme"), "{all:?}");
+        assert_says(&all, "`#[auth]` takes a scheme");
         assert!(all[1].contains("`x` is not an option"), "{all:?}");
         assert!(all[2].contains("no argument named `x`"), "{all:?}");
         assert!(all[3].contains("no argument named `y`"), "{all:?}");
@@ -2607,17 +2502,14 @@ mod tests {
             #[auth(Bearer)]
             pub api Api = "/api";
         });
-        assert!(api[0].contains("an api takes no `#[auth(...)]`"), "{api:?}");
+        assert_says(&api, "an api takes no `#[auth(...)]`");
 
         let scheme = messages(quote! {
             pub api Api = "/api";
             #[auth(Bearer)]
             pub scheme Key = header "X-Api-Key";
         });
-        assert!(
-            scheme[0].contains("a scheme takes no `#[auth(...)]`"),
-            "{scheme:?}"
-        );
+        assert_says(&scheme, "a scheme takes no `#[auth(...)]`");
 
         // Gathered, so that the mistakes after it are reported in the same build.
         let twice = messages(quote! {
@@ -2631,7 +2523,7 @@ mod tests {
             }
         });
         assert_eq!(twice.len(), 4, "{twice:?}");
-        assert!(twice[0].contains("one `#[auth(...)]`"), "{twice:?}");
+        assert_says(&twice, "one `#[auth(...)]`");
         assert!(twice[1].contains("`x` is not an option"), "{twice:?}");
         assert!(twice[2].contains("one `#[auth(...)]`"), "{twice:?}");
         assert!(twice[3].contains("no argument named `x`"), "{twice:?}");
@@ -2651,9 +2543,9 @@ mod tests {
         });
 
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(
-            errors[0].contains("the operation id `note_tags_list` of the route `list` of `NoteTags` is already the one of the route `tags_list` of `Note`"),
-            "{errors:?}"
+        assert_says(
+            &errors,
+            "the operation id `note_tags_list` of the route `list` of `NoteTags` is already the one of the route `tags_list` of `Note`",
         );
     }
 
@@ -2687,7 +2579,7 @@ mod tests {
             });
 
             assert_eq!(errors.len(), 1, "{attr}: {errors:?}");
-            assert!(errors[0].contains("write `#[openapi(none)]`"), "{errors:?}");
+            assert_says(&errors, "write `#[openapi(none)]`");
         }
 
         let twice = messages(quote! {
@@ -2695,7 +2587,7 @@ mod tests {
             #[openapi(none)]
             pub api Api = "/api";
         });
-        assert!(twice[0].contains("one `#[openapi(...)]`"), "{twice:?}");
+        assert_says(&twice, "one `#[openapi(...)]`");
 
         // Gathered, so that the mistakes after it are reported in the same build.
         let elsewhere = messages(quote! {
@@ -2709,10 +2601,7 @@ mod tests {
             }
         });
         assert_eq!(elsewhere.len(), 4, "{elsewhere:?}");
-        assert!(
-            elsewhere[0].contains("a scheme takes no `#[openapi(...)]`"),
-            "{elsewhere:?}"
-        );
+        assert_says(&elsewhere, "a scheme takes no `#[openapi(...)]`");
         assert!(
             elsewhere[1].contains("a group takes no `#[openapi(...)]`"),
             "{elsewhere:?}"
@@ -2812,7 +2701,7 @@ mod tests {
             });
 
             assert_eq!(errors.len(), 1, "{attr}: {errors:?}");
-            assert!(errors[0].contains(write), "{errors:?}");
+            assert_says(&errors, write);
         }
 
         let twice = messages(quote! {
@@ -2820,7 +2709,7 @@ mod tests {
             #[client(none)]
             pub api Api = "/api";
         });
-        assert!(twice[0].contains("one `#[client(...)]`"), "{twice:?}");
+        assert_says(&twice, "one `#[client(...)]`");
 
         let neither = messages(quote! {
             #[client(none)]
@@ -2828,10 +2717,7 @@ mod tests {
             pub api Api = "/api";
         });
         assert_eq!(neither.len(), 1, "{neither:?}");
-        assert!(
-            neither[0].contains("remove `#[client(none)]`, or `#[server(none)]`"),
-            "{neither:?}"
-        );
+        assert_says(&neither, "remove `#[client(none)]`, or `#[server(none)]`");
 
         // A mistake in one leaves its side in: no second error for a contract with no side.
         let mistaken = messages(quote! {
@@ -2853,7 +2739,7 @@ mod tests {
 
             // One message, whatever the `#[openapi(...)]` says: the document is left out already.
             assert_eq!(errors.len(), 1, "{attr}: {errors:?}");
-            assert!(errors[0].contains("remove `#[openapi(...)]`"), "{errors:?}");
+            assert_says(&errors, "remove `#[openapi(...)]`");
         }
 
         parse(quote! {
@@ -2916,10 +2802,7 @@ mod tests {
         };
 
         let served = messages(contract(quote! {}));
-        assert!(
-            served[0].contains("with `{y}` written for `{x}`"),
-            "{served:?}"
-        );
+        assert_says(&served, "with `{y}` written for `{x}`");
         parse(contract(quote! { #[server(none)] })).expect("a router of no one");
     }
 
@@ -2938,10 +2821,7 @@ mod tests {
         });
 
         assert_eq!(elsewhere.len(), 5, "{elsewhere:?}");
-        assert!(
-            elsewhere[0].contains("a scheme takes no `#[server(...)]`"),
-            "{elsewhere:?}"
-        );
+        assert_says(&elsewhere, "a scheme takes no `#[server(...)]`");
         assert!(
             elsewhere[1].contains("a group takes no `#[client(...)]`"),
             "{elsewhere:?}"
@@ -3118,11 +2998,8 @@ mod tests {
             #[auth(Key)]
             pub group G { GET "/a" => a(); }
         });
-        assert!(
-            all[0].contains("the scheme `Key` is less visible than the group `G`"),
-            "{all:?}"
-        );
-        assert!(all[0].contains("write `pub scheme Key`"), "{all:?}");
+        assert_says(&all, "the scheme `Key` is less visible than the group `G`");
+        assert_says(&all, "write `pub scheme Key`");
 
         let private = parse(quote! {
             api Api = "/api";
