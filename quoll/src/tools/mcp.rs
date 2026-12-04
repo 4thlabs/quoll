@@ -10,13 +10,15 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::{MatchedPath, OriginalUri};
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, HOST, ORIGIN, WWW_AUTHENTICATE};
+use futures_util::StreamExt;
+use http::header::{CACHE_CONTROL, ORIGIN, WWW_AUTHENTICATE};
 use http::request::Parts;
-use http::{HeaderValue, Method, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     InitializeResult, ListToolsResult, MetaObject, PaginatedRequestParams,
@@ -32,6 +34,7 @@ use super::call::{self, Caller, Progress};
 use super::catalog::{Catalog, Scheme, Tool};
 use super::output::unknown_tool;
 use super::{Error, ErrorKind, Limits, Tools};
+use crate::__private::auth;
 use crate::server::InvalidOrigin;
 use crate::server::Origins;
 
@@ -75,7 +78,10 @@ impl Tools {
     ///   `Origin` and the `Sec-Fetch-Site` of the MCP request, a query scheme's key from its URL, and its extensions:
     ///   the route reads the `RequestId` of `server::request_id`, and is bounded by the deadline of
     ///   `server::timeout`, past which it answers its 503 as an error of the tool.
+    /// - The paths axum matched for the MCP request are left out, so that a layer of the api sees the route's own.
     /// - A stream tool sends a progress notification per item, when the call asks for them.
+    /// - `initialize` gives the api's doc, the document's `info.description`, as the endpoint's `instructions`, which a
+    ///   client gives its model.
     /// - It is stateless: it keeps nothing per client.
     /// - It checks no `Host`, as the api's own routes do not, and no `Origin` unless
     ///   [`allowed_origins`](Self::allowed_origins) lists them.
@@ -115,7 +121,8 @@ impl Tools {
     ///
     /// # Errors
     ///
-    /// An [`Error`] of [`ErrorKind::InvalidPath`] for a `path` that does not start with `/` or that has a parameter,
+    /// An [`Error`] of [`ErrorKind::InvalidPath`] for a `path` that does not start with `/`, that has a parameter, or
+    /// that holds a character a request's path does not name as it is, a space, a `?`, a `#`, a `%` or a `"`,
     /// and of [`ErrorKind::NoIssuer`] for an `openid` scheme of an exposed route whose URL does not end in
     /// `/.well-known/openid-configuration`, from which no issuer is read.
     pub fn mcp(self, path: &str) -> Result<Router, Error> {
@@ -183,8 +190,13 @@ impl Tools {
 fn check_path(path: &str) -> Result<(), Error> {
     let parameter =
         path.contains(['{', '}', '*']) || path.split('/').any(|segment| segment.starts_with(':'));
+    // The characters of a path that a request names as they are, RFC 3986's `pchar` but `%` and `/`: a query, a
+    // fragment or a space would never match, and a `"` would break the challenge that names the path.
+    let plain = path
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/".contains(&byte));
 
-    if path.starts_with('/') && !parameter {
+    if path.starts_with('/') && !parameter && plain {
         return Ok(());
     }
 
@@ -345,10 +357,7 @@ impl SignIn {
 /// The URL of the server `request` is sent to, `https://` and its host, or `http://` for a loopback host: never from
 /// `X-Forwarded-Host` nor `X-Forwarded-Proto`, which anyone may send.
 fn base_url(request: &Parts) -> Option<String> {
-    let host = match request.headers.get(HOST) {
-        Some(host) => host.to_str().ok()?.parse::<http::uri::Authority>().ok()?,
-        None => request.uri.authority()?.clone(),
-    };
+    let host = auth::authority(request)?;
     let scheme = if is_loopback(host.host()) {
         "http"
     } else {
@@ -404,12 +413,9 @@ async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> R
     }
 
     let (parts, body) = request.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, REQUEST_LIMIT).await else {
-        return crate::Error::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "an MCP request holds 4 MiB at most",
-        )
-        .into_response();
+    let body = match whole_body(body).await {
+        Ok(body) => body,
+        Err(refused) => return refused.into_response(),
     };
 
     if let Some(tool) = gate.uncredited_call(&parts, &body) {
@@ -431,41 +437,34 @@ impl Gate {
     /// route's schemes.
     fn uncredited_call(&self, request: &Parts, body: &[u8]) -> Option<&Arc<Tool>> {
         let message: Value = serde_json::from_slice(body).ok()?;
-        let messages = match &message {
-            Value::Array(messages) => messages.iter().collect(),
-            message => vec![message],
-        };
 
-        messages
-            .into_iter()
-            .filter(|message| message["method"] == "tools/call")
-            .filter_map(|message| self.protected.get(message["params"]["name"].as_str()?))
-            .find(|tool| !self.carries_credential(request, tool))
+        // A request of JSON-RPC, which rmcp answers: no batch, which it refuses, and no notification, which does
+        // nothing.
+        if message.get("id").is_none() || message["method"] != "tools/call" {
+            return None;
+        }
+
+        let tool = self.protected.get(message["params"]["name"].as_str()?)?;
+
+        (!self.carries_credential(request, tool)).then_some(tool)
     }
 
-    /// Whether `request` carries a credential of a scheme `tool`'s route takes, whether it is valid or not: the route
-    /// checks it.
+    /// Whether `request` carries a credential of a scheme `tool`'s route takes, valid or not, as the route's scheme
+    /// reads it: the route checks it, and a credential it reads as none is none here too.
     fn carries_credential(&self, request: &Parts, tool: &Tool) -> bool {
-        scheme_names(tool).any(|name| match self.catalog.schemes.get(name) {
-            Some(Scheme::Http | Scheme::OpenId(_)) => request.headers.contains_key(AUTHORIZATION),
-            Some(Scheme::Header(header)) => request.headers.contains_key(header),
-            Some(Scheme::Cookie(cookie)) => request
-                .headers
-                .get_all(COOKIE)
-                .iter()
-                .filter_map(|value| value.to_str().ok())
-                .flat_map(|value| value.split(';'))
-                .any(|pair| {
-                    pair.trim()
-                        .split_once('=')
-                        .is_some_and(|(key, _)| key == cookie)
-                }),
-            Some(Scheme::Query(key)) => request.uri.query().is_some_and(|query| {
-                query
-                    .split('&')
-                    .any(|pair| pair.split('=').next() == Some(key.as_str()))
-            }),
-            None => false,
+        scheme_names(tool).any(|name| {
+            let read = match self.catalog.schemes.get(name) {
+                Some(Scheme::Http(scheme)) => crate::auth::authorization(request, scheme)
+                    .map(|credentials| credentials.map(|_| String::new())),
+                Some(Scheme::OpenId(_)) => auth::openid(request),
+                Some(Scheme::Header(header)) => auth::header(request, header.as_str()),
+                Some(Scheme::Cookie(cookie)) => auth::cookie(request, cookie),
+                Some(Scheme::Query(key)) => auth::query(request, key),
+                None => Ok(None),
+            };
+
+            // A credential the scheme refuses, given twice or not well formed, is the route's to answer.
+            !matches!(read, Ok(None))
         })
     }
 }
@@ -493,13 +492,19 @@ fn definition(catalog: &Catalog, tool: &Tool, limits: Limits) -> McpTool {
         unreachable!("a tool's input schema is an object");
     };
     let method = &tool.method;
-    let annotations = ToolAnnotations::new()
-        .read_only(matches!(*method, Method::GET | Method::HEAD))
-        .destructive(*method == Method::DELETE)
+    let read_only = matches!(*method, Method::GET | Method::HEAD);
+    let mut annotations = ToolAnnotations::new()
+        .read_only(read_only)
         .idempotent(matches!(
             *method,
             Method::GET | Method::HEAD | Method::PUT | Method::DELETE
         ));
+
+    // MCP reads a tool with no `destructiveHint` as destructive: a `PUT`, a `PATCH` or a `POST` may overwrite or
+    // remove, which the method does not say, so they keep that default, and a `DELETE` says it.
+    if read_only || *method == Method::DELETE {
+        annotations = annotations.destructive(*method == Method::DELETE);
+    }
     let definition = McpTool::new(tool.name.clone(), tool.full_description(), Arc::new(schema))
         .annotate(annotations);
     let schemes = security_schemes(catalog, tool);
@@ -569,9 +574,10 @@ impl ServerHandler for Bridge {
             return Err(ErrorData::invalid_params(unknown_tool(&request.name), None));
         };
         let parts = context.extensions.get::<Parts>();
-        let caller = parts
-            .map(|parts| Caller::of_request(&shared.catalog, parts))
-            .unwrap_or_default();
+        let caller = match parts {
+            Some(parts) => caller(&shared.catalog, parts),
+            None => Caller::of_headers(&shared.catalog, &HeaderMap::new()),
+        };
         let mut progress = McpProgress {
             peer: context.peer.clone(),
             token: context.meta.get_progress_token(),
@@ -615,6 +621,49 @@ impl ServerHandler for Bridge {
     }
 }
 
+/// What a call passes on of `request`, the MCP request: its credentials, the keys of the query schemes as their scheme
+/// reads them, and its extensions, but the paths axum matched for it, which would be joined to the route's.
+fn caller(catalog: &Catalog, request: &Parts) -> Caller {
+    let query = catalog
+        .schemes
+        .values()
+        .filter_map(|scheme| match scheme {
+            Scheme::Query(key) => Some(key),
+            _ => None,
+        })
+        .filter_map(|key| Some((key.clone(), auth::query(request, key).ok()??)))
+        .collect();
+    let mut extensions = request.extensions.clone();
+
+    extensions.remove::<MatchedPath>();
+    extensions.remove::<OriginalUri>();
+    Caller::new(catalog, &request.headers, query, extensions)
+}
+
+/// The bytes of `body`, an MCP request's: a 413 past [`REQUEST_LIMIT`], and a 400 when it cannot be read, as when its
+/// client goes away.
+async fn whole_body(body: Body) -> Result<Vec<u8>, crate::Error> {
+    let mut chunks = body.into_data_stream();
+    let mut read = Vec::new();
+
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|error| {
+            crate::Error::bad_request(format!("the MCP request could not be read: {error}"))
+        })?;
+
+        if read.len() + chunk.len() > REQUEST_LIMIT {
+            return Err(crate::Error::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "an MCP request holds 4 MiB at most",
+            ));
+        }
+
+        read.extend_from_slice(&chunk);
+    }
+
+    Ok(read)
+}
+
 /// The progress notifications of a stream tool's call, when the call asks for them with a token.
 struct McpProgress {
     peer: Peer<RoleServer>,
@@ -641,14 +690,29 @@ impl Progress for McpProgress {
 
 #[cfg(test)]
 mod tests {
+    use http::header::HOST;
+
     use super::*;
 
     #[test]
     fn a_path_is_checked_before_axum_reads_it() {
         assert_eq!(check_path("/mcp"), Ok(()));
         assert_eq!(check_path("/api/mcp/"), Ok(()));
+        assert_eq!(check_path("/v1/mcp-tools_2.0"), Ok(()));
 
-        for path in ["", "mcp", "/{tenant}/mcp", "/mcp/*rest", "/:tenant/mcp"] {
+        for path in [
+            "",
+            "mcp",
+            "/{tenant}/mcp",
+            "/mcp/*rest",
+            "/:tenant/mcp",
+            "/mcp?v=1",
+            "/mcp#x",
+            "/my mcp",
+            "/m\"cp",
+            "/m%20cp",
+            "/mcp/é",
+        ] {
             let error = check_path(path).unwrap_err();
 
             assert_eq!(error.kind(), ErrorKind::InvalidPath, "{path}");

@@ -75,7 +75,9 @@ impl Output {
     }
 
     /// The status the route answered, which a stream that fails after its 200 replaces with its problem's; `None`
-    /// when the model erred and no route was called: an unknown tool, or arguments that are not an object.
+    /// when the model erred and no route was called: an unknown tool, arguments that are not an object, a missing
+    /// path argument or body, a header argument that is not a header's value, a window that is not a number, a body
+    /// that is not a form's fields, or a joined value that holds its separator.
     ///
     /// An app tells with it a token that expired, a 401, from a mistake of the model's.
     pub fn status(&self) -> Option<StatusCode> {

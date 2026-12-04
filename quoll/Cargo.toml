@@ -49,7 +49,15 @@ client = [
     "dep:url",
 ]
 # `tools::Tools::mcp`: the tools of a contract served as MCP, over streamable HTTP, on the server's own router.
-mcp = ["server", "dep:rmcp"]
+mcp = [
+    "server",
+    "dep:rmcp",
+    # The paths axum matched for the MCP request, which a tool's request leaves out.
+    "axum/matched-path",
+    "axum/original-uri",
+    # A call that its client cancels.
+    "tokio/macros",
+]
 
 [dependencies]
 # The backoff of `client::retry`, out of every public signature.

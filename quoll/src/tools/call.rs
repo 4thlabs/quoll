@@ -11,7 +11,7 @@ use axum::response::Response;
 use futures_util::StreamExt;
 use http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN};
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::utf8_percent_encode;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 use tower_service::Service;
@@ -20,21 +20,17 @@ use super::Limits;
 use super::catalog::{Body as BodyKind, Catalog, Place, Scheme, Stream, Tool};
 use super::output::Output;
 use crate::__private::framing::{EventStream, Framing, JsonLineStream, Piece, TooLong};
+use crate::__private::join::write::each_text;
+use crate::__private::percent::SEGMENT;
+use crate::__private::server::Logged;
 use crate::server::RequestId;
 use crate::server::timeout::{Timeout, past_deadline};
-
-/// What percent-encoding leaves as it is in a path segment or a query value: the unreserved characters of RFC 3986.
-const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
 
 /// The headers passed on to every route, whatever its schemes: those the cookie scheme's origin check reads.
 const ORIGIN_HEADERS: [HeaderName; 3] = [HOST, ORIGIN, HeaderName::from_static("sec-fetch-site")];
 
 /// What a call passes on of its caller's request to the route's.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Caller {
     /// The headers of the document's schemes, and those the origin check reads.
     headers: HeaderMap,
@@ -45,8 +41,14 @@ pub(super) struct Caller {
 }
 
 impl Caller {
-    /// What `catalog`'s schemes read of `headers`, a caller's.
-    pub(super) fn of_headers(catalog: &Catalog, headers: &HeaderMap) -> Self {
+    /// What a call passes on: the headers of `headers` that `catalog`'s schemes and the origin check read, the pairs
+    /// of `query`, a query scheme's each, and `extensions`.
+    pub(super) fn new(
+        catalog: &Catalog,
+        headers: &HeaderMap,
+        query: Vec<(String, String)>,
+        extensions: Extensions,
+    ) -> Self {
         let mut passed = HeaderMap::new();
 
         for name in passed_headers(catalog) {
@@ -57,24 +59,14 @@ impl Caller {
 
         Self {
             headers: passed,
-            ..Self::default()
+            query,
+            extensions,
         }
     }
 
-    /// What `catalog`'s schemes read of `request`, a caller's, its query keys and its extensions included.
-    #[cfg(feature = "mcp")]
-    pub(super) fn of_request(catalog: &Catalog, request: &http::request::Parts) -> Self {
-        let query = request
-            .uri
-            .query()
-            .map(|query| query_credentials(catalog, query))
-            .unwrap_or_default();
-
-        Self {
-            query,
-            extensions: request.extensions.clone(),
-            ..Self::of_headers(catalog, &request.headers)
-        }
+    /// What `catalog`'s schemes read of `headers`, a caller's: a call of [`Tools::call`](super::Tools::call).
+    pub(super) fn of_headers(catalog: &Catalog, headers: &HeaderMap) -> Self {
+        Self::new(catalog, headers, Vec::new(), Extensions::new())
     }
 }
 
@@ -84,7 +76,7 @@ fn passed_headers(catalog: &Catalog) -> Vec<HeaderName> {
 
     for scheme in catalog.schemes.values() {
         let name = match scheme {
-            Scheme::Http | Scheme::OpenId(_) => http::header::AUTHORIZATION,
+            Scheme::Http(_) | Scheme::OpenId(_) => http::header::AUTHORIZATION,
             Scheme::Header(name) => name.clone(),
             Scheme::Cookie(_) => COOKIE,
             Scheme::Query(_) => continue,
@@ -96,29 +88,6 @@ fn passed_headers(catalog: &Catalog) -> Vec<HeaderName> {
     }
 
     names
-}
-
-/// The pairs of `query`, a caller's query, whose key is a query scheme's of `catalog`, decoded.
-#[cfg(feature = "mcp")]
-fn query_credentials(catalog: &Catalog, query: &str) -> Vec<(String, String)> {
-    let keys: Vec<&str> = catalog
-        .schemes
-        .values()
-        .filter_map(|scheme| match scheme {
-            Scheme::Query(key) => Some(key.as_str()),
-            _ => None,
-        })
-        .collect();
-
-    if keys.is_empty() {
-        return Vec::new();
-    }
-
-    serde_html_form::from_str::<Vec<(String, String)>>(query)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(key, _)| keys.contains(&key.as_str()))
-        .collect()
 }
 
 /// The object `arguments` holds: itself, or the object its JSON text holds, as OpenAI writes a call's arguments.
@@ -174,15 +143,17 @@ pub(super) async fn run(
         .map(|&Timeout(duration)| duration);
 
     let (Some(stream), Some((most, wait))) = (tool.stream, window) else {
-        return whole(router, request, deadline).await;
+        return match bounded(deadline, async { read(send(router, request).await).await }).await {
+            Ok(output) => output,
+            Err(deadline) => read(past_deadline(deadline)).await,
+        };
     };
 
+    // The window bounds the items alone: the route's head, its 401 or its 403, is the answer whatever the window.
+    let response = bounded(deadline, send(router, request))
+        .await
+        .unwrap_or_else(past_deadline);
     let until = Instant::now() + wait;
-    let Ok(response) =
-        tokio::time::timeout_at(until, bounded(deadline, send(router, request))).await
-    else {
-        return window_text(&[], false);
-    };
 
     let status = response.status();
     let content_type = response
@@ -294,13 +265,24 @@ fn request(
                 }
                 _ => query.push((wire, text(value))),
             },
-            Place::Joined(separator) => {
+            Place::Joined(join) => {
                 let items = match value {
-                    Value::Array(items) => items.iter().map(text).collect(),
-                    _ => vec![text(value)],
+                    Value::Array(items) => items.as_slice(),
+                    one => std::slice::from_ref(one),
                 };
+                let mut joined = String::new();
+                let written = each_text(join, items, |first, text| {
+                    if !first {
+                        joined.push(join.separator());
+                    }
 
-                query.push((wire, items.join(separator)));
+                    joined.push_str(text);
+                })
+                .map_err(|refused| refused.message(join, &format!("the argument `{key}`")))?;
+
+                if written {
+                    query.push((wire, joined));
+                }
             }
             Place::Fields => match value {
                 Value::Object(fields) => {
@@ -327,9 +309,15 @@ fn request(
         }
     }
 
-    let body = match (tool.body, arguments.get("body")) {
+    let body = match (
+        tool.body,
+        arguments.get("body").filter(|body| !body.is_null()),
+    ) {
         (Some(kind), Some(body)) => Some(written_body(kind, body)?),
-        _ => None,
+        (Some(_), None) => {
+            return Err("the argument `body` is missing: it is the route's body".to_owned());
+        }
+        (None, _) => None,
     };
     let uri = uri(&tool.path, &path_values, &query);
     let mut request = Request::new(match &body {
@@ -379,7 +367,7 @@ fn uri(template: &str, values: &[(&str, String)], query: &[(String, String)]) ->
             .unwrap_or_default();
 
         uri.push_str(&rest[..open]);
-        uri.extend(utf8_percent_encode(value, UNRESERVED));
+        uri.extend(utf8_percent_encode(value, SEGMENT));
         rest = &rest[open + close + 1..];
     }
 
@@ -387,9 +375,9 @@ fn uri(template: &str, values: &[(&str, String)], query: &[(String, String)]) ->
 
     for (index, (key, value)) in query.iter().enumerate() {
         uri.push(if index == 0 { '?' } else { '&' });
-        uri.extend(utf8_percent_encode(key, UNRESERVED));
+        uri.extend(utf8_percent_encode(key, SEGMENT));
         uri.push('=');
-        uri.extend(utf8_percent_encode(value, UNRESERVED));
+        uri.extend(utf8_percent_encode(value, SEGMENT));
     }
 
     uri
@@ -415,33 +403,31 @@ async fn send(mut router: Router, request: Request<Body>) -> Response {
     response
 }
 
-/// `answer`, or the 503 of a route past `deadline` when there is one and the answer comes later.
-async fn bounded(deadline: Option<Duration>, answer: impl Future<Output = Response>) -> Response {
+/// What `answer` gives, or the `deadline` it passed when there is one and `answer` comes later.
+async fn bounded<T>(
+    deadline: Option<Duration>,
+    answer: impl Future<Output = T>,
+) -> Result<T, Duration> {
     let Some(deadline) = deadline else {
-        return answer.await;
+        return Ok(answer.await);
     };
 
     tokio::time::timeout(deadline, answer)
         .await
-        .unwrap_or_else(|_| past_deadline(deadline))
+        .map_err(|_| deadline)
 }
 
-/// The answer of `request`, its body read whole, all under `deadline`.
-async fn whole(router: Router, request: Request<Body>, deadline: Option<Duration>) -> Output {
-    let answer = async move { read(send(router, request).await).await };
-    let Some(deadline) = deadline else {
-        return answer.await;
-    };
-
-    match tokio::time::timeout(deadline, answer).await {
-        Ok(output) => output,
-        Err(_) => read(past_deadline(deadline)).await,
-    }
-}
-
-/// The output of `response`, its body read whole.
+/// The output of `response`, its body read whole. A server error the crate has not logged is logged here, as
+/// `server::trace` would log it over HTTP: the MCP request it comes in answers 200.
 async fn read(response: Response) -> Output {
     let status = response.status();
+
+    if status.is_server_error() && response.extensions().get::<Logged>().is_none() {
+        tracing::error!(
+            status = status.as_u16(),
+            "a tool's route answered a server error"
+        );
+    }
     let bytes = match axum::body::to_bytes(response.into_body(), usize::MAX).await {
         Ok(bytes) => bytes,
         Err(error) => return Output::failed_after(status, format!("the answer was cut: {error}")),
@@ -484,7 +470,7 @@ async fn read_window(
                     progress.item(items.len(), most).await;
 
                     if items.len() >= most {
-                        return window_text(&items, false);
+                        return window_text(&items, ended);
                     }
                 }
                 Ok((Piece::Problem, problem)) => {
@@ -595,6 +581,21 @@ mod tests {
         assert_eq!(
             window(json!({ "max_seconds": -1 })),
             Err("`max_seconds` is not a number from 0".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_window_its_streams_last_line_fills_says_the_stream_ended() {
+        // The body's last line has no line break: it is read once the body ends, and fills the window.
+        let body = Body::from("{\"id\":1}\n{\"id\":2}");
+        let until = Instant::now() + Duration::from_secs(5);
+
+        let output = read_window(body, JsonLineStream::default(), 2, until, &mut NoProgress).await;
+        let window: Value = serde_json::from_str(output.text()).expect("a window's JSON");
+
+        assert_eq!(
+            window,
+            json!({ "items": [{ "id": 1 }, { "id": 2 }], "ended": true })
         );
     }
 

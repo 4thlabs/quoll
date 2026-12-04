@@ -141,6 +141,9 @@ naming it is the same error, with the reason.
   expose.
 - **Its arguments** are one JSON object. The path, query and header parameters keep their names, and each field of a
   query struct is an argument of its own. The body is the argument `body`.
+- **A name the tool's schema cannot hold** is written in its grammar, as the Messages API takes a key: each character
+  outside `A-Z`, `a-z`, `0-9`, `_`, `.` and `-` is `_`, and 64 characters at most. `filter[name]` is the argument
+  `filter_name_`, and the request still sends `filter[name]`.
 - **A name taken twice** gets the suffix of its place: `__path`, `__query` or `__header`. A query struct with a field
   `id`, on a route with a path parameter `id`, gives `id` and `id__query`. `body` and the window of a stream keep
   their names, and the other argument gets the suffix.
@@ -164,19 +167,25 @@ The OpenAI formats write `"strict": false`, as the schemas of a contract do not 
 
 - `text()` is the answer's body, the route's JSON or its problem;
 - `is_error()` is whether the call failed, an error status included;
-- `status()` is the route's status, or `None` when the model erred: an unknown tool, or arguments that are not an
-  object. Give the text back to the model either way: it says what to fix.
+- `status()` is the route's status, or `None` when the model erred and no route was called. That is an unknown tool,
+  arguments that are not an object, a missing path argument or body, a header argument that is not a header's value,
+  a window that is not a number, a body that is not a form's fields, or a joined value that holds its separator. Give
+  the text back to the model either way: it says what to fix.
 
 A tool that is not exposed answers word for word like one that does not exist, `Unknown tool: notes_remove`.
 
 `caller` holds the headers of the user the agent acts for. The route reads its credentials there, as it would from
 the user's own request:
 
-- the credentials of the document's schemes: `Authorization`, each header scheme's header, `Cookie`, and the key of a
-  query scheme;
+- the credentials of the document's schemes: `Authorization`, each header scheme's header and `Cookie`;
 - `Host`, `Origin` and `Sec-Fetch-Site`, so that a cookie route's origin check holds.
 
-No other header is passed on. A header argument of the route wins over the caller's header of its name.
+No other header is passed on. A header argument of the route wins over the caller's header of its name. A query
+scheme's key is no header: `call()` cannot pass it on, and only the MCP endpoint does, from its URL.
+
+The route's request carries none of the extensions of a request of the app's: no `RequestId`, and no deadline of
+`server::timeout`. A call made in a handler runs under that request's own timeout; one made elsewhere is bounded by
+what awaits it.
 
 The future that `call()` returns is `Send` and `'static`: it holds nothing it was given, so it can be spawned.
 
@@ -188,8 +197,12 @@ the window with two arguments, which its schema gives:
 - `max_items`, the most items to read, 20 by default;
 - `max_seconds`, how long to read, 5 by default.
 
-The answer is `{ "items": [...], "ended": false }`. `ended` is whether the stream reached its end. A stream that fails
-adds the `problem` it ended with, and is an error.
+The answer is `{ "items": [...], "ended": false }`. `ended` is whether the call saw the stream reach its end: a window
+that its last item fills before the end comes says `false`. A stream that fails adds the `problem` it ended with, and
+is an error.
+
+The window bounds the items alone. The route's own answer comes first: a 401 or a 403 is the call's answer, whatever
+the window's seconds.
 
 The app sets the ceiling of both, which the schema gives as their `maximum`. A larger argument is cut to it:
 
@@ -266,9 +279,17 @@ transport at `path`:
 - **The route sees the MCP request**: its credentials, as above, and a clone of each of its extensions, the
   `RequestId` included. The layers of the server run once, on the MCP request.
 - **The deadline holds**: a call that is not a stream is bounded by the server's `server::timeout`, and its 503 is an
-  error of the tool. A stream is bounded by its window.
+  error of the tool. The head of a stream is bounded by it too, and its items by the window.
+- **Paths**: the paths axum matched for the MCP request are left out, so that a layer of the api sees the route's
+  own, `/api/notes/{id}`.
+- **Instructions**: `initialize` gives the api's doc, the document's `info.description`, as the endpoint's
+  `instructions`, which a client gives its model. Write there what an agent should know of the api as a whole.
+- **Hints**: `GET` and `HEAD` are read only, `DELETE` destructive, and `GET`, `HEAD`, `PUT` and `DELETE` idempotent.
+  A `POST`, a `PUT` or a `PATCH` says nothing of what it destroys, which MCP reads as destructive, so that a client
+  asks before it overwrites.
 
-`.mcp` returns a `Result`. It refuses a path that does not start with `/`, and a path with a parameter.
+`.mcp` returns a `Result`. It refuses a path that does not start with `/`, a path with a parameter, and a path that
+holds a character a request does not name as it is: a space, a `?`, a `#`, a `%` or a `"`.
 
 Behind a reverse proxy, keep the `Host` and the path: the proxy forwards `https://notes.example.com/mcp` to the
 server's `/mcp`, with the client's `Host`. quoll reads no `X-Forwarded-*` header. A proxy that strips a prefix or
@@ -419,8 +440,8 @@ let tools = Tools::new(Api::openapi(), api)
 The origins are written as `server::cors` takes them, `https://host` or `https://host:port`, and the same error refuses
 a mistake at start-up: `https://claude.ai/` is not an origin. `https://*.example.com` lets in the subdomains of
 `example.com`, at any depth, but not `https://example.com` itself, which is listed on its own. A page of another
-origin also needs `server::cors` to list it, as its JSON request needs a preflight. The metadata of OAuth is read by
-any page.
+origin also needs `server::cors` to list it, as its JSON request needs a preflight. The Origin check does not apply to
+the metadata of OAuth, which a page reads only when `server::cors` lists it.
 
 A cookie route keeps its own origin check, whatever the list: a call that sends a cookie from another site is the
 route's 403.
