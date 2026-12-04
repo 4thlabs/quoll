@@ -316,6 +316,89 @@ async fn a_failing_keys_value_that_expires_during_a_load_tells_the_failure_as_it
     assert_eq!(long.told().len(), 2, "the retry's failure is no change");
 }
 
+// Case 4, with a retry that ends exactly at the expiry, where the load's end and the race's timer come in one poll:
+// the load's end tells the expiry.
+// Model: Age, rows 16 and 22, rule F.
+#[tokio::test(start_paused = true)]
+async fn a_failing_keys_value_that_expires_as_a_load_ends_tells_the_failure_then() {
+    let start = Instant::now();
+    let count = Arc::new(AtomicUsize::new(0));
+    let cache: Cache<u32> = Cache::builder()
+        .source(&count)
+        .expire_after(
+            Policy::fresh(10 * SECOND)
+                .stale(10 * SECOND)
+                .retry(2 * SECOND),
+        )
+        .build(move |count: Arc<AtomicUsize>, _| async move {
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(1),
+                1 => Err("down"),
+                _ => {
+                    tokio::time::sleep_until(start + 20 * SECOND).await;
+                    Err("down")
+                }
+            }
+        });
+
+    assert_eq!(cache.get().await.ok(), Some(1));
+
+    let mut follower = cache.changes();
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let into = Arc::clone(&told);
+
+    tokio::spawn(async move {
+        while let Some(item) = follower.next().await {
+            let item = item.map_err(|error| error.to_string());
+
+            into.lock().unwrap().push((start.elapsed(), item));
+        }
+    });
+    // The warm reload fails at 9 s, and its retry runs from 11 s to 20 s, the expiry.
+    sleep(30 * SECOND).await;
+    assert_eq!(
+        cache.get().await.map_err(|error| error.to_string()),
+        Err("down".to_owned()),
+        "what a read gets"
+    );
+    assert_eq!(
+        *told.lock().unwrap(),
+        [
+            (Duration::ZERO, Ok(1)),
+            (20 * SECOND, Err("down".to_owned()))
+        ]
+    );
+}
+
+// Case 4, with the first follower made during a reload that runs across the expiry: that load set no timer, as nobody
+// followed the key when it started, and its end tells the expiry.
+// Model: Age, rows 9, 16 and 22, rule F.
+#[tokio::test(start_paused = true)]
+async fn a_first_follower_made_during_a_load_is_told_an_expiry_during_it_at_its_end() {
+    let source = Arc::new(Source::default());
+    let cache = make(&source, CONTAINERS, 100);
+
+    source.set(Some("Y"));
+    cache.get(0).await.unwrap();
+
+    let loaded = Instant::now();
+
+    source.set(None);
+    source.slow(100 * SECOND);
+    // Fails at 100 s; its warm retry starts 2 s later and runs until 202 s, past the expiry at 180 s.
+    assert!(cache.refresh(0).await.is_err());
+    sleep(50 * SECOND).await;
+
+    let long = Logged::new(cache.changes(0), loaded);
+
+    sleep(55 * SECOND).await;
+    assert_eq!(source.loads(), 3, "the retry ran across the expiry");
+    assert_eq!(
+        long.told(),
+        [(150, "Ok(Y)".to_owned()), (202, "Err(down)".to_owned())]
+    );
+}
+
 // Case 5: nothing kept, the first load failed.
 // Model: rows 4, 9 and 17, rule F.
 #[tokio::test(start_paused = true)]
