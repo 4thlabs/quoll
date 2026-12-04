@@ -28,7 +28,7 @@ use crate::server::RequestId;
 use crate::server::timeout::{Timeout, past_deadline};
 
 /// What a call passes on of its caller's request to the route's, whatever the route: those the cookie scheme's origin
-/// check reads, beside `Host`.
+/// check reads, beside `Host`. On a route of a cookie scheme they are places the scheme reads, the caller's alone.
 const ORIGIN_HEADERS: [HeaderName; 2] = [ORIGIN, HeaderName::from_static("sec-fetch-site")];
 
 /// The caller of a tool: what its request holds, of which a call passes on what the route reads.
@@ -78,7 +78,8 @@ pub(super) struct Passed {
 }
 
 /// The places of a request that the schemes of `tool`'s route read, each once: `Authorization`, a header scheme's
-/// header, `Cookie`, and the query keys of its query schemes.
+/// header, `Cookie` with the `Origin` and `Sec-Fetch-Site` its origin check reads, and the query keys of its query
+/// schemes.
 #[derive(Debug, Default)]
 struct Places<'a> {
     /// The headers the schemes read.
@@ -93,10 +94,11 @@ impl<'a> Places<'a> {
         let mut places = Self::default();
 
         for (_, scheme) in &tool.schemes {
-            let name = match scheme {
-                Scheme::Http(_) | Scheme::OpenId(_) => AUTHORIZATION,
-                Scheme::Header(name) => name.clone(),
-                Scheme::Cookie(_) => COOKIE,
+            let names = match scheme {
+                Scheme::Http(_) | Scheme::OpenId(_) => vec![AUTHORIZATION],
+                Scheme::Header(name) => vec![name.clone()],
+                // An argument that passes the origin check for the caller would pass on the caller's cookie.
+                Scheme::Cookie(_) => [COOKIE].into_iter().chain(ORIGIN_HEADERS).collect(),
                 Scheme::Query(key) => {
                     if !places.keys.contains(&key.as_str()) {
                         places.keys.push(key);
@@ -106,8 +108,10 @@ impl<'a> Places<'a> {
                 }
             };
 
-            if !places.headers.contains(&name) {
-                places.headers.push(name);
+            for name in names {
+                if !places.headers.contains(&name) {
+                    places.headers.push(name);
+                }
             }
         }
 
@@ -122,8 +126,8 @@ impl<'a> Places<'a> {
 }
 
 /// The credentials of `caller` that `tool`'s route takes, for each of its schemes, each once: `Authorization`, a
-/// header scheme's header, the whole `Cookie` as written, and every pair of the query whose key a query scheme reads,
-/// as written. A route gets no credential of a scheme it does not take.
+/// header scheme's header, the whole `Cookie` as written with its `Origin` and `Sec-Fetch-Site`, and every pair of the
+/// query whose key a query scheme reads, as written. A route gets no credential of a scheme it does not take.
 pub(super) fn passed(tool: &Tool, caller: &Caller) -> Passed {
     let places = Places::of(tool);
     let mut passed = Passed::default();
@@ -323,6 +327,7 @@ fn request(
         .filter(|pair| !pair.is_empty() && !places.read(pair))
         .map(str::to_owned);
 
+    // On a route of no cookie scheme, a header argument of their name wins over the caller's.
     for name in ORIGIN_HEADERS {
         if let Some(value) = outer.get(&name)
             && !headers.contains_key(&name)
