@@ -21,6 +21,8 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.14.0" }
 
 - **`server::cors(["https://*.example.com"])` allows the subdomains of `example.com`**, at any depth, where it matched
   nothing; `https://*.com`, `https://app-*.example.com` and the other dead forms fail at start-up ([#188](https://github.com/4thlabs/quoll/issues/188)).
+- **A `warm()` key of quoll-cache whose load fails with no value kept is tried again at its wait**, with no reader; an
+  `Expiry` whose policy for `None` is not warm opts out ([#189](https://github.com/4thlabs/quoll/issues/189)).
 
 ## [0.14.0] - 2026-12-04
 

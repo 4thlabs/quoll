@@ -78,9 +78,15 @@ impl Policy {
         Self { stale, ..self }
     }
 
-    /// The value is reloaded with no reader at 9/10 of `fresh` after each load ends, from its first load on. The last
-    /// tenth of `fresh` is the reload's budget: a load that ends within it leaves no reader waiting, with or without a
-    /// `stale`. After a failed load, the reload waits as [`retry`](Policy::retry) says.
+    /// The value is reloaded with no reader at 9/10 of `fresh` after each load ends, from its first load on, whether
+    /// that load failed or not. The last tenth of `fresh` is the reload's budget: a load that ends within it leaves no
+    /// reader waiting, with or without a `stale`. After a failed load, the reload waits as [`retry`](Policy::retry)
+    /// says.
+    ///
+    /// A key with no value is loaded again at the end of each wait while its loads fail, when the policy that the
+    /// [`Expiry`] gives for `None` is warm, until a load succeeds or the key is invalidated or evicted. A `Policy`
+    /// gives itself for `None`: a warm keyed cache retries a key that never loads until it is evicted, unless its
+    /// `Expiry` gives a policy that is not warm for `None`.
     ///
     /// A reload never starts sooner than 100 ms after the load before it ends, after a success as after a failure, a
     /// wait of zero included, so that a tiny `fresh` does not reload in a loop: 10 times a second at most. A value
@@ -158,9 +164,9 @@ impl Policy {
 /// The policy of each value of a cache, chosen from its key and the value itself, each time the value is loaded.
 ///
 /// After each failed load, the cache asks it with `None`: with no value kept, the `retry` and the `fresh` of that policy
-/// give the key's wait before its next load with no reader, which a follower of the key asks for. An `Expiry` that
-/// panics there is logged at `WARN`, the load's readers keep its error, and the key waits as a cache with no
-/// `expire_after` does.
+/// give the key's wait before its next load with no reader, which a follower of the key or a warm policy for `None` asks
+/// for. An `Expiry` that panics there is logged at `WARN`, the load's readers keep its error, and the key waits as a
+/// cache with no `expire_after` does, which is not warm.
 ///
 /// [`CacheBuilder::expire_after`](crate::CacheBuilder::expire_after) takes one. A [`Policy`] is an `Expiry` that gives
 /// itself to every value. A duration that the app's config gives per key goes here:
@@ -192,7 +198,9 @@ impl Policy {
 /// A cache of one value, `Cache<V>`, asks it with the key [`One`](crate::One).
 pub trait Expiry<V, K = crate::One> {
     /// The policy of `value`, just loaded for `key`. `None` after a load of `key` that failed: with no value kept, its
-    /// policy gives the key's wait.
+    /// policy gives the key's wait, and when it is [`warm`](Policy::warm), the key is loaded again at the end of that
+    /// wait with no reader. A keyed cache that does not want an unknown key retried gives a policy that is not warm
+    /// for `None`.
     fn policy(&self, key: &K, value: Option<&V>) -> Policy;
 }
 

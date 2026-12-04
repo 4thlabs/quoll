@@ -117,7 +117,7 @@ them. The sections after this one give examples of that table, and name its rows
 
 | Part | What it holds |
 | --- | --- |
-| **Value** | none, or the value **kept**: the value, when its load ended, and its policy. The key may be **failing**, with a value or none: its last load failed. It then holds that load's error, and the **wait** before a load with no reader. |
+| **Value** | none, or the value **kept**: the value, when its load ended, and its policy. With no value, the policy of no value of its last load, when that load failed and was not an orphan (Warm). The key may be **failing**, with a value or none: its last load failed. It then holds that load's error, and the **wait** before a load with no reader. |
 | **Load** | **idle**, **running**, or **asked**. An asked load starts as soon as the key is idle. Each running or asked load has its readers, and its **own load** when a `get_with` asked it: the `load` that read gave. An **orphan** is the load of a value that was invalidated while it ran. It still counts as the key's load. |
 | **Window** | none, or the end of a `refresh_after` window. |
 | **Followers** | the `Changes` alive, each with what it gave last. |
@@ -140,8 +140,11 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
   with no value the one that the `Expiry` gives for `None`, asked after each failed load. Only a success ends the
   wait: an invalidation keeps it, and a key that goes absent forgets it. The 10 minutes cap the waits of failures
   alone, not a value's reloads.
-- **Warm**: a value whose policy is `warm()`, or whose key has a follower, unless its `fresh` is zero. A followed key
-  with no value is warm too, and so is a followed value fresh for no time while it is failing.
+- **Warm**: a follower or a warm policy is a standing demand for the key's value. A key is warm when it has a
+  follower, or when the policy in its Value is `warm()`: the policy of the value kept, or with no value the policy of
+  no value of its last failed load. A `fresh` of zero is never warm. A followed key with no value is warm too, and so
+  is a followed value fresh for no time while it is failing. The policy in the Value goes with the value: an
+  invalidation or an eviction ends the demand of a key nobody follows.
 - **Reload time**: a warm value reloads when its last load ended, plus a delay. That delay is 9/10 of `fresh`, or the
   wait when the value is failing. It is never under 100 ms. A warm key with no value reloads at once when none of its
   loads has ended, and else at the end of its wait after its last load, never under 100 ms. When the last load ended
@@ -172,13 +175,13 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | 9 | `changes` | any, absent included | one more follower; a key made evicts nothing | its first `next()`: the error if the key is failing, else the value kept, else nothing yet | while followed, warm reloads (see Warm): with no value, a load at its reload time, at once when none of its loads has ended |
 | 10 | `next()` | any | as it was: a call of the key | the follower: the next state it did not give (rule F) | nothing more |
 | 11 | a `Changes` dropped | the last follower | no followers, the key read last, with no value in a cache of capacity zero, and absent if nothing is left; then row 19; while the follower's thread unwinds, neither the value goes nor row 19 runs, and a key with no worker keeps its entry, empty or with its value in a cache of capacity zero, until row 19 picks it | nobody | the reloads its following made stop |
-| 12 | `invalidate`, a tag, a predicate | any | no value and no window; the failure, the wait and when the last load ended stay, as the key's; the asked load, the worker and the followers stay, with the running load as an orphan; absent if none of them is left | the followers: no value, which tells them nothing (rule F); the readers of the orphan: its outcome | once the orphan ends, the asked load, else the reload of a followed key (Reload time) |
+| 12 | `invalidate`, a tag, a predicate | any | no value, no policy of no value (Warm) and no window; the failure, the wait and when the last load ended stay, as the key's; the asked load, the worker and the followers stay, with the running load as an orphan; absent if none of them is left | the followers: no value, which tells them nothing (rule F); the readers of the orphan: its outcome | once the orphan ends, the asked load, else the reload of a followed key (Reload time) |
 | 13 | the last `Cache` dropped | any | absent | the followers: `None`; the readers of an asked load: an `Error`, "dropped" | the running loads end, for their readers |
 | 14 | the key is due | a worker, idle | the load runs: the asked one, else the window's, else the warm reload; a window that has ended joins the asked load | nobody | that load: the asked load's own load if it has one, else the cache's, given the key as the entry stores it |
 | 15 | a load ends with a value | its key's load | the value kept (see Kept), not failing, its last load ended now; then row 19 | its readers: the value; the followers: rule F | what is due next |
 | 16 | a load fails or panics | its key's load, a value kept | failing, with its error and the next wait; its last load ended now; then row 19 | its readers: the error; with no reader, a `WARN` whose `retry_in` is the time until due, unless a `get_with` gave the load; the followers: rule F | what is due next |
-| 17 | a load fails or panics | its key's load, no value | failing, with its error and the next wait, from the policy that the `Expiry` gives for `None`; its last load ended now; then row 19 | its readers: the error; with no reader, the same `WARN`, unless a `get_with` gave the load; the followers: rule F | what is due next |
-| 18 | a load ends | an orphan | nothing kept, and the key's history written as by any load: its last load ended now; a success ends the failure and the wait; a failure makes the key failing, with its error and the next wait, from the policy that the `Expiry` gives for `None`; then row 19 | its readers: its outcome; with no reader, a failure's `WARN`, as in row 17; the followers: rule F | the asked load, else what is due next |
+| 17 | a load fails or panics | its key's load, no value | failing, with its error and the next wait, from the policy that the `Expiry` gives for `None`, which the Value keeps (Warm); its last load ended now; then row 19 | its readers: the error; with no reader, the same `WARN`, unless a `get_with` gave the load; the followers: rule F | what is due next |
+| 18 | a load ends | an orphan | nothing kept, and the key's history written as by any load: its last load ended now; a success ends the failure and the wait; a failure makes the key failing, with its error and the next wait, from the policy that the `Expiry` gives for `None`, which the Value never keeps: an orphan writes the key's history, never its demand (Warm); then row 19 | its readers: its outcome; with no reader, a failure's `WARN`, as in row 17; the followers: rule F | the asked load, else what is due next |
 | 19 | a new key, the end of a load, or a key's last follower dropped, past its shard's part of the capacity | the oldest evictable key of that shard, but the key just made; an entry that row 11 left as its thread unwound is one | absent | the readers of its asked load: an `Error`, "dropped" | nothing |
 | 20 | the worker's runtime stops | a worker | no worker, and no load running or asked; the value, the window, the wait and the followers stay; then row 19 | the readers of those loads: an `Error`, "dropped" | the key's next call, or a follower waiting in `next()`, starts a worker |
 | 21 | the key is not due | a worker, idle | no worker, and absent if nothing is left | nobody | nothing |
@@ -248,7 +251,9 @@ Reload time and Wait are defined in [the model](#the-model).
 - **`fresh(d)`**: for `d` after its load ends, a read gets the value as it is.
 - **`.stale(s)`**: for `s` after that, a read still gets it at once, and starts a reload in the background (row 2).
   Past both, the value is expired: a read waits for a new load. `stale` is zero by default.
-- **`.warm()`**: the value is reloaded with no reader at 9/10 of `fresh` after each load ends, from its first load on.
+- **`.warm()`**: the value is reloaded with no reader at 9/10 of `fresh` after each load ends, from its first load on,
+  whether that load failed or not. With no value, the key is loaded again at the end of each wait, while the policy
+  that the `Expiry` gives for `None` is warm (see [A policy per value](#a-policy-per-value)).
   The last tenth of `fresh` is the reload's budget: a reload that ends within it leaves no reader waiting, with or
   without a `stale`. A value fresh for a minute, whose load takes a second, starts its reload 54 s after each load
   ends, and no read waits. A value that is not warm is reloaded so too while a `Changes` follows it.
@@ -317,6 +322,39 @@ fn main() {
         .expire_after(minutes)
         .build(|(), _city| async { Ok::<_, String>(21) });
     let _ = temperatures;
+}
+```
+
+The policy for `None` also says whether a key with no value is loaded again with no reader. A warm one is tried again at
+the end of each wait, until a load succeeds or the key is invalidated or evicted. A `Policy` gives itself for `None`
+too, so a warm `Policy` keeps retrying a key that never loads, until it is evicted. A keyed cache that does not want an
+unknown key retried gives a policy that is not warm for `None`:
+
+```rust
+use std::time::Duration;
+
+use quoll_cache::{Cache, Expiry, Policy};
+
+/// Warm once a user is loaded: an unknown id is not tried again with no reader.
+struct WarmOnceLoaded;
+
+impl Expiry<String, u64> for WarmOnceLoaded {
+    fn policy(&self, _: &u64, user: Option<&String>) -> Policy {
+        let policy = Policy::fresh(Duration::from_secs(60));
+
+        if user.is_some() {
+            policy.warm()
+        } else {
+            policy
+        }
+    }
+}
+
+fn main() {
+    let users: Cache<String, u64> = Cache::builder()
+        .expire_after(WarmOnceLoaded)
+        .build(|(), id: u64| async move { Ok::<_, String>(format!("user {id}")) });
+    let _ = users;
 }
 ```
 
@@ -476,11 +514,13 @@ fn main() {
 - `invalidate()`, or `invalidate(&key)`, drops the key's value, and makes it absent unless a load is asked or a follower
   stays (row 12). The next read waits for a new load. A followed key reloads 100 ms or more after its last load, and its
   followers stay. The key keeps its failure and its wait: a followed key that is failing reloads at the end of its wait,
-  as its retry would.
+  as its retry would. A key nobody follows loses the demand of its warm policy with its value, and stops its reloads.
 - A load running then still answers its readers, and keeps nothing (row 18). Its end and its failure are still the
   key's: the 100 ms after the last load and the wait hold, however often the key is invalidated, and its success ends
   the wait. A refresh asked before the invalidation still loads once that load ends, and its value is kept: a key has
-  one load at a time.
+  one load at a time. That load's failure is not a demand: a warm key nobody follows is not loaded again after it. A
+  read or a refresh asked after the invalidation is a new demand: when its load fails, a warm key is tried again at
+  the end of its wait.
 - `invalidate_entries_if(predicate)` invalidates each key for which `predicate` is true. `invalidate_all()`
   invalidates every key. Both go over the shards one after the other, not all at one moment: a key made by a read
   while they run may be invalidated or kept.

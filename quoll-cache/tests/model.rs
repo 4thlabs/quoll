@@ -238,6 +238,9 @@ struct Follower {
 #[derive(Clone, Debug, Default)]
 struct Entry {
     kept: Option<Kept>,
+    /// The policy of no value of the entry's own last load, when it failed: not the key's history, so an invalidation
+    /// drops it and an orphan never writes it.
+    cold: Option<Rules>,
     tried: Option<Duration>,
     failed: Option<Duration>,
     /// The error of the last load, when it failed, with or without a value kept.
@@ -328,10 +331,10 @@ impl Model {
     }
 
     fn warm_due(&self, entry: &Entry) -> Option<Duration> {
-        // Reload time: a followed key with no value loads now when no load of its entry ended, else at the end of its
-        // wait, never under 100 ms.
+        // Warm, Reload time: a key with no value, followed or whose own last load failed by a warm policy of no value,
+        // loads now when no load of its entry ended, else at the end of its wait, never under 100 ms.
         let Some(kept) = entry.kept else {
-            if !self.followed(entry) {
+            if !self.followed(entry) && !entry.cold.is_some_and(|cold| cold.warm) {
                 return None;
             }
 
@@ -916,6 +919,7 @@ impl Model {
                 entry.failed = None;
                 entry.failure = None;
                 entry.wait_by = None;
+                entry.cold = None;
                 // Kept: a cache of capacity zero keeps a followed key's value alone, even for a key past the bound for
                 // its asked load.
                 entry.kept = (self.cap > 0 || followed).then_some(Kept {
@@ -926,7 +930,11 @@ impl Model {
                 });
                 true
             }
-            End::Err | End::ErrBadDisplay | End::Panic => Self::fail(entry, k, got),
+            // The entry's own load: its demand, which an orphan's failure never writes.
+            End::Err | End::ErrBadDisplay | End::Panic => {
+                entry.cold = Some(POLICIES[COLD[k as usize]]);
+                Self::fail(entry, k, got)
+            }
         };
 
         // Row 19: the capacity, at the end of each load. A key evicted tells its followers nothing more.

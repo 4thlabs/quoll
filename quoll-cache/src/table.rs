@@ -135,6 +135,10 @@ pub(crate) struct Table<K, V> {
 /// All the state of one key.
 pub(crate) struct Entry<V> {
     kept: Option<Arc<Kept<V>>>,
+    /// The policy of no value that the entry's own last load asked, when it failed: with no value kept, a warm one is
+    /// a standing demand, as the policy of a value kept is. The entry's, as `kept` is: an invalidation and an eviction
+    /// drop it, an orphan never writes it, and a success ends it.
+    cold: Option<Policy>,
     /// When the last load ended, whatever it gave: the loads with no reader start from it. The key's, which an
     /// invalidation keeps.
     tried: Option<Instant>,
@@ -242,6 +246,7 @@ impl<V> Entry<V> {
     fn new() -> Self {
         Self {
             kept: None,
+            cold: None,
             tried: None,
             failed: None,
             loading: None,
@@ -384,12 +389,13 @@ impl<V> Entry<V> {
     /// When a warm value, or one that a `Changes` follows, is reloaded: at 9/10 of `fresh` after the last load ended,
     /// so that a load that ends within the last tenth leaves no reader waiting, or at the end of its wait when it
     /// failed, and never sooner than [`WARM_FLOOR`] after it, a wait of zero included. A followed value fresh for no
-    /// time is reloaded only while it is failing. A followed key with no value is loaded `now` when no load of its
-    /// entry ended yet, else at the end of its wait, never sooner than the floor.
+    /// time is reloaded only while it is failing. A key with no value, followed or whose own last load failed by a
+    /// warm policy of no value, is loaded `now` when no load of its entry ended yet, else at the end of its wait, never
+    /// sooner than the floor.
     fn warm_due(&self, now: Instant) -> Option<Instant> {
-        // A follower is a standing demand for the value: a key with none loads until it keeps one.
+        // A follower or a warm policy is a standing demand for the value: a key with no value loads until it keeps one.
         let Some(kept) = self.kept.as_ref() else {
-            if !self.is_followed() {
+            if !self.is_followed() && !self.cold.is_some_and(|cold| cold.is_warm()) {
                 return None;
             }
 
@@ -645,7 +651,8 @@ impl<K, V> Table<K, V> {
             entry.next = removed.next.take();
             entry.worker = removed.worker.take();
             entry.orphan_runs = orphan_runs;
-            // The key's own: its wait and its floor go on, and only a success ends them.
+            // The key's own: its wait and its floor go on, and only a success ends them. The entry's own go: its value,
+            // and the demand of its policy of no value.
             entry.tried = removed.tried;
             entry.failed = removed.failed;
             entry.failure = removed.failure.take();
@@ -906,6 +913,7 @@ impl<K, V> Table<K, V> {
             // zero keeps a followed key's, as the bound counts the keys nobody follows.
             Ok(kept) if self.capacity > 0 || entry.is_followed() => {
                 entry.failed = None;
+                entry.cold = None;
                 (entry.kept.replace(kept), entry.failure.take())
             }
             // A cache of capacity zero keeps no other value, even for a key that stays past the bound for the load
@@ -914,6 +922,7 @@ impl<K, V> Table<K, V> {
             // worker still holds: this handle is not the last, and no user code runs as it goes.
             Ok(kept) => {
                 entry.failed = None;
+                entry.cold = None;
                 drop(kept);
                 (entry.kept.take(), entry.failure.take())
             }
@@ -923,6 +932,10 @@ impl<K, V> Table<K, V> {
                 let cold =
                     cold.expect("the worker asks the policy of no value after each failed load");
                 let failure = Self::failed(entry, error, cold);
+
+                // The entry's own load: its demand, which an orphan's failure never writes.
+                entry.cold = Some(cold);
+
                 let before = (self.capacity == 0 && !entry.is_followed())
                     .then(|| entry.kept.take())
                     .flatten();
