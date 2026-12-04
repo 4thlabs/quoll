@@ -5,8 +5,11 @@
 //! A long follower follows the key from the start, and is read without waiting, so the states it was not polled for
 //! merge (rule F). An opening follower is made at the moment checked, and gives its first `next()` at once or not.
 
+use std::panic;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -316,11 +319,11 @@ async fn a_failing_keys_value_that_expires_during_a_load_tells_the_failure_as_it
     assert_eq!(long.told().len(), 2, "the retry's failure is no change");
 }
 
-// Case 4, with a retry that ends exactly at the expiry, where the load's end and the race's timer come in one poll:
-// the load's end tells the expiry.
-// Model: Age, rows 16 and 22, rule F.
-#[tokio::test(start_paused = true)]
-async fn a_failing_keys_value_that_expires_as_a_load_ends_tells_the_failure_then() {
+/// A followed key whose value is usable until 20 s, whose warm reload fails at 9 s and whose retry runs from 11 s to
+/// `late` past the expiry: what its follower is told, with the time since the start, and what a read gets at 30 s.
+async fn a_retry_that_ends_at_the_expiry(
+    late: Duration,
+) -> (Vec<(Duration, Result<u32, String>)>, String) {
     let start = Instant::now();
     let count = Arc::new(AtomicUsize::new(0));
     let cache: Cache<u32> = Cache::builder()
@@ -335,7 +338,7 @@ async fn a_failing_keys_value_that_expires_as_a_load_ends_tells_the_failure_then
                 0 => Ok(1),
                 1 => Err("down"),
                 _ => {
-                    tokio::time::sleep_until(start + 20 * SECOND).await;
+                    tokio::time::sleep_until(start + 20 * SECOND + late).await;
                     Err("down")
                 }
             }
@@ -354,27 +357,43 @@ async fn a_failing_keys_value_that_expires_as_a_load_ends_tells_the_failure_then
             into.lock().unwrap().push((start.elapsed(), item));
         }
     });
-    // The warm reload fails at 9 s, and its retry runs from 11 s to 20 s, the expiry.
     sleep(30 * SECOND).await;
-    assert_eq!(
-        cache.get().await.map_err(|error| error.to_string()),
-        Err("down".to_owned()),
-        "what a read gets"
-    );
-    assert_eq!(
-        *told.lock().unwrap(),
-        [
-            (Duration::ZERO, Ok(1)),
-            (20 * SECOND, Err("down".to_owned()))
-        ]
-    );
+
+    let read = cache.get().await.map_err(|error| error.to_string());
+    let told = told.lock().unwrap().clone();
+
+    (told, format!("{read:?}"))
 }
 
-// Case 4, with the first follower made during a reload that runs across the expiry: that load set no timer, as nobody
-// followed the key when it started, and its end tells the expiry.
+// Case 4, with a retry that ends at the expiry, where the load's end and the worker's timer come in one poll, or just
+// after it, before or after that timer fires: the expiry is told at it, once.
+// Model: Age, rows 16 and 22, rule F.
+#[tokio::test(start_paused = true)]
+async fn a_failing_keys_value_that_expires_as_a_load_ends_tells_the_failure_then() {
+    for late in [
+        Duration::ZERO,
+        Duration::from_micros(500),
+        Duration::from_millis(2),
+    ] {
+        assert_eq!(
+            a_retry_that_ends_at_the_expiry(late).await,
+            (
+                vec![
+                    (Duration::ZERO, Ok(1)),
+                    (20 * SECOND, Err("down".to_owned()))
+                ],
+                r#"Err("down")"#.to_owned()
+            ),
+            "a retry that ends {late:?} after the expiry"
+        );
+    }
+}
+
+// Case 4, with the first follower made during a reload that runs across the expiry: that load started with nobody
+// following the key, and the follower is told the expiry at it all the same.
 // Model: Age, rows 9, 16 and 22, rule F.
 #[tokio::test(start_paused = true)]
-async fn a_first_follower_made_during_a_load_is_told_an_expiry_during_it_at_its_end() {
+async fn a_first_follower_made_during_a_load_is_told_an_expiry_during_it_at_the_expiry() {
     let source = Arc::new(Source::default());
     let cache = make(&source, CONTAINERS, 100);
 
@@ -395,8 +414,143 @@ async fn a_first_follower_made_during_a_load_is_told_an_expiry_during_it_at_its_
     assert_eq!(source.loads(), 3, "the retry ran across the expiry");
     assert_eq!(
         long.told(),
-        [(150, "Ok(Y)".to_owned()), (202, "Err(down)".to_owned())]
+        [(150, "Ok(Y)".to_owned()), (180, "Err(down)".to_owned())]
     );
+}
+
+/// A value usable until 20 s, then stale: no reload with no reader, and a retry 2 s after a failure.
+const FAILS: Policy = Policy::fresh(Duration::from_secs(10))
+    .stale(Duration::from_secs(10))
+    .retry(Duration::from_secs(2));
+
+/// `Y` loaded at 0 s, then a failure at 12 s, which keeps `Y` usable until 20 s; the source then takes `delay` for
+/// each load.
+async fn y_then_down_at_12_s(delay: Duration) -> (Arc<Source>, Values, Instant) {
+    let source = Arc::new(Source::default());
+    let cache = make(&source, FAILS, 100);
+    let start = Instant::now();
+
+    source.set(Some("Y"));
+    cache.get(0).await.unwrap();
+    sleep(12 * SECOND).await;
+    source.set(None);
+    assert!(cache.refresh(0).await.is_err());
+    source.slow(delay);
+
+    (source, cache, start)
+}
+
+/// Sleeps until `at` past `start`.
+async fn until(start: Instant, at: Duration) {
+    tokio::time::sleep_until(start + at).await;
+}
+
+/// A load that never ends, as far as these tests look.
+const STALLS: Duration = Duration::from_secs(100_000);
+
+// Case 4, with a load that started at 13 s with nobody following the key and that stalls: a follower made at 15 s is
+// told the expiry at it, and one made after it agrees, while a read waits for the load.
+// Model: Age, rows 3, 9, 16 and 22, rule F.
+#[tokio::test(start_paused = true)]
+async fn a_follower_made_during_a_stalled_load_started_unfollowed_is_told_the_expiry_at_it() {
+    let (source, cache, start) = y_then_down_at_12_s(STALLS).await;
+
+    until(start, 13 * SECOND).await;
+    drop(cache.refresh(0));
+    until(start, 15 * SECOND).await;
+
+    let during = Logged::new(cache.changes(0), start);
+
+    until(start, 25 * SECOND).await;
+
+    let after = Logged::new(cache.changes(0), start);
+
+    settle().await;
+    assert_eq!(
+        during.told(),
+        [(15, "Ok(Y)".to_owned()), (20, "Err(down)".to_owned())]
+    );
+    assert_eq!(after.told(), [(25, "Err(down)".to_owned())]);
+    assert_eq!(
+        cache.get(0).now_or_never().map(|read| show(Some(read))),
+        None,
+        "a read joins the load"
+    );
+    sleep(3600 * SECOND).await;
+    assert_eq!(during.told().len(), 2, "told once");
+    assert_eq!(source.loads(), 3, "the load still runs");
+}
+
+// Case 4, with a load that started at 12.5 s while one follower followed the key, and that stalls: that follower
+// leaves at 14 s, and another one made at 16 s is told the expiry at it.
+// Model: Age, rows 9, 11, 16 and 22, rule F.
+#[tokio::test(start_paused = true)]
+async fn a_follower_made_after_the_last_one_left_during_a_stalled_load_is_told_the_expiry_at_it() {
+    let (source, cache, start) = y_then_down_at_12_s(STALLS).await;
+    let first = cache.changes(0);
+
+    drop(cache.refresh(0));
+    until(start, 14 * SECOND).await;
+    drop(first);
+    until(start, 16 * SECOND).await;
+
+    let second = Logged::new(cache.changes(0), start);
+
+    until(start, 30 * SECOND).await;
+    assert_eq!(
+        second.told(),
+        [(16, "Ok(Y)".to_owned()), (20, "Err(down)".to_owned())]
+    );
+    assert_eq!(source.loads(), 3);
+}
+
+/// A followed failing key invalidated at 15 s during a load that started at 13 s and stalls.
+async fn invalidated_during_a_stalled_load() {
+    let (source, cache, start) = y_then_down_at_12_s(STALLS).await;
+    let long = Logged::new(cache.changes(0), start);
+
+    until(start, 13 * SECOND).await;
+    drop(cache.refresh(0));
+    until(start, 15 * SECOND).await;
+    cache.invalidate(&0);
+    until(start, 25 * SECOND).await;
+    assert_eq!(
+        long.told(),
+        [(12, "Ok(Y)".to_owned()), (15, "Err(down)".to_owned())]
+    );
+    assert_eq!(
+        cache.get(0).now_or_never().map(|read| show(Some(read))),
+        None,
+        "a read waits for the orphan, then its own load"
+    );
+    sleep(3600 * SECOND).await;
+    assert_eq!(long.told().len(), 2);
+    assert_eq!(source.loads(), 3, "one load at a time, the orphan included");
+}
+
+// Case 7b, with the load running: a followed failing key invalidated during a load that stalls tells the failure at
+// once, and its orphan keeps the worker waiting for its end, with no other load and no expiry left to tell. A worker
+// that spun would keep the paused clock from moving: the case runs on a thread of its own, bounded in real time.
+// Model: rows 3, 12 and 18, rule F.
+#[test]
+fn an_invalidated_followed_failing_key_tells_the_failure_while_its_orphan_runs() {
+    let (done, finished) = mpsc::channel();
+    let case = thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        runtime.block_on(invalidated_during_a_stalled_load());
+        done.send(()).unwrap();
+    });
+
+    match finished.recv_timeout(60 * SECOND) {
+        Ok(()) => {}
+        Err(RecvTimeoutError::Disconnected) => panic::resume_unwind(case.join().unwrap_err()),
+        Err(RecvTimeoutError::Timeout) => panic!("the worker spins while the orphan runs"),
+    }
 }
 
 // Case 5: nothing kept, the first load failed.

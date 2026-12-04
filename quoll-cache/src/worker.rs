@@ -22,6 +22,7 @@
 
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Weak};
+use std::task::Poll;
 
 use futures_util::FutureExt;
 use tokio::runtime::Handle;
@@ -140,14 +141,9 @@ where
                 // Woken early by a change that is due sooner, or by its entry dropped.
                 let _ = tokio::time::timeout_at(until, wake.notified()).await;
             }
-            Step::Load {
-                id,
-                ends,
-                own,
-                expires,
-            } => {
+            Step::Load { id, ends, own } => {
                 drop(inner);
-                load(guard, id, ends, own, expires).await;
+                load(guard, wake, id, ends, own).await;
             }
         }
     }
@@ -155,13 +151,8 @@ where
 
 /// One load: the loader awaited and the policy chosen, a panic of either caught, then the value kept and told, and
 /// given to the readers.
-async fn load<K, V>(
-    guard: &Guard<K, V>,
-    id: u64,
-    ends: Ends<V>,
-    own: Option<Own<V>>,
-    expires: Option<Instant>,
-) where
+async fn load<K, V>(guard: &Guard<K, V>, wake: &Notify, id: u64, ends: Ends<V>, own: Option<Own<V>>)
+where
     K: Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
@@ -188,21 +179,39 @@ async fn load<K, V>(
     });
     // The payload is dropped the plain way: a payload whose `Drop` panics is the app's bug, as any `Drop` that panics.
     let mut attempt = std::pin::pin!(attempt.catch_unwind());
-    // The value served while the key fails expires during the load: its followers are told then, not at its end.
-    let caught = match expires {
-        Some(expires) => match tokio::time::timeout_at(expires, attempt.as_mut()).await {
-            Ok(caught) => caught,
-            Err(_) => {
-                if let Some(inner) = guard.inner.upgrade() {
-                    inner
-                        .lock(guard.hash)
-                        .expired(guard.hash, &guard.key, guard.id);
-                }
-
-                attempt.await
+    // While it runs, the worker waits as it sleeps: on the table's deadline, the expiry of a followed failing key's
+    // value, and on a rouse, which a follower made during the load gives. At each wake it tells the state as it is.
+    // The load is polled first: a load that ends as the timer fires ends, and its end tells the state.
+    let caught = loop {
+        let until = match guard.inner.upgrade() {
+            Some(inner) => inner
+                .lock(guard.hash)
+                .waits(guard.hash, &guard.key, guard.id),
+            None => None,
+        };
+        // No timer when there is no deadline: a key nobody follows needs none, on a runtime without timers too.
+        let mut sleep = until.map(|until| Box::pin(tokio::time::sleep_until(until)));
+        let mut notified = std::pin::pin!(wake.notified());
+        let woke = std::future::poll_fn(|cx| {
+            if let Poll::Ready(caught) = attempt.as_mut().poll(cx) {
+                return Poll::Ready(Some(caught));
             }
-        },
-        None => attempt.await,
+
+            let slept = sleep
+                .as_mut()
+                .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready());
+
+            if slept || notified.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+
+            Poll::Pending
+        })
+        .await;
+
+        if let Some(caught) = woke {
+            break caught;
+        }
     };
     let loaded = caught.unwrap_or_else(|_| Err(Error::panicked()));
     // A key with no value that fails waits as its policy with no value says, which the `Expiry` gives out of the lock

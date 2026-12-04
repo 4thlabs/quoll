@@ -721,7 +721,8 @@ impl Model {
                     if self.is_empty(entry) {
                         self.remove_entry(k);
                     } else if self.followed(entry) {
-                        // A follower that waits in `next()` calls its key again.
+                        // A follower that waits in `next()` wakes, is told the state as it is, and calls its key again.
+                        self.tell_all(k);
                         self.settle(k, Rt::Main);
                     }
 
@@ -772,8 +773,14 @@ impl Model {
                 self.now += ADVANCES[i as usize];
 
                 // Rule F, row 22: a failing key's value that expires leaves its followers no value served, only the
-                // failure.
-                let keys: Vec<u8> = self.entries.keys().copied().collect();
+                // failure. The key's worker tells it: a worker on runtime B, which nothing drives, does not run, and
+                // the expiry waits for that runtime, as the key's loads do. Its followers are told once it stops.
+                let keys: Vec<u8> = self
+                    .entries
+                    .iter()
+                    .filter(|(_, entry)| !entry.on_b)
+                    .map(|(&k, _)| k)
+                    .collect();
 
                 for k in keys {
                     self.tell_all(k);
