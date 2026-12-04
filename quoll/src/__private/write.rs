@@ -164,7 +164,8 @@ impl Writer {
 
     /// Adds the key `key` to the query, after what [`query`](Self::query) wrote, with `values` joined into its one
     /// value: each value's text escaped, as a path parameter's is, and the separator between them as it is,
-    /// `labels=bug,docs`. An empty list leaves the key out, as the server reads it.
+    /// `labels=bug,docs`, but a space, which a URL cannot hold, `ids=1%202`. An empty list leaves the key out, as the
+    /// server reads it.
     ///
     /// # Errors
     ///
@@ -173,9 +174,12 @@ impl Writer {
     pub fn join<T: Serialize>(&mut self, key: &str, join: Join, values: &[T]) -> Result<()> {
         let mut written = String::new();
         let any = join::write::each_text(join, values, |first, text| {
-            // The separator as it is, which the URL escapes when it is a space, `%20`.
             if !first {
-                written.push(join.separator());
+                match join {
+                    // The server decodes the query before it splits it.
+                    Join::Space => written.push_str("%20"),
+                    Join::Comma | Join::Pipe => written.push(join.separator()),
+                }
             }
             written.extend(utf8_percent_encode(text, SEGMENT));
         })
@@ -645,6 +649,37 @@ mod tests {
             )
         );
         assert_eq!(text, (path, query, headers, body(TEXT_UTF8, "milk")));
+    }
+
+    #[test]
+    fn a_joined_query_is_a_uris_query_with_each_separator() {
+        let joined = |join: Join, values: &[&str]| {
+            let mut writer = writer();
+
+            writer.query(&[("q", "a b+c")]).expect("a query");
+            writer.join("words", join, values).expect("a joined key");
+
+            let query = writer.into_parts().query.expect("a query");
+            let uri: http::Uri = format!("/words?{query}").parse().expect("a URI");
+
+            assert_eq!(uri.query(), Some(query.as_str()));
+            query
+        };
+        let values = ["x+y", "50%", "é", "a&b"];
+
+        // The query the client sent for a `#[join(" ")]` before the writer wrote the `%20`, `tests/joined.rs`.
+        assert_eq!(
+            joined(Join::Space, &["x+y", "50%", "é", "a&b|c"]),
+            "q=a+b%2Bc&words=x%2By%2050%25%20%C3%A9%20a%26b%7Cc"
+        );
+        assert_eq!(
+            joined(Join::Comma, &values),
+            "q=a+b%2Bc&words=x%2By,50%25,%C3%A9,a%26b"
+        );
+        assert_eq!(
+            joined(Join::Pipe, &values),
+            "q=a+b%2Bc&words=x%2By|50%25|%C3%A9|a%26b"
+        );
     }
 
     #[test]
