@@ -78,21 +78,25 @@ pub(super) struct Passed {
 }
 
 /// The credentials of `caller` that `tool`'s route takes, for each of its schemes, each once: `Authorization`, a
-/// header scheme's header, the whole `Cookie` as written, and the pairs of the query a query scheme reads. A route
-/// gets no credential of a scheme it does not take.
+/// header scheme's header, the whole `Cookie` as written, and every pair of the query whose key a query scheme reads,
+/// as written. A route gets no credential of a scheme it does not take.
 pub(super) fn passed(tool: &Tool, caller: &Caller) -> Passed {
     let mut passed = Passed::default();
+    let mut keys: Vec<&str> = Vec::new();
 
     for (_, scheme) in &tool.schemes {
         let name = match scheme {
             Scheme::Http(_) | Scheme::OpenId(_) => AUTHORIZATION,
             Scheme::Header(name) => name.clone(),
             Scheme::Cookie(_) => COOKIE,
+            // Each key once, but each of its pairs: a key given twice, even with one value, is the scheme's to
+            // refuse, as it refuses it over HTTP.
             Scheme::Query(key) => {
-                for pair in query_pairs(&caller.query, key) {
-                    if !passed.query.iter().any(|passed| passed == pair) {
-                        passed.query.push(pair.to_owned());
-                    }
+                if !keys.contains(&key.as_str()) {
+                    keys.push(key);
+                    passed
+                        .query
+                        .extend(query_pairs(&caller.query, key).map(str::to_owned));
                 }
 
                 continue;
@@ -538,6 +542,12 @@ async fn read_window(
             return window_text(&items, true);
         }
 
+        // A chunk that is ready at once is given before the timeout looks at the clock: a stream that is always
+        // ready would hold the call past its window.
+        if Instant::now() >= until {
+            return window_text(&items, false);
+        }
+
         match tokio::time::timeout_at(until, chunks.next()).await {
             Err(_) => return window_text(&items, false),
             Ok(Some(Ok(chunk))) => framing.push(&chunk),
@@ -629,6 +639,48 @@ mod tests {
         assert_eq!(
             window,
             json!({ "items": [{ "id": 1 }, { "id": 2 }], "ended": true })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_is_always_ready_ends_its_window_on_time() {
+        let ready = |chunk: &'static [u8], count: usize| {
+            let chunks = futures_util::stream::repeat(Ok::<_, Infallible>(
+                axum::body::Bytes::from_static(chunk),
+            ));
+
+            Body::from_stream(chunks.take(count))
+        };
+        let past = Instant::now();
+
+        // Items ready at once, and a window already over: none is read.
+        let output = read_window(
+            ready(b"{\"id\":1}\n", 10),
+            JsonLineStream::default(),
+            5,
+            past,
+            &mut NoProgress,
+        )
+        .await;
+
+        assert_eq!(
+            serde_json::from_str::<Value>(output.text()).expect("a window's JSON"),
+            json!({ "items": [], "ended": false })
+        );
+
+        // Chunks that hold no item are not read past the window either.
+        let output = read_window(
+            ready(b"\n", 100_000),
+            JsonLineStream::default(),
+            5,
+            past,
+            &mut NoProgress,
+        )
+        .await;
+
+        assert_eq!(
+            serde_json::from_str::<Value>(output.text()).expect("a window's JSON"),
+            json!({ "items": [], "ended": false })
         );
     }
 

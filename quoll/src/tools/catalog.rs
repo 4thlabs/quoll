@@ -525,14 +525,17 @@ fn free_name(
 /// The arguments of `param`, with where each goes, its name in the request and the document's parameter that
 /// describes it, among `described`: one, or one per field of a query struct the document unfolds.
 fn parameters(param: &Param, described: &[Value]) -> Vec<(Place, String, Value)> {
+    // A header's name is compared without case, as HTTP does; a path parameter's and a query key's are not, as `id`
+    // and `ID` are two keys.
     let of = |place: &str, name: &str| {
         described
             .iter()
             .find(|parameter| {
                 parameter["in"] == place
-                    && parameter["name"]
-                        .as_str()
-                        .is_some_and(|described| described.eq_ignore_ascii_case(name))
+                    && parameter["name"].as_str().is_some_and(|described| {
+                        described == name
+                            || (place == "header" && described.eq_ignore_ascii_case(name))
+                    })
             })
             .cloned()
             .unwrap_or_default()
