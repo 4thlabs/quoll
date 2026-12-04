@@ -275,11 +275,17 @@ pub fn query(request: &Parts, key: &str) -> Result<Option<String>> {
 /// The pairs of `query`, a request's, whose key, decoded as a form's, is `key`, as they are written: those [`query`]
 /// reads.
 pub(crate) fn query_pairs<'a>(query: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {
-    query.split('&').filter(move |pair| {
-        let name = pair.split_once('=').map_or(*pair, |(name, _)| name);
+    query
+        .split('&')
+        .filter(move |pair| pair_key(pair).as_deref() == Some(key))
+}
 
-        decode(name).as_deref() == Some(key)
-    })
+/// The key of `pair`, a pair of a request's query as it is written, decoded as [`query_pairs`] decodes it. `None`
+/// when it is not UTF-8 once decoded: no scheme reads it.
+pub(crate) fn pair_key(pair: &str) -> Option<String> {
+    let name = pair.split_once('=').map_or(pair, |(name, _)| name);
+
+    decode(name)
 }
 
 /// A key or a value of a query, decoded as a form's: `+` is a space, then each `%XX` its byte. `None` when it is not

@@ -203,6 +203,9 @@ the user's own request:
 No other header is passed on. A header argument of the route wins over the caller's header of its name. A query
 scheme's key is no header: `call()` cannot pass it on, and only the MCP endpoint does, from its URL.
 
+The credentials are the caller's alone. The model can write a scheme's key in a query struct that takes any key,
+with a flattened map: the call takes it out of the request before it adds the caller's.
+
 The route's request carries none of the extensions of a request of the app's: no `RequestId`, and no deadline of
 `server::timeout`. A call made in a handler runs under that request's own timeout; one made elsewhere is bounded by
 what awaits it.
