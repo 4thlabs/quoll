@@ -20,11 +20,13 @@ use crate::table::{Kept, Told};
 /// first failure of a row of failures, and the first success after it, even with the same value.
 ///
 /// A `Changes` is a standing demand for its key's value. While one lives, the key is reloaded as a
-/// [warm](crate::Policy::warm) one is, at 9/10 of its `fresh`. A key with no value loads at once, and after a failure
-/// at the end of its wait, from the policy that the [`Expiry`](crate::Expiry) gives with no value. A followed key is
-/// never evicted, and an invalidated one reloads at once. Once the last `Changes` is dropped, the key goes back to its
-/// policy. Each [`next`](Changes::next) is a call of the key: a `Changes` made where no Tokio runtime runs, or left
-/// on a runtime that stopped, starts the key's loads at its next `next`, even one that waits.
+/// [warm](crate::Policy::warm) one is, at 9/10 of its `fresh`, and a value fresh for no time only while it is failing.
+/// A key with no value loads at once when none of its loads has ended, else 100 ms or more after its last load, and
+/// after a failure at the end of its wait, from the policy that the [`Expiry`](crate::Expiry) gives with no value. A
+/// followed key is never evicted, and an invalidated one reloads 100 ms or more after its last load. Once the last
+/// `Changes` is dropped, the key goes back to its policy. Each [`next`](Changes::next) is a call of the key: a
+/// `Changes` made where no Tokio runtime runs, or left on a runtime that stopped, starts the key's loads at its next
+/// `next`, even one that waits.
 ///
 /// It gives the latest state, as rule F of
 /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model) says: a value or a failure that came

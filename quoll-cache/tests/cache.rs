@@ -1147,7 +1147,7 @@ async fn changes_start_from_the_value_kept() {
     assert_eq!(next(&mut changes).await, Some(Ok(2)));
 }
 
-// Model: rows 12 and 18, rule F.
+// Model: Reload time, rows 12 and 18, rule F.
 #[tokio::test(start_paused = true)]
 async fn changes_of_a_value_invalidated_during_a_load_are_told_the_reload_after_it() {
     let source = Source::new(5 * SECOND);
@@ -1171,7 +1171,11 @@ async fn changes_of_a_value_invalidated_during_a_load_are_told_the_reload_after_
         Some(Ok(3)),
         "the reload, not the orphan's 2"
     );
-    assert_eq!(asked.elapsed(), 10 * SECOND, "once the orphan ends");
+    assert_eq!(
+        asked.elapsed(),
+        10 * SECOND + Duration::from_millis(100),
+        "100 ms after the orphan ends, the key's last load"
+    );
     assert_eq!(source.loads(), 3);
 }
 

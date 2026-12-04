@@ -187,7 +187,7 @@ where
     let cold = loaded.is_err().then(|| {
         panic::catch_unwind(AssertUnwindSafe(|| chooser(key, None))).unwrap_or_else(|_| {
             tracing::warn!(
-                "the expiry of a key with no value panicked: its wait is the default policy's"
+                "the expiry of a key with no value panicked: the key retries as with no expire_after, 2 s doubled up to 10 min"
             );
             Policy::FOREVER
         })
@@ -199,13 +199,14 @@ where
         Some(inner) => inner.lock(guard.hash).finish(
             guard.hash,
             &guard.key,
+            guard.id,
             id,
             outcome.clone(),
             cold,
             now,
             &mut removed,
         ),
-        None => Finished::orphan(),
+        None => Finished::gone(),
     };
 
     // No reader waits for it: a stale reload, a warm one, a window's, or a refresh nobody awaits. Counted before the
@@ -230,7 +231,7 @@ where
 /// Logs the failure of a load that no reader waited for. The `Display` of its error is the user's: a panic in it is
 /// caught, so that the worker goes on to the key's next load.
 fn warn(error: &Error, retry_in: Option<std::time::Duration>) {
-    // An orphan's key, or a key that only a read loads again, waits for nothing: the field is left out.
+    // A key gone, or a key that only a read loads again, waits for nothing: the field is left out.
     let retry_in = retry_in.map(tracing::field::debug);
     // With its sources, as the load gave it: the app's writer scrubs what the logs show of it.
     let log = || {
