@@ -475,7 +475,7 @@ impl<V> Entry<V> {
     }
 
     /// Wakes the followers of a failing key whose value expired since its last load ended: each tells the failure
-    /// once. No load ended since: a load that ends after the expiry tells its own end.
+    /// once. A load that ends past the expiry calls it before it writes its end.
     fn tell_expired(&self, now: Instant) {
         let Some(told) = &self.told else {
             return;
@@ -875,13 +875,9 @@ impl<K, V> Table<K, V> {
         };
 
         if let Some(Asked { ends, own }) = asked {
-            // Followed or not yet: a follower that comes during the load is told the expiry too.
-            let expires = entry
-                .failure
-                .as_ref()
-                .and(entry.kept.as_ref())
-                .and_then(|kept| kept.usable_until())
-                .filter(|expires| *expires > now);
+            // A followed key alone: a key nobody follows sets no timer for its load. Its first follower, made during
+            // the load, is told an expiry that comes during it at the load's end.
+            let expires = entry.expires(now);
 
             self.ids += 1;
             entry.loading = Some(Loading {
@@ -972,7 +968,9 @@ impl<K, V> Table<K, V> {
         };
         let entry = self.entries.get_mut(at);
 
-        // Found by its load: it ends here.
+        // Found by its load: it ends here. An expiry its race did not tell, as the load ended at it or before its
+        // timer fired, is told before `tried` moves past it.
+        entry.tell_expired(now);
         entry.loading = None;
         entry.tried = Some(now);
 

@@ -659,3 +659,40 @@ fn a_follower_on_a_runtime_without_timers_does_not_panic() {
         assert!(second.is_none(), "waits, with no panic");
     });
 }
+
+// A key nobody follows, on a runtime built without timers, that fails while it keeps a value: its stale read asks a
+// reload, which runs. The expiry of a failing key sets a timer for a followed key alone.
+// Model: rows 2 and 16, rule F.
+#[test]
+fn a_key_nobody_follows_that_fails_reloads_on_a_runtime_without_timers() {
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let count = Arc::new(AtomicU32::new(0));
+    let value: Cache<u32> = Cache::builder()
+        .source(&count)
+        .expire_after(
+            Policy::fresh(100 * MILLISECOND)
+                .stale(60 * SECOND)
+                .retry(Duration::ZERO),
+        )
+        .build(|count: Arc<AtomicU32>, _| async move {
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(1),
+                1 => Err("down".to_owned()),
+                _ => Ok(2),
+            }
+        });
+
+    runtime.block_on(async {
+        assert_eq!(value.get().await.ok(), Some(1));
+        assert!(value.refresh().await.is_err());
+        thread::sleep(150 * MILLISECOND);
+        assert_eq!(value.get().await.ok(), Some(1), "stale, and a reload asked");
+
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(value.get().await.ok(), Some(2), "the reload ran");
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    });
+}

@@ -206,8 +206,8 @@ soon as it changes, or as a failing key's value expires (row 22), and only the l
    outcome, or an `Error`, "dropped", when the load ends before it starts. A reader waits longer only for a load that
    stalls, or for one asked with no runtime to run it.
 3. **A follower is told the latest state.** Once it waits, a follower has been told the latest state, on any
-   executor. The key's worker tells the expiry of a failing key's value: with no worker, after its runtime stopped,
-   that expiry waits for the key's next call (row 20).
+   executor. The key's worker tells the expiry of a failing key's value: a key with no worker, made where no runtime
+   runs or after its worker's runtime stopped, tells that expiry at its next call from a runtime (row 20).
 4. **No user code under the lock**, but a key's `Eq`, which runs before any change. The cache catches a panic in the
    user's code it calls, and the panic changes nothing but the answer of the call that ran it. It never catches a
    `Drop` (see [Errors and panics](#errors-and-panics)).
@@ -486,9 +486,11 @@ async fn main() -> Result<(), quoll_cache::Error> {
   on any executor, a thread with no runtime included. A card stale for ever whose source is down for 2 h tells
   nothing. The containers, usable for 180 s, give one `Err` 180 s after their last load, whatever the number of
   failed loads, and one `Ok` when the source is back.
-- Two limits come from the worker. Once its runtime has stopped (row 20), the expiry is told at the key's next call,
-  as its loads wait for it. A followed, failing key whose `retry` is 100 years or more keeps its worker, asleep, until
-  its value expires.
+- Three limits come from the worker. A key with no worker tells the expiry at its next call from a runtime, as its
+  loads wait for it: a follower made and polled where no runtime runs, on a key with no worker, or a key whose
+  worker's runtime has stopped (row 20). The first follower of a key, made during a load, is told an expiry that
+  comes during that load at the load's end. A followed, failing key whose `retry` is 100 years or more keeps its
+  worker, asleep, until its value expires.
 - It gives the latest state. A value or a failure that came and went while nothing waited is not seen.
 - `next()` gives `None` once the cache is dropped.
 - A follower is a standing demand for its key's value. A followed value is warm: while a `Changes` of a key lives,
