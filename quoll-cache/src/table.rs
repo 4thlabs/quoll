@@ -206,6 +206,8 @@ pub(crate) enum Step<V> {
         id: u64,
         ends: Ends<V>,
         own: Option<Own<V>>,
+        /// When the value served stops being served while the key fails: the load wakes its followers then.
+        expires: Option<Instant>,
     },
     /// Sleeps until then, or until it is woken.
     Sleep(Instant),
@@ -450,6 +452,45 @@ impl<V> Entry<V> {
             && self.window.is_none()
             && self.worker.is_none()
             && self.told.is_none()
+    }
+
+    /// When the value of a followed, failing key stops being served: its followers are then told the failure.
+    fn expires(&self, now: Instant) -> Option<Instant> {
+        if !self.is_followed() || self.failure.is_none() {
+            return None;
+        }
+
+        self.kept
+            .as_ref()?
+            .usable_until()
+            .filter(|expires| *expires > now)
+    }
+
+    /// When the key's worker wakes: what is due, or the expiry its followers are told.
+    fn until(&self, now: Instant) -> Option<Instant> {
+        [self.due(now), self.expires(now)]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Wakes the followers of a failing key whose value expired since its last load ended: each tells the failure
+    /// once. No load ended since: a load that ends after the expiry tells its own end.
+    fn tell_expired(&self, now: Instant) {
+        let Some(told) = &self.told else {
+            return;
+        };
+        let expired = self
+            .kept
+            .as_ref()
+            .and_then(|kept| kept.usable_until())
+            .is_some_and(|expires| {
+                expires <= now && self.tried.is_none_or(|tried| tried < expires)
+            });
+
+        if self.failure.is_some() && expired {
+            told.send_modify(|_| {});
+        }
     }
 
     /// When the key has something to do: now for a load asked for, else the window's end or the warm reload.
@@ -713,7 +754,7 @@ impl<K, V> Table<K, V> {
         let (hash, key) = self.entries.key(at);
         let key = Arc::clone(key);
         let entry = self.entries.get_mut(at);
-        let due = entry.due(now);
+        let due = entry.until(now);
 
         if entry.rouse(due) {
             return None;
@@ -762,7 +803,7 @@ impl<K, V> Table<K, V> {
         let kept = (last && self.capacity == 0 && !unwinding)
             .then(|| entry.kept.take())
             .flatten();
-        let due = entry.due(Instant::now());
+        let due = entry.until(Instant::now());
 
         entry.rouse(due);
 
@@ -813,6 +854,10 @@ impl<K, V> Table<K, V> {
 
         let id = self.ids;
         let entry = self.entries.get_mut(at);
+
+        // A worker that wakes past the expiry of a failing key's value, at it or late, tells it first.
+        entry.tell_expired(now);
+
         let asked = if let Some(next) = entry.next.take() {
             // A window that has ended is this load too: its events came before it starts.
             if entry.window.is_some_and(|end| end <= now) {
@@ -830,6 +875,14 @@ impl<K, V> Table<K, V> {
         };
 
         if let Some(Asked { ends, own }) = asked {
+            // Followed or not yet: a follower that comes during the load is told the expiry too.
+            let expires = entry
+                .failure
+                .as_ref()
+                .and(entry.kept.as_ref())
+                .and_then(|kept| kept.usable_until())
+                .filter(|expires| *expires > now);
+
             self.ids += 1;
             entry.loading = Some(Loading {
                 id,
@@ -840,10 +893,15 @@ impl<K, V> Table<K, V> {
                 self.loads += 1;
             }
 
-            return Step::Load { id, ends, own };
+            return Step::Load {
+                id,
+                ends,
+                own,
+                expires,
+            };
         }
 
-        match entry.due(now) {
+        match entry.until(now) {
             Some(until) => {
                 if let Some(own) = &mut entry.worker {
                     own.until = Some(until);
@@ -856,6 +914,13 @@ impl<K, V> Table<K, V> {
                 self.leave(at, dropped);
                 Step::Exit
             }
+        }
+    }
+
+    /// The expiry of `key`'s value while its load runs: its followers wake, and tell the failure.
+    pub(crate) fn expired(&self, hash: u64, key: &Arc<K>, worker: u64) {
+        if let Some(at) = self.own(hash, key, worker) {
+            self.entries.get(at).tell_expired(Instant::now());
         }
     }
 

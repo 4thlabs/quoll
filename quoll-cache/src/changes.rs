@@ -3,13 +3,12 @@
 //! The table tells each follower the key's state, under its lock, as it changes (see [`crate::table::Told`]). Each
 //! follower decides on its side what that state tells it, from what it gave last: the user's `PartialEq` and `Clone`
 //! run there, in the follower's task, out of every lock. The value served expires on its own while the key fails: the
-//! follower wakes for it, in its own task, and the table knows nothing of it.
+//! key's worker wakes the followers then, and a follower sets no timer of its own.
 
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
-use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -23,7 +22,9 @@ use crate::table::{Kept, Told};
 /// error of the last load when a read would get it: the key fails with no value, or with a value that expired. Then
 /// come each value served that differs from the one before it, by `PartialEq`, the failure once no value is served,
 /// and the first value after it, even an equal one. A failure while a value is served is no change: the cache logs
-/// it at `WARN`. A failing key's value that expires is told as the failure, at its expiry.
+/// it at `WARN`. A failing key's value that expires is told as the failure, at its expiry: the key's worker wakes
+/// the followers then, and a follower waiting on any executor is told. Once the worker's runtime has stopped, the
+/// expiry is told at the key's next call, as its loads wait for it.
 ///
 /// A `Changes` is a standing demand for its key's value. While one lives, the key is reloaded as a
 /// [warm](crate::Policy::warm) one is, at 9/10 of its `fresh`, and a value fresh for no time only while it is failing.
@@ -103,7 +104,7 @@ impl<V: Clone> Changes<V> {
     ///
     /// `Some(Err(error))` with the error of the last load, when a read would get it: the key fails with no value, or
     /// with a value that expired. It comes once per row of failures, and at the expiry of the value while the key
-    /// fails. A failure while a value is served gives nothing.
+    /// fails, which the key's worker tells. A failure while a value is served gives nothing.
     pub async fn next(&mut self) -> Option<Result<V, Error>> {
         loop {
             // Its cache dropped: the key's entry, which held what this follower is told, is gone.
@@ -120,26 +121,13 @@ impl<V: Clone> Changes<V> {
             let failing = failure.is_some();
             // The value kept, unless it expired while the key fails: a read then gets the failure.
             let served = kept.filter(|kept| !failing || kept.usable(Instant::now()));
-            // Off a runtime there is no timer to wake at the expiry, which the next pass then tells.
-            let expires = served
-                .as_ref()
-                .filter(|_| failing && Handle::try_current().is_ok())
-                .and_then(|kept| kept.usable_until());
 
             if let Some(told) = self.tell(served, failure) {
                 return Some(told);
             }
 
-            // The next change, or the expiry of a failing key's value, which no change of the table tells.
-            match expires {
-                Some(expires) => {
-                    if let Ok(changed) = tokio::time::timeout_at(expires, self.told.changed()).await
-                    {
-                        changed.ok()?;
-                    }
-                }
-                None => self.told.changed().await.ok()?,
-            }
+            // The next change: the key's worker wakes the followers at the expiry of a failing key's value.
+            self.told.changed().await.ok()?;
         }
     }
 

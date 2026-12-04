@@ -1008,7 +1008,7 @@ async fn a_failing_source_whose_value_is_still_served_tells_nothing() {
     assert_eq!(told(&mut late, Duration::ZERO).await, [] as [&str; 0]);
 }
 
-// Model: Age, rows 15 and 16, rule F.
+// Model: Age, rows 15, 16 and 22, rule F.
 #[tokio::test(start_paused = true)]
 async fn a_failing_source_is_told_once_its_value_expires_and_its_recovery_once_even_with_the_same_value()
  {

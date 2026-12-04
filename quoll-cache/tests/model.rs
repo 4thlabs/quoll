@@ -771,7 +771,8 @@ impl Model {
             Op::Advance(i) => {
                 self.now += ADVANCES[i as usize];
 
-                // Rule F: a failing key's value that expires leaves its followers no value served, only the failure.
+                // Rule F, row 22: a failing key's value that expires leaves its followers no value served, only the
+                // failure.
                 let keys: Vec<u8> = self.entries.keys().copied().collect();
 
                 for k in keys {
