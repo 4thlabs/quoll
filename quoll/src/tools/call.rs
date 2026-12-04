@@ -19,7 +19,7 @@ use super::Limits;
 use super::catalog::{Body as BodyKind, Place, Scheme, Stream, Tool};
 use super::json::{Fields, Json};
 use super::output::Output;
-use crate::__private::auth::query_pairs;
+use crate::__private::auth::{pair_key, query_pairs};
 use crate::__private::framing::{EventStream, Framing, JsonLineStream, Piece, TooLong};
 use crate::__private::server::Logged;
 use crate::__private::text::write::to_text;
@@ -77,36 +77,66 @@ pub(super) struct Passed {
     pub(super) query: Vec<String>,
 }
 
+/// The places of a request that the schemes of `tool`'s route read, each once: `Authorization`, a header scheme's
+/// header, `Cookie`, and the query keys of its query schemes.
+#[derive(Debug, Default)]
+struct Places<'a> {
+    /// The headers the schemes read.
+    headers: Vec<HeaderName>,
+    /// The query keys the schemes read, decoded.
+    keys: Vec<&'a str>,
+}
+
+impl<'a> Places<'a> {
+    /// The places the schemes of `tool`'s route read.
+    fn of(tool: &'a Tool) -> Self {
+        let mut places = Self::default();
+
+        for (_, scheme) in &tool.schemes {
+            let name = match scheme {
+                Scheme::Http(_) | Scheme::OpenId(_) => AUTHORIZATION,
+                Scheme::Header(name) => name.clone(),
+                Scheme::Cookie(_) => COOKIE,
+                Scheme::Query(key) => {
+                    if !places.keys.contains(&key.as_str()) {
+                        places.keys.push(key);
+                    }
+
+                    continue;
+                }
+            };
+
+            if !places.headers.contains(&name) {
+                places.headers.push(name);
+            }
+        }
+
+        places
+    }
+
+    /// Whether a scheme reads `pair`, a pair of a query as it is written: its key, decoded as the scheme decodes it,
+    /// is one of theirs.
+    fn read(&self, pair: &str) -> bool {
+        pair_key(pair).is_some_and(|key| self.keys.contains(&key.as_str()))
+    }
+}
+
 /// The credentials of `caller` that `tool`'s route takes, for each of its schemes, each once: `Authorization`, a
 /// header scheme's header, the whole `Cookie` as written, and every pair of the query whose key a query scheme reads,
 /// as written. A route gets no credential of a scheme it does not take.
 pub(super) fn passed(tool: &Tool, caller: &Caller) -> Passed {
+    let places = Places::of(tool);
     let mut passed = Passed::default();
-    let mut keys: Vec<&str> = Vec::new();
 
-    for (_, scheme) in &tool.schemes {
-        let name = match scheme {
-            Scheme::Http(_) | Scheme::OpenId(_) => AUTHORIZATION,
-            Scheme::Header(name) => name.clone(),
-            Scheme::Cookie(_) => COOKIE,
-            // Each key once, but each of its pairs: a key given twice, even with one value, is the scheme's to
-            // refuse, as it refuses it over HTTP.
-            Scheme::Query(key) => {
-                if !keys.contains(&key.as_str()) {
-                    keys.push(key);
-                    passed
-                        .query
-                        .extend(query_pairs(&caller.query, key).map(str::to_owned));
-                }
+    // Each key once, but each of its pairs: a key given twice, even with one value, is the scheme's to refuse, as it
+    // refuses it over HTTP.
+    for key in places.keys {
+        passed
+            .query
+            .extend(query_pairs(&caller.query, key).map(str::to_owned));
+    }
 
-                continue;
-            }
-        };
-
-        if passed.headers.contains_key(&name) {
-            continue;
-        }
-
+    for name in places.headers {
         for value in caller.headers.get_all(&name) {
             passed.headers.append(name.clone(), value.clone());
         }
@@ -277,14 +307,21 @@ fn request(
         ..
     } = caller;
 
-    // An argument of the route wins over the caller's header of its name.
-    for name in credentials.keys() {
-        if !headers.contains_key(name) {
-            for value in credentials.get_all(name) {
-                headers.append(name.clone(), value.clone());
-            }
-        }
+    // The route's credentials are the caller's alone, whatever the arguments wrote: a struct written whole, a
+    // flattened map or a header argument cannot carry one. So every place a scheme reads is emptied first.
+    let places = Places::of(tool);
+
+    for name in &places.headers {
+        headers.remove(name);
     }
+
+    headers.extend(credentials);
+
+    let query = query
+        .iter()
+        .flat_map(|query| query.split('&'))
+        .filter(|pair| !pair.is_empty() && !places.read(pair))
+        .map(str::to_owned);
 
     for name in ORIGIN_HEADERS {
         if let Some(value) = outer.get(&name)
@@ -298,7 +335,7 @@ fn request(
         headers.insert(HOST, host);
     }
 
-    let pairs: Vec<String> = query.into_iter().chain(keys).collect();
+    let pairs: Vec<String> = query.chain(keys).collect();
     let uri = match pairs.is_empty() {
         true => path,
         false => format!("{path}?{}", pairs.join("&")),

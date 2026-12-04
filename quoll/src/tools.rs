@@ -20,10 +20,11 @@
 //!   the same values: a `null` or a missing argument is a `None`, which the route answers for, and an integral number,
 //!   `3.0`, is the integer `3`. It is sent to the router with the caller's credentials of the route's own schemes,
 //!   each once: `Authorization`, a header scheme's header, the whole `Cookie`, and over MCP a query scheme's key from
-//!   the endpoint's URL; with `Host`, or the authority of an HTTP/2 request, `Origin` and `Sec-Fetch-Site`. An answer
-//!   of the route is the call's [`Output`], its body as text, an error from 400 on. A call never fails: an unknown
-//!   tool, arguments that are not an object, or a value the client refuses to write, as a path segment `..`, are an
-//!   [`Output`] too, which tells the model what it did wrong.
+//!   the endpoint's URL; with `Host`, or the authority of an HTTP/2 request, `Origin` and `Sec-Fetch-Site`. Those
+//!   credentials are the caller's alone: a scheme's key that the arguments write, as a flattened map can, is taken
+//!   out of the request first. An answer of the route is the call's [`Output`], its body as text, an error from 400
+//!   on. A call never fails: an unknown tool, arguments that are not an object, or a value the client refuses to
+//!   write, as a path segment `..`, are an [`Output`] too, which tells the model what it did wrong.
 //! - **A stream**, `Events<T>` or `JsonLines<T>`, gives the items sent within a window, `{"items": [...], "ended":
 //!   false}`, `ended` being whether the stream reached its end, as far as the call saw: a window its last item fills
 //!   before the end comes says `false`. The tool takes `max_items`, 20 by default, and `max_seconds`, 5 by default,
