@@ -35,6 +35,8 @@ quoll::api! {
         GET "/issues?labels={labels}&state={state}"
             => list(#[join(",")] labels: Vec<String>, state: Option<State>) -> Listed;
         GET "/spaced?ids={ids}" => spaced(#[join(" ")] ids: Vec<u32>) -> Vec<u32>;
+        GET "/words?q={q}&words={words}"
+            => words(q: String, #[join(" ")] words: Vec<String>) -> Vec<String>;
         GET "/piped?page={page}&states={states}&tag={tags}"
             => piped(page: u32, #[join("|")] states: Vec<State>, tags: Vec<String>) -> Vec<State>;
     }
@@ -49,6 +51,10 @@ impl IssuesServer for App {
 
     async fn spaced(&self, ids: Vec<u32>) -> Result<Response<Vec<u32>>> {
         Ok(Response::new(ids))
+    }
+
+    async fn words(&self, _q: String, words: Vec<String>) -> Result<Response<Vec<String>>> {
+        Ok(Response::new(words))
     }
 
     async fn piped(
@@ -151,6 +157,20 @@ async fn the_client_writes_the_separator_between_escaped_values() {
             ),
         )
         .route(
+            "/api/words",
+            get(
+                |Shared(queries): Shared<Arc<Mutex<Vec<String>>>>, uri: Uri| async move {
+                    let query = uri.query().unwrap_or_default().to_owned();
+                    queries
+                        .lock()
+                        .expect("no test panics while holding it")
+                        .push(query);
+
+                    axum::Json(Vec::<String>::new())
+                },
+            ),
+        )
+        .route(
             "/api/piped",
             get(
                 |Shared(queries): Shared<Arc<Mutex<Vec<String>>>>, uri: Uri| async move {
@@ -195,6 +215,13 @@ async fn the_client_writes_the_separator_between_escaped_values() {
     api.issues().list(Vec::new(), None).await.unwrap();
     api.issues().spaced(vec![1, 22]).await.unwrap();
     api.issues()
+        .words(
+            "a b+c".into(),
+            vec!["x+y".into(), "50%".into(), "é".into(), "a&b|c".into()],
+        )
+        .await
+        .unwrap();
+    api.issues()
         .piped(
             2,
             vec![State::Open, State::InReview],
@@ -210,6 +237,7 @@ async fn the_client_writes_the_separator_between_escaped_values() {
             "state=open&labels=bug,good%20first,a%26b%7Cc",
             "",
             "ids=1%2022",
+            "q=a+b%2Bc&words=x%2By%2050%25%20%C3%A9%20a%26b%7Cc",
             "page=2&tag=x&tag=y&states=open|in_review",
             "page=3",
         ]
