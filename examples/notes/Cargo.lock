@@ -1468,7 +1468,7 @@ dependencies = [
 
 [[package]]
 name = "quoll"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "axum",
  "backon",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "quoll-cache"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "futures-util",
  "hashbrown",
@@ -1512,7 +1512,7 @@ dependencies = [
 
 [[package]]
 name = "quoll-macros"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1521,7 +1521,7 @@ dependencies = [
 
 [[package]]
 name = "quoll-redact"
-version = "0.14.0"
+version = "0.15.0"
 
 [[package]]
 name = "quote"

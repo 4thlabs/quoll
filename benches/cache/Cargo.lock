@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "quoll-cache"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "futures-util",
  "hashbrown 0.17.2",

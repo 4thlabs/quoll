@@ -12,16 +12,18 @@ quoll is used from git, at a version's tag:
 
 ```toml
 [dependencies]
-quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.14.0" }
+quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.15.0" }
 ```
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-04
+
 ### Changed
 
-- **`server::cors(["https://*.example.com"])` allows the subdomains of `example.com`**, at any depth, where it matched
+- **Breaking: `server::cors(["https://*.example.com"])` allows the subdomains of `example.com`**, at any depth, where it matched
   nothing; `https://*.com`, `https://app-*.example.com` and the other dead forms fail at start-up ([#188](https://github.com/4thlabs/quoll/issues/188)).
-- **A `warm()` key of quoll-cache whose load fails with no value kept is tried again at its wait**, with no reader; an
+- **Breaking: a `warm()` key of quoll-cache whose load fails with no value kept is tried again at its wait**, with no reader; an
   `Expiry` whose policy for `None` is not warm opts out ([#189](https://github.com/4thlabs/quoll/issues/189)).
 
 ## [0.14.0] - 2026-12-04
@@ -212,7 +214,8 @@ keeps a frontend in sync with it. It needs Rust 1.91 or later.
 - **Serving the page**: `server::builder().page(dir)` serves a built page beside the api, on one origin. A page's
   router gets `index.html` for its paths, and the files Vite names by their hash are cached for a year.
 
-[Unreleased]: https://github.com/4thlabs/quoll/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/4thlabs/quoll/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/4thlabs/quoll/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/4thlabs/quoll/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/4thlabs/quoll/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/4thlabs/quoll/compare/v0.11.0...v0.12.0
