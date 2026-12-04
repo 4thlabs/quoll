@@ -770,9 +770,15 @@ fn reference(name: &str) -> Value {
 }
 
 /// The parameters of a query struct, named `name`, whose schema is `schema`: one per field, sorted by name, when it is
-/// a plain object; else one parameter holding it, written as a form.
+/// a plain object; else one parameter holding it, written as a form. An object that takes keys beside its fields, as a
+/// flattened map, is not plain: a parameter per field would lose those keys.
 fn unfold(name: &str, schema: Value) -> Vec<(String, &'static str, Value)> {
+    let closed = schema.get("patternProperties").is_none()
+        && schema
+            .get("additionalProperties")
+            .is_none_or(|extra| *extra == Value::Bool(false));
     let plain = schema.get("type") == Some(&Value::from("object"))
+        && closed
         && ["allOf", "anyOf", "oneOf", "$ref"]
             .iter()
             .all(|key| schema.get(key).is_none());
@@ -1127,6 +1133,35 @@ mod tests {
                 json!({ "name": "filter", "in": "query", "required": false, "style": "form", "explode": true, "schema": schema })
             )]
         );
+    }
+
+    #[test]
+    fn a_query_struct_that_takes_other_keys_is_one_form() {
+        let open = [
+            json!({ "type": "object", "properties": { "label": { "type": "string" } }, "additionalProperties": { "type": "string" } }),
+            json!({ "type": "object", "properties": {}, "additionalProperties": true }),
+            json!({ "type": "object", "properties": {}, "patternProperties": { "^x-": { "type": "string" } } }),
+        ];
+
+        for schema in open {
+            assert_eq!(
+                unfold("filter", schema.clone()),
+                vec![(
+                    "filter".to_owned(),
+                    "query",
+                    json!({ "name": "filter", "in": "query", "required": false, "style": "form", "explode": true, "schema": schema })
+                )]
+            );
+        }
+
+        let closed = json!({ "type": "object", "properties": { "label": { "type": "string" } }, "additionalProperties": false });
+
+        let names: Vec<String> = unfold("filter", closed)
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+
+        assert_eq!(names, ["label"]);
     }
 
     #[test]

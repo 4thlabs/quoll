@@ -22,6 +22,7 @@ use super::output::Output;
 use crate::__private::auth::query_pairs;
 use crate::__private::framing::{EventStream, Framing, JsonLineStream, Piece, TooLong};
 use crate::__private::server::Logged;
+use crate::__private::text::write::to_text;
 use crate::__private::write::{Parts, Writer};
 use crate::server::RequestId;
 use crate::server::timeout::{Timeout, past_deadline};
@@ -404,13 +405,16 @@ fn written(tool: &Tool, arguments: &Map<String, Value>) -> crate::Result<Parts> 
     match (tool.body, arguments.get("body")) {
         (Some(BodyKind::Json), body) => writer.json(&Json(body), info.fields)?,
         (Some(BodyKind::Form), body) => writer.form(&Json(body), info.fields)?,
-        (Some(BodyKind::Text), Some(Value::String(text))) => writer.text(text.clone()),
-        (Some(BodyKind::Text), _) => {
-            return Err(crate::Error::misuse(
-                "the argument `body` is the route's text: write it as a string",
-                None,
-            ));
-        }
+        // A number or a boolean is the text it is written as, as in a path or a header: the route takes it.
+        (Some(BodyKind::Text), body) => match to_text(&Json(body)) {
+            Some(Some(text)) => writer.text(text),
+            Some(None) | None => {
+                return Err(crate::Error::misuse(
+                    "the argument `body` is the route's text: write it as a string",
+                    None,
+                ));
+            }
+        },
         (None, _) => {}
     }
 

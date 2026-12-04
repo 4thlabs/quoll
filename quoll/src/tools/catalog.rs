@@ -1,6 +1,9 @@
 //! The tools of a contract: one per route, read from the `&'static Api` its OpenAPI document was built from, with
 //! where each argument goes in the route's request and the schemes whose credentials a call passes on. The document
-//! gives what the model reads: each tool's description and the schemas of its arguments.
+//! gives what the model reads: each tool's description and the schemas of its arguments. It gives the fields of a query
+//! struct too, which the `Api` holds as one schema: the document's parameters are written from that schema, with the
+//! names serde writes, and a struct that takes keys beside its fields, a flattened map, is one parameter, written
+//! whole.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

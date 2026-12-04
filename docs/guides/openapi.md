@@ -80,7 +80,8 @@ it runs the generator that the workspace names. [The TypeScript guide](typescrip
   tagged with its group. The first paragraph of a route's `///` comment is its summary, and the rest is its
   description. A group's comment describes its tag, and the api's comment describes the document.
 - **Parameters**: path parameters, query keys and headers, required unless an `Option` or a `Vec`. A query struct is
-  unfolded into one parameter per field. A [joined list](contract.md#joined-lists) is a parameter with
+  unfolded into one parameter per field. One that takes other keys beside its fields, with a `#[serde(flatten)]`
+  map, is one parameter written as a form, so that its other keys are not lost. A [joined list](contract.md#joined-lists) is a parameter with
   `explode: false`, in the style of its separator: `form`, `spaceDelimited` or `pipeDelimited`. A fixed header,
   `#[header("name" = value)]`, is a header parameter that is not required. Its schema is its value, as a `const`.
   There are two exceptions. `Accept`, `Content-Type` and `Authorization` are not, because OpenAPI describes them in

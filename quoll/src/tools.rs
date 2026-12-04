@@ -287,9 +287,11 @@ impl Tools {
     /// `arguments` is an object, `{"id": 3}`, or its JSON text, as OpenAI gives a call's `arguments`. The future it
     /// gives holds none of what it is given, and is `Send`.
     ///
-    /// The call never fails: a tool that is not exposed answers as one that does not exist, and arguments the
-    /// contract's client would refuse to write answer with what the model must write, each an [`Output`] that
-    /// [`is_error`](Output::is_error) and with no [`status`](Output::status).
+    /// The call never fails: a tool that is not exposed answers as one that does not exist, and a mistake of the
+    /// model's answers with what it must write instead, each an [`Output`] that [`is_error`](Output::is_error) and
+    /// with no [`status`](Output::status). The mistakes are those [`Output::status`] lists: arguments that are not an
+    /// object, a window that is not a number, a text body that is `null`, a list or an object, and a value the
+    /// contract's client refuses to write.
     ///
     /// `caller` gives headers alone: a query scheme's key is passed on over MCP only, from the endpoint's URL. The
     /// route's request carries no extension of a request of the app's, so no `RequestId` and no deadline: a call

@@ -29,7 +29,7 @@ pub(crate) struct Known {
 pub(crate) struct ResultKind {
     /// The function of `quoll::__private::server` that answers it.
     pub(crate) answer: &'static str,
-    /// The content type the client asks for, a constant of `quoll::__private::client`.
+    /// The content type a call asks for, a constant of `quoll::__private::group`, which `RouteInfo.accept` names.
     pub(crate) accept: &'static str,
     /// The method of the client's `Answer` that reads it.
     pub(crate) read: &'static str,
