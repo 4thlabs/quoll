@@ -75,8 +75,9 @@ impl Tools {
     /// The router of the MCP endpoint at `path`, which serves the exposed tools over streamable HTTP, merged with the
     /// api's at the root: `api.merge(tools.mcp("/mcp")?)`.
     ///
-    /// - Each `tools/call` goes to the route, as [`call`](Self::call) does, with the credentials, the `Host`, the
-    ///   `Origin` and the `Sec-Fetch-Site` of the MCP request, a query scheme's key from its URL, and its extensions:
+    /// - Each `tools/call` goes to the route, as [`call`](Self::call) does, with the MCP request's credentials of the
+    ///   route's own schemes, a query scheme's key from its URL included, its `Host`, or its URI's authority when it
+    ///   has none, as over HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions:
     ///   the route reads the `RequestId` of `server::request_id`, and is bounded by the deadline of
     ///   `server::timeout`, past which it answers its 503 as an error of the tool.
     /// - The paths axum matched for the MCP request are left out, so that a layer of the api sees the route's own.

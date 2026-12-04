@@ -20,7 +20,8 @@
 //!   route's `///` is its summary, the rest its description; a group's is the description of its tag, the api's the
 //!   document's.
 //! - **Parameters**: a query struct is unfolded, one query parameter per field, or is one parameter, written as a
-//!   form, when its schema is not a plain object. An `Option` and a `Vec` are not required, and a parameter is never
+//!   form, when its schema is not a plain object or takes keys beside its fields, as a flattened map. An `Option` and
+//!   a `Vec` are not required, and a parameter is never
 //!   `null`. The key of a query scheme is the credential, which the security describes, never a parameter.
 //! - **Bodies**: JSON, a form, `text/plain`, or `application/octet-stream` for `Bytes`, which accept any media type but
 //!   the three a browser sends to another site without asking.

@@ -35,6 +35,16 @@ pub struct Filter {
     pub page: Option<u32>,
 }
 
+/// A query struct that takes keys beside its fields, which the document cannot list.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Loose {
+    /// The label of the items.
+    pub label: Option<String>,
+    /// Any other key.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, String>,
+}
+
 quoll::api! {
     /// A shop.
     #[header("X-Api-Version" = "2")]
@@ -49,6 +59,7 @@ quoll::api! {
             => joined(#[join(",")] labels: Vec<String>, #[join("|")] ids: Vec<u32>, #[join(" ")] words: Vec<String>)
             -> Vec<Item>;
         GET "/search" => search(query filter: Filter) -> Vec<Item>;
+        GET "/loose" => loose(query filter: Loose) -> Vec<Item>;
         GET "/paged" => paged(header("X-Page") page: u32, header("X-Note") note: Option<String>) -> Text;
         POST "/items" => add(item: Item) -> Created<Item>;
         #[body("kind" = "a")]
@@ -173,6 +184,10 @@ async fn a_tool_call_sends_the_request_of_the_contracts_client() {
             json!({ "labels": ["bug", "a b"], "ids": [1, 2], "words": ["x+y", "z"] }),
         ),
         ("items_search", json!({ "label": "new", "page": 2 })),
+        (
+            "items_loose",
+            json!({ "filter": { "label": "a", "x": "1" } }),
+        ),
         ("items_paged", json!({ "X-Page": 7 })),
         (
             "items_add",
@@ -228,12 +243,20 @@ async fn a_tool_call_sends_the_request_of_the_contracts_client() {
                     })
                     .await,
             ),
-            3 => drop(items.paged(7, None).await),
-            4 => drop(items.add(item()).await),
-            5 => drop(items.kind(item()).await),
-            6 => drop(items.patch(Some(item())).await),
-            7 => drop(items.patch(None).await),
-            8 => drop(
+            3 => drop(
+                items
+                    .loose(Loose {
+                        label: Some("a".into()),
+                        extra: BTreeMap::from([("x".into(), "1".into())]),
+                    })
+                    .await,
+            ),
+            4 => drop(items.paged(7, None).await),
+            5 => drop(items.add(item()).await),
+            6 => drop(items.kind(item()).await),
+            7 => drop(items.patch(Some(item())).await),
+            8 => drop(items.patch(None).await),
+            9 => drop(
                 items
                     .form(Form(Item {
                         name: "milk & jar".into(),
@@ -241,11 +264,11 @@ async fn a_tool_call_sends_the_request_of_the_contracts_client() {
                     }))
                     .await,
             ),
-            9 => drop(items.note(4, Text("a note".into())).await),
-            10 => drop(items.remove(5).await),
-            11 => drop(items.events().await),
-            12 => drop(items.lines().await),
-            13 => drop(items.keyed().await),
+            10 => drop(items.note(4, Text("a note".into())).await),
+            11 => drop(items.remove(5).await),
+            12 => drop(items.events().await),
+            13 => drop(items.lines().await),
+            14 => drop(items.keyed().await),
             _ => unreachable!("a call per case"),
         }
 
@@ -292,4 +315,75 @@ async fn an_integral_float_is_written_as_its_integer() {
         taken(&recorded, "items_get").1,
         "/shop/items/3/names/n?page=2"
     );
+}
+
+#[tokio::test]
+async fn the_keys_of_a_flattened_map_reach_the_route() {
+    let (router, recorded) = recorder();
+    let tools = Tools::new(Shop::openapi(), router).all();
+
+    let output = tools
+        .call(
+            "items_loose",
+            json!({ "filter": { "label": "a", "x": "1" } }),
+            &HeaderMap::new(),
+        )
+        .await;
+
+    assert_eq!(
+        output.status(),
+        Some(StatusCode::NO_CONTENT),
+        "{}",
+        output.text()
+    );
+    assert_eq!(taken(&recorded, "items_loose").1, "/shop/loose?label=a&x=1");
+}
+
+#[tokio::test]
+async fn a_number_or_a_boolean_is_the_text_of_a_text_body() {
+    let (router, recorded) = recorder();
+    let tools = Tools::new(Shop::openapi(), router).all();
+
+    for (body, text) in [(json!(42), "42"), (json!(true), "true"), (json!(2.0), "2")] {
+        let output = tools
+            .call(
+                "items_note",
+                json!({ "id": 4, "body": body }),
+                &HeaderMap::new(),
+            )
+            .await;
+
+        assert_eq!(
+            output.status(),
+            Some(StatusCode::NO_CONTENT),
+            "{}",
+            output.text()
+        );
+        assert_eq!(taken(&recorded, "items_note").3, text.as_bytes());
+    }
+
+    // A text has no `None`, and a list or an object is no text: the model wrote what the route cannot read.
+    for body in [json!(null), json!(["a"]), json!({ "a": 1 })] {
+        let output = tools
+            .call(
+                "items_note",
+                json!({ "id": 4, "body": body }),
+                &HeaderMap::new(),
+            )
+            .await;
+
+        assert_eq!(output.status(), None, "{body}");
+        assert!(
+            output.text().contains("write it as a string"),
+            "{}",
+            output.text()
+        );
+    }
+
+    let output = tools
+        .call("items_note", json!({ "id": 4 }), &HeaderMap::new())
+        .await;
+
+    assert_eq!(output.status(), None);
+    assert!(recorded.lock().unwrap().is_empty());
 }

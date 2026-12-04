@@ -142,7 +142,9 @@ naming it is the same error, with the reason.
   A route with no doc is described as `GET /api/notes/{id}`, which tells a model little. Write a doc on each route you
   expose.
 - **Its arguments** are one JSON object. The path, query and header parameters keep their names, and each field of a
-  query struct is an argument of its own. The body is the argument `body`. The fixed fields of a body,
+  query struct is an argument of its own. A query struct that takes other keys beside its fields, with a
+  `#[serde(flatten)]` map, is one argument, an object of its fields and its other keys. The body is the argument
+  `body`. The fixed fields of a body,
   `#[body("kind" = "a")]`, are no part of it: the call writes them, as the client does.
 - **A name the tool's schema cannot hold** is written in its grammar, as the Messages API takes a key: each character
   outside `A-Z`, `a-z`, `0-9`, `_`, `.` and `-` is `_`, and 64 characters at most. `filter[name]` is the argument
@@ -175,6 +177,7 @@ arguments.
   route answers for it, as it answers the client: an `Option<T>` body takes it, and another type refuses it with its
   400.
 - An integral number is the integer it stands for: `3.0` is written `3`, as JSON Schema counts it an integer.
+- A number or a boolean is its text where the route reads text: a path, a header or a text body. `42` is `42`.
 - What the client refuses to write is the model's mistake, with the client's reason. That is a path argument that is
   missing, empty, `.` or `..`, a header with a line break or a blank at either end, a query value that nests an
   object, or a joined value that holds its separator.
@@ -184,8 +187,8 @@ The `Output` holds the answer:
 - `text()` is the answer's body, the route's JSON or its problem;
 - `is_error()` is whether the call failed, an error status included;
 - `status()` is the route's status, or `None` when the model erred and no route was called: an unknown tool,
-  arguments that are not an object, a window that is not a number, a text body that is not a string, or what the
-  client refuses to write. Give the text back to the model either way: it says what to fix.
+  arguments that are not an object, a window that is not a number, a text body that is `null`, a list or an object,
+  or what the client refuses to write. Give the text back to the model either way: it says what to fix.
 
 A tool that is not exposed answers word for word like one that does not exist, `Unknown tool: notes_remove`.
 
@@ -193,7 +196,8 @@ A tool that is not exposed answers word for word like one that does not exist, `
 the user's own request:
 
 - the credentials of the route's own schemes, each once: `Authorization`, a header scheme's header, and the whole
-  `Cookie` as the caller sent it. A route gets none of a scheme it does not take, and a public route none at all;
+  `Cookie` as the caller sent it. A route gets none of a scheme it does not take, and a route with no `#[auth]` none
+  at all;
 - `Host`, `Origin` and `Sec-Fetch-Site`, so that a cookie route's origin check holds.
 
 No other header is passed on. A header argument of the route wins over the caller's header of its name. A query
