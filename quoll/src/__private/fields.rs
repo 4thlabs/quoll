@@ -290,6 +290,104 @@ mod tests {
         }
     }
 
+    /// The bytes the client writes for a body with fixed fields, as JSON and as a form, recorded before the writer
+    /// moved out of the client: a struct with a `None` field, a renamed field, a field left out, one the fixed fields
+    /// replace, a flattened field, and an empty struct.
+    #[cfg(any(feature = "server", feature = "client"))]
+    #[test]
+    fn the_bytes_of_a_body_with_fixed_fields_are_the_ones_the_client_wrote() {
+        const FIXED: &[Field] = &[
+            Field {
+                name: "stream",
+                value: Value::Bool(true),
+            },
+            Field {
+                name: "kind",
+                value: Value::Str("a b&c"),
+            },
+            Field {
+                name: "n",
+                value: Value::Int(-2),
+            },
+            Field {
+                name: "big",
+                value: Value::Uint(u64::MAX),
+            },
+            Field {
+                name: "t",
+                value: Value::Float(0.5),
+            },
+        ];
+
+        #[derive(Serialize)]
+        struct Plain {
+            model: &'static str,
+            note: Option<String>,
+            #[serde(rename = "max_tokens")]
+            limit: u32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            seed: Option<u32>,
+            stream: bool,
+        }
+
+        #[derive(Serialize)]
+        struct Empty {}
+
+        /// The body `value` with the fixed fields, as JSON and as a form.
+        fn written<T: Serialize>(value: &T) -> (String, String) {
+            let json = serde_json::to_string(&With::new(value, FIXED)).unwrap();
+            let form = serde_html_form::to_string(With::new(value, FIXED)).unwrap();
+
+            (json, form)
+        }
+
+        let plain = Plain {
+            model: "m é",
+            note: None,
+            limit: 7,
+            seed: None,
+            stream: false,
+        };
+        let flattened = Flattened {
+            model: "m",
+            extra: BTreeMap::from([("stream", 3), ("x", 4)]),
+        };
+
+        assert_eq!(
+            written(&plain),
+            (
+                r#"{"stream":true,"kind":"a b&c","n":-2,"big":18446744073709551615,"t":0.5,"model":"m é","note":null,"max_tokens":7}"#.to_owned(),
+                "stream=true&kind=a+b%26c&n=-2&big=18446744073709551615&t=0.5&model=m+%C3%A9&max_tokens=7".to_owned(),
+            )
+        );
+        assert_eq!(
+            written(&flattened),
+            (
+                r#"{"stream":true,"kind":"a b&c","n":-2,"big":18446744073709551615,"t":0.5,"model":"m","x":4}"#.to_owned(),
+                "stream=true&kind=a+b%26c&n=-2&big=18446744073709551615&t=0.5&model=m&x=4".to_owned(),
+            )
+        );
+        assert_eq!(
+            written(&Empty {}),
+            (
+                r#"{"stream":true,"kind":"a b&c","n":-2,"big":18446744073709551615,"t":0.5}"#
+                    .to_owned(),
+                "stream=true&kind=a+b%26c&n=-2&big=18446744073709551615&t=0.5".to_owned(),
+            )
+        );
+        assert_eq!(
+            written(&Plain {
+                note: Some("n".to_owned()),
+                seed: Some(3),
+                ..plain
+            }),
+            (
+                r#"{"stream":true,"kind":"a b&c","n":-2,"big":18446744073709551615,"t":0.5,"model":"m é","note":"n","max_tokens":7,"seed":3}"#.to_owned(),
+                "stream=true&kind=a+b%26c&n=-2&big=18446744073709551615&t=0.5&model=m+%C3%A9&note=n&max_tokens=7&seed=3".to_owned(),
+            )
+        );
+    }
+
     #[test]
     fn a_key_written_as_text_is_left_out_as_its_text() {
         const ONE: &[Field] = &[Field {
