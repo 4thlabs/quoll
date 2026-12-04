@@ -1,7 +1,7 @@
 # Caching
 
 > [!NOTE]
-> **Validated** by the maintainer on 2026-12-03.
+> **Validated** by the maintainer on 2026-12-04.
 
 **`quoll-cache`** keeps values on the server: any async call of the app, kept in a `Cache` field of its state. A value
 is loaded once, read by many, and kept by time, by event, or by both. It is a crate of its own, in this repository,
@@ -172,10 +172,10 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | 6 | `refresh` | any | a load asked, with the awaiter | the awaiter, when that load ends | one load, once the running one ends |
 | 7 | `refresh_after(w)` | any, `w` under 100 years | the window ends at its current end, or at `now + w` if there is none | nobody | one load, at the window's end |
 | 8 | `refresh_after(w)` | `w` of 100 years or more | as it was, with no entry made | nobody | nothing |
-| 9 | `changes` | any, absent included | one more follower; a key made evicts nothing | its first `next()`: the error if the key is failing, else the value kept, else nothing yet | while followed, warm reloads (see Warm): with no value, a load at its reload time, at once when none of its loads has ended |
-| 10 | `next()` | any | as it was: a call of the key | the follower: the next state it did not give (rule F) | nothing more |
+| 9 | `changes` | any, absent included | one more follower; a key made evicts nothing | its first `next()`: the value served (rule F), else the error if the key is failing, else nothing yet | while followed, warm reloads (see Warm): with no value, a load at its reload time, at once when none of its loads has ended |
+| 10 | `next()` | any | as it was: a call of the key | the follower: the next state it did not give, as the state changes or as a failing key's value expires (rule F) | nothing more |
 | 11 | a `Changes` dropped | the last follower | no followers, the key read last, with no value in a cache of capacity zero, and absent if nothing is left; then row 19; while the follower's thread unwinds, neither the value goes nor row 19 runs, and a key with no worker keeps its entry, empty or with its value in a cache of capacity zero, until row 19 picks it | nobody | the reloads its following made stop |
-| 12 | `invalidate`, a tag, a predicate | any | no value, no policy of no value (Warm) and no window; the failure, the wait and when the last load ended stay, as the key's; the asked load, the worker and the followers stay, with the running load as an orphan; absent if none of them is left | the followers: no value, which tells them nothing (rule F); the readers of the orphan: its outcome | once the orphan ends, the asked load, else the reload of a followed key (Reload time) |
+| 12 | `invalidate`, a tag, a predicate | any | no value, no policy of no value (Warm) and no window; the failure, the wait and when the last load ended stay, as the key's; the asked load, the worker and the followers stay, with the running load as an orphan; absent if none of them is left | the followers: no value, which tells them nothing unless the key is failing, then its error (rule F); the readers of the orphan: its outcome | once the orphan ends, the asked load, else the reload of a followed key (Reload time) |
 | 13 | the last `Cache` dropped | any | absent | the followers: `None`; the readers of an asked load: an `Error`, "dropped" | the running loads end, for their readers |
 | 14 | the key is due | a worker, idle | the load runs: the asked one, else the window's, else the warm reload; a window that has ended joins the asked load | nobody | that load: the asked load's own load if it has one, else the cache's, given the key as the entry stores it |
 | 15 | a load ends with a value | its key's load | the value kept (see Kept), not failing, its last load ended now; then row 19 | its readers: the value; the followers: rule F | what is due next |
@@ -186,12 +186,14 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | 20 | the worker's runtime stops | a worker | no worker, and no load running or asked; the value, the window and the followers stay, and with any of them the failure, the wait, when the last load ended and the policy of no value; absent if none of them is left; then row 19 | the readers of those loads: an `Error`, "dropped" | the key's next call, or a follower waiting in `next()`, starts a worker |
 | 21 | the key is not due | a worker, idle | no worker, and absent if nothing is left | nobody | nothing |
 
-**Rule F** says what a follower is told. The state a follower sees is the value kept, and whether the key is failing.
-A follower that waits in `next()` is told the state as soon as it changes, and only the latest state:
+**Rule F** says what a follower is told: what a read gets. The **value served** is the value kept, unless the key is
+failing and the value is expired: a read then gets the failure. A follower that waits in `next()` is told the state as
+soon as it changes, or as a failing key's value expires, and only the latest state:
 
-- if the key is failing and the follower did not give that failure, it gets `Err` with the error;
-- otherwise, if a value is kept, the follower gets `Ok` with it when it gave nothing yet, gave a failure, or gave
-  another value that differs by `PartialEq`;
+- if a value is served, the follower gets `Ok` with it when it gave nothing yet, gave a failure, or gave another value
+  that differs by `PartialEq`; a failure while a value is served tells nothing;
+- otherwise, if the key is failing and the follower did not give a failure since its last value, it gets `Err` with
+  the error;
 - once its cache is dropped, it gets `None`, even if it never read the state before. A followed key is never absent:
   an invalidation keeps its followers (row 12), and no eviction takes it (row 19).
 
@@ -221,7 +223,7 @@ A follower that waits in `next()` is told the state as soon as it changes, and o
 | --- | --- |
 | a `fresh` of zero, no `stale` | expired at once (Age), and kept as any value is (Kept): a read loads again (row 4), and the readers of one load share it (row 3); the last value of each key stays until it is evicted (row 19), up to 10 000 keys by default |
 | a `fresh` of zero with `warm()` | not warm (Warm): `Policy::fresh(Duration::ZERO).warm()` is `Policy::fresh(Duration::ZERO)` |
-| a `fresh` of zero, followed | warm only while failing (Warm): after a failed load, a load at the end of the wait, never under 100 ms (Reload time); after a success, no load until a read |
+| a `fresh` of zero, followed | warm only while failing (Warm): after a failed load, a load at the end of the wait, never under 100 ms (Reload time); after a success, no load until a read; its value expired at once, a failure tells its followers the error (rule F) |
 | a tiny `fresh` with `warm()` | the reload time is never under 100 ms after the last load (Reload time): a value fresh for less than about 112 ms is expired for a while before its reload, and a read then waits for a load |
 | `stale(Duration::MAX)`, or no `expire_after` | never expired (Age); after failed loads, the wait doubles from 2 s up to 10 minutes (Wait) |
 | a window, a reload or a wait of 100 years or more | Never: row 8, and no due time |
@@ -468,10 +470,15 @@ async fn main() -> Result<(), quoll_cache::Error> {
 
 ## Changes
 
-- `changes()` follows a value (row 9). Its `next()` gives `Ok` with a value, or `Err` with the error of a load, as
-  rule F says: the state as it is first, then each value that differs by `PartialEq`, the first failure of a row of
-  failures, and the first success after it, even when its value is equal. The source down for 2 h gives one `Err`,
-  whatever the number of failed loads, and one `Ok` when it is back.
+- `changes()` follows a value (row 9). A follower is told what a read gets, as rule F says. Its `next()` gives `Ok`
+  with the value a read is served, failing or not: the state as it is first, then each value that differs by
+  `PartialEq`. It gives `Err` with the error of a load only when a read would get it: the key fails with no value, or
+  with a value that expired. The first value after it is told, even when it is equal.
+- A failure while a value is served is no change: a read still gets the value. With no reader, the cache logs the
+  failure at `WARN` (row 16). A value that expires while its key fails is told then, as `Err`: the follower wakes at its expiry. A card
+  stale for ever whose source is down for 2 h tells nothing. The containers, usable for 180 s, give one `Err` 180 s
+  after their last load, whatever the number of failed loads, and one `Ok` when the source is back. A `next()`
+  polled off a Tokio runtime has no timer to wake with: the expiry is told at the key's next change.
 - It gives the latest state. A value or a failure that came and went while nothing waited is not seen.
 - `next()` gives `None` once the cache is dropped.
 - A follower is a standing demand for its key's value. A followed value is warm: while a `Changes` of a key lives,
@@ -482,7 +489,7 @@ async fn main() -> Result<(), quoll_cache::Error> {
   is a last load too (row 18): a key invalidated in a loop still loads 10 times a second at most. After a failure, it
   loads again at the end of its wait, from the policy that the `Expiry` gives for `None`: 2 s, 4 s, 8 s, up to `fresh`
   or 10 minutes with a plain `Policy` (row 17). An invalidation keeps that wait, and an orphan that fails doubles it.
-  Its followers are told the first failure, then the first success, with no read.
+  With no value served, its followers are told the first failure, then the first success, with no read.
 - A followed key is never evicted: it stays past the capacity, which counts the keys that nobody follows (row 19).
   The memory of a cache grows with the keys that it follows, which the app bounds.
 - Each follower compares, in its own task, the value it is told with the one it gave last: one comparison per
@@ -498,7 +505,7 @@ fn follow(containers: &Cache<Vec<String>>) {
         while let Some(change) = changes.next().await {
             match change {
                 Ok(names) => println!("the containers: {names:?}"),
-                Err(error) => println!("the containers failed to load: {error}"),
+                Err(error) => println!("no containers to serve: {error}"),
             }
         }
     });

@@ -886,7 +886,7 @@ async fn a_warm_value_loads_as_often_followed_or_not() {
 
 // Model: row 9, rule F.
 #[tokio::test(start_paused = true)]
-async fn changes_tell_the_state_first_the_value_or_the_failure_after_it() {
+async fn changes_tell_first_the_value_a_read_is_served_even_after_a_failure() {
     let source = Source::new(SECOND);
     let value = cached(Policy::fresh(60 * SECOND).stale(Duration::MAX), &source);
 
@@ -910,10 +910,30 @@ async fn changes_tell_the_state_first_the_value_or_the_failure_after_it() {
 
     assert_eq!(
         next(&mut failing.changes()).await,
-        Some(Err("the source is down".to_owned())),
-        "the last load failed after the value"
+        Some(Ok(1)),
+        "the last load failed after the value, which a read is still served"
     );
     assert_eq!(asked.elapsed(), Duration::ZERO, "at once");
+
+    // A failure with no value: a read gets the failure, and so does a follower.
+    let never = Source::new(SECOND);
+    let empty = cached(Policy::fresh(60 * SECOND), &never);
+
+    never.fail.store(true, Ordering::SeqCst);
+    assert!(empty.get().await.is_err());
+
+    let asked = Instant::now();
+
+    assert_eq!(
+        next(&mut empty.changes()).await,
+        Some(Err("the source is down".to_owned())),
+        "no value to serve"
+    );
+    assert_eq!(
+        asked.elapsed(),
+        SECOND,
+        "the key went absent with its failure: the follower's own load"
+    );
 
     let unknown = cached(Policy::fresh(60 * SECOND), &source);
     let asked = Instant::now();
@@ -943,7 +963,7 @@ async fn told(changes: &mut Changes<u64>, span: Duration) -> Vec<String> {
 
 // Model: rows 15 and 16, rule F.
 #[tokio::test(start_paused = true)]
-async fn a_failing_source_is_told_once_and_its_recovery_once_even_with_the_same_value() {
+async fn a_failing_source_whose_value_is_still_served_tells_nothing() {
     const HOUR: Duration = Duration::from_secs(3600);
 
     let source = Source::new(SECOND);
@@ -959,7 +979,63 @@ async fn a_failing_source_is_told_once_and_its_recovery_once_even_with_the_same_
 
     let before = source.loads();
 
-    assert_eq!(told(&mut tab, 2 * HOUR).await, ["failed"], "once");
+    assert_eq!(
+        told(&mut tab, 2 * HOUR).await,
+        [] as [&str; 0],
+        "a read is served the value throughout"
+    );
+    assert_eq!(
+        source.loads() - before,
+        17,
+        "over the failed loads of 2 h, the waits up to 10 minutes"
+    );
+    assert_eq!(value.get().await.ok(), Some(1), "what a read is served");
+
+    let mut late = value.changes();
+
+    assert_eq!(
+        told(&mut late, 10 * SECOND).await,
+        ["ok(1)"],
+        "a follower that starts during the failure"
+    );
+
+    source.fail.store(false, Ordering::SeqCst);
+    assert_eq!(
+        told(&mut tab, HOUR).await,
+        [] as [&str; 0],
+        "back with the same value: no change"
+    );
+    assert_eq!(told(&mut late, Duration::ZERO).await, [] as [&str; 0]);
+}
+
+// Model: Age, rows 15 and 16, rule F.
+#[tokio::test(start_paused = true)]
+async fn a_failing_source_is_told_once_its_value_expires_and_its_recovery_once_even_with_the_same_value()
+ {
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(HOUR / 2), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+
+    let loaded = Instant::now();
+    let mut tab = value.changes();
+
+    assert_eq!(told(&mut tab, 10 * SECOND).await, ["ok(1)"], "the state");
+
+    source.fail.store(true, Ordering::SeqCst);
+
+    let before = source.loads();
+    let end = Instant::now() + 2 * HOUR;
+    let mut at = Vec::new();
+
+    while let Ok(Some(told)) = tokio::time::timeout_at(end, tab.next()).await {
+        assert!(told.is_err(), "no other value");
+        at.push(loaded.elapsed());
+    }
+
+    assert_eq!(at, [HOUR / 2], "once, as the value expires");
     assert_eq!(
         source.loads() - before,
         17,

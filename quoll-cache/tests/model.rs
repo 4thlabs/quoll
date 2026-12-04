@@ -558,21 +558,25 @@ impl Model {
         }
     }
 
-    /// Rule F: what the state tells follower `f`.
+    /// Rule F: what the state tells follower `f`. It is told the value a read is served: the value kept, unless it
+    /// expired while the key fails. It is told the failure only when no value is served.
     fn tell(&mut self, f: usize, kept: Option<Kept>, failure: Option<Got>) {
+        let now = self.now;
+        let served = kept
+            .filter(|kept| failure.is_none() || now.saturating_sub(kept.at) < kept.policy.usable());
         let follower = &mut self.followers[f];
 
-        if let Some(error) = failure {
-            if follower.seen != Seen::Failure {
+        let Some(kept) = served else {
+            if let Some(error) = failure
+                && follower.seen != Seen::Failure
+            {
                 follower.seen = Seen::Failure;
                 follower.log.push(Told::Err(error));
                 self.calls.push(follower.key);
             }
 
             return;
-        }
-
-        let Some(kept) = kept else { return };
+        };
         let told = match follower.seen {
             Seen::Value(load, content) => load != kept.load && content != kept.content,
             Seen::Nothing | Seen::Failure => true,
@@ -583,6 +587,18 @@ impl Model {
         if told {
             follower.log.push(Told::Val(kept.load));
             self.calls.push(follower.key);
+        }
+    }
+
+    /// Rule F on key `k`'s state as it is, for each of its followers.
+    fn tell_all(&mut self, k: u8) {
+        let Some(entry) = self.entries.get(&k) else {
+            return;
+        };
+        let (kept, failure) = (entry.kept, entry.failure);
+
+        for f in self.alive_followers(entry) {
+            self.tell(f, kept, failure);
         }
     }
 
@@ -752,7 +768,16 @@ impl Model {
                 }
             }
             Op::End { key, end } => self.end(key, end),
-            Op::Advance(i) => self.now += ADVANCES[i as usize],
+            Op::Advance(i) => {
+                self.now += ADVANCES[i as usize];
+
+                // Rule F: a failing key's value that expires leaves its followers no value served, only the failure.
+                let keys: Vec<u8> = self.entries.keys().copied().collect();
+
+                for k in keys {
+                    self.tell_all(k);
+                }
+            }
         }
     }
 
@@ -844,6 +869,8 @@ impl Model {
             entry.failure = old.failure;
             entry.wait_by = old.wait_by;
             self.settle(k, Rt::Main);
+            // Rule F: no value is served; a failing key tells its failure.
+            self.tell_all(k);
         } else {
             self.remove_entry(k);
         }
@@ -893,12 +920,8 @@ impl Model {
             entry.tried = Some(now);
             self.evict(None);
 
-            if told && let Some(entry) = self.entries.get(&k) {
-                let (kept, failure) = (entry.kept, entry.failure);
-
-                for f in self.alive_followers(entry) {
-                    self.tell(f, kept, failure);
-                }
+            if told {
+                self.tell_all(k);
             }
 
             return;
@@ -940,16 +963,8 @@ impl Model {
         // Row 19: the capacity, at the end of each load. A key evicted tells its followers nothing more.
         self.evict(None);
 
-        let Some(entry) = self.entries.get(&k) else {
-            return;
-        };
-
         if told {
-            let (kept, failure) = (entry.kept, entry.failure);
-
-            for f in self.alive_followers(entry) {
-                self.tell(f, kept, failure);
-            }
+            self.tell_all(k);
         }
     }
 

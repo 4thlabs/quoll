@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::task::Poll;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use quoll_cache::{Cache, Changes, Expiry, One, Policy};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -154,13 +155,14 @@ fn paused() -> Runtime {
         .unwrap()
 }
 
-// A success kept for no time, after a failure.
+// A success kept for no time, after a failure that left no value served: the value before it was kept for no time.
 // Model: row 15, rule F.
 #[tokio::test(start_paused = true)]
 async fn a_success_kept_for_no_time_ends_the_failure() {
     let source = Source::new();
     let value = cached(LONG, &source);
 
+    source.zero.store(true, SeqCst);
     value.get().await.unwrap();
 
     let mut tab = value.changes();
@@ -171,7 +173,6 @@ async fn a_success_kept_for_no_time_ends_the_failure() {
     assert_eq!(next(&mut tab).await, "failed");
 
     source.fail.store(false, SeqCst);
-    source.zero.store(true, SeqCst);
     assert!(value.refresh().await.is_ok());
     assert_eq!(next(&mut tab).await, "ok(1)", "the recovery is told");
     assert_eq!(
@@ -204,7 +205,7 @@ async fn a_value_kept_for_no_time_is_told() {
     );
 }
 
-// The `Display` of the WARN panics.
+// The `Display` of the WARN panics. The value is kept for no time, so the failure leaves no value served.
 // Model: row 16, holds 4.
 #[tokio::test(start_paused = true)]
 async fn a_display_that_panics_in_the_warn_still_tells_the_failure_and_its_end() {
@@ -215,6 +216,7 @@ async fn a_display_that_panics_in_the_warn_still_tells_the_failure_and_its_end()
     let source = Source::new();
     let value = cached(LONG, &source);
 
+    source.zero.store(true, SeqCst);
     value.get().await.unwrap();
 
     let mut tab = value.changes();
@@ -252,6 +254,34 @@ fn a_follower_made_with_no_runtime_keeps_its_value_warm() {
             "reloaded as a warm value"
         );
     });
+}
+
+// A follower polled on a thread with no runtime, while its key fails and serves a value that expires: it has no timer
+// to wait for the expiry with, and waits for the next change.
+// Model: a call of the key, rows 10 and 16, rule F.
+#[test]
+fn a_follower_polled_with_no_runtime_while_its_value_is_served_and_failing_does_not_panic() {
+    let source = Source::new();
+    let value = cached(Policy::fresh(60 * SECOND), &source);
+
+    paused().block_on(async {
+        value.get().await.unwrap();
+        source.fail.store(true, SeqCst);
+        assert!(value.refresh().await.is_err());
+    });
+
+    let mut tab = value.changes();
+    let told = std::thread::spawn(move || {
+        let first = tab.next().now_or_never();
+        let first = first.map(|told| told.map(|told| told.map(|value| value.version).ok()));
+        let second = tab.next().now_or_never().is_none();
+
+        (first, second)
+    })
+    .join()
+    .expect("no panic with no runtime");
+
+    assert_eq!(told, (Some(Some(Some(1))), true), "the value, then a wait");
 }
 
 // The worker of a key no longer followed.
@@ -596,13 +626,15 @@ async fn a_follower_that_leaves_a_key_with_no_value_removes_its_entry() {
     assert_eq!(source.loads(), 3, "key 9 left no entry to evict key 1 for");
 }
 
-// A failure that came and went while the follower did not wait.
+// A failure that came and went while the follower did not wait. The value is kept for no time, so the failure left
+// no value served while it lasted.
 // Model: rule F, holds 3.
 #[tokio::test(start_paused = true)]
 async fn a_failure_that_came_and_went_unseen_tells_nothing() {
     let source = Source::new();
     let value = cached(LONG, &source);
 
+    source.zero.store(true, SeqCst);
     value.get().await.unwrap();
 
     let mut tab = value.changes();

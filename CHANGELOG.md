@@ -17,6 +17,11 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.15.0" }
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking: a quoll-cache follower is told what a read gets**: `Changes::next()` gives `Ok` with the value served,
+  even while its key fails, and `Err` only once no value is served ([#196](https://github.com/4thlabs/quoll/issues/196)).
+
 ## [0.15.0] - 2026-12-04
 
 ### Changed

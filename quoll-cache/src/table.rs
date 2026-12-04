@@ -240,6 +240,16 @@ impl<V> Kept<V> {
     pub(crate) fn new(value: V, at: Instant, policy: Policy) -> Self {
         Self { value, at, policy }
     }
+
+    /// Whether a read at `now` gets this value at once: fresh or stale (Usable, in the model).
+    pub(crate) fn usable(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < self.policy.usable_for()
+    }
+
+    /// When a read stops getting this value at once, `None` when never.
+    pub(crate) fn usable_until(&self) -> Option<Instant> {
+        after(self.at, self.policy.usable_for())
+    }
 }
 
 impl<V> Entry<V> {
@@ -275,7 +285,7 @@ impl<V> Entry<V> {
             return Found::Ready(kept);
         }
 
-        if age < kept.policy.usable_for() {
+        if kept.usable(now) {
             // A running load reloads it already. After a failure, the reload waits.
             if self.loading.is_none() && self.reload_due().is_some_and(|due| due <= now) {
                 self.next.get_or_insert_with(|| Asked::new(own.take()));
