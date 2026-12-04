@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: cmp quoll/src/grammar/answers.txt quoll-macros/src/model/answers.txt
 
-  # Every job below runs once per combination of the quoll features, none, each alone and both, with the guides left
+  # Every job below runs once per combination of the quoll features, none, each alone and all, with the guides left
   # out: they turn quoll's features on, which cargo would unify into the whole build. quoll-redact and quoll-cache run
   # alone too, outside that unification, with the features of their own dependencies alone. The guides run on their
   # own, their blocks doctests, and so does quoll-cli, which does not depend on quoll; the job web runs it on the notes
@@ -51,7 +51,8 @@ jobs:
           - { name: none, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "" }
           - { name: server, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: server }
           - { name: client, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: client }
-          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client" }
+          - { name: mcp, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: mcp }
+          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client,mcp" }
           - { name: redact, packages: "--package quoll-redact", features: "" }
           - { name: cache, packages: "--package quoll-cache", features: "" }
           - { name: guides, packages: "--package quoll-guides", features: "" }
@@ -74,7 +75,8 @@ jobs:
           - { name: none, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "" }
           - { name: server, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: server }
           - { name: client, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: client }
-          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client" }
+          - { name: mcp, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: mcp }
+          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client,mcp" }
           - { name: redact, packages: "--package quoll-redact", features: "" }
           - { name: cache, packages: "--package quoll-cache", features: "" }
           - { name: guides, packages: "--package quoll-guides", features: "" }
@@ -95,7 +97,8 @@ jobs:
           - { name: none, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "" }
           - { name: server, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: server }
           - { name: client, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: client }
-          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client" }
+          - { name: mcp, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: mcp }
+          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client,mcp" }
           - { name: redact, packages: "--package quoll-redact", features: "" }
           - { name: cache, packages: "--package quoll-cache", features: "" }
           - { name: guides, packages: "--package quoll-guides", features: "" }
@@ -125,7 +128,8 @@ jobs:
           - { name: none, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "" }
           - { name: server, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: server }
           - { name: client, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: client }
-          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client" }
+          - { name: mcp, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: mcp }
+          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client,mcp" }
           - { name: redact, packages: "--package quoll-redact", features: "" }
           - { name: cache, packages: "--package quoll-cache", features: "" }
           - { name: guides, packages: "--package quoll-guides", features: "" }

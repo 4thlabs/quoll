@@ -250,6 +250,7 @@
             "Key": []
           }
         ],
+        "summary": "The counts of users and notes, for an operator.",
         "tags": [
           "Admin"
         ]
@@ -319,6 +320,7 @@
             "Bearer": []
           }
         ],
+        "summary": "The notes of the caller, 20 a page, narrowed by a text or a tag.",
         "tags": [
           "Notes"
         ]
@@ -373,6 +375,7 @@
             "Bearer": []
           }
         ],
+        "summary": "Writes a new note, and gives it with its id.",
         "tags": [
           "Notes"
         ]
@@ -411,6 +414,7 @@
             "Bearer": []
           }
         ],
+        "summary": "Removes a note.",
         "tags": [
           "Notes"
         ]
@@ -454,6 +458,7 @@
             "Bearer": []
           }
         ],
+        "summary": "A note of the caller, by its id.",
         "tags": [
           "Notes"
         ]
@@ -510,6 +515,7 @@
             "Bearer": []
           }
         ],
+        "summary": "Replaces the title and the body of a note.",
         "tags": [
           "Notes"
         ]
@@ -561,6 +567,7 @@
             "Bearer": []
           }
         ],
+        "summary": "The changes of a note as they happen, until it is removed.",
         "tags": [
           "Notes"
         ]

@@ -25,9 +25,13 @@ async fn main() -> anyhow::Result<()> {
         server = server.page(page);
     }
 
+    // An agent calls the same routes at `/mcp`, with the token of a user.
+    let api = notes_server::router(app);
+    let mcp = notes_server::tools(&api)?.mcp("/mcp")?;
+
+    println!("the MCP endpoint of its tools at http://localhost:8080/mcp");
+
     // Until Ctrl-C or SIGTERM, then up to 5 s for the requests it serves.
-    server
-        .serve("0.0.0.0:8080", notes_server::router(app))
-        .await?;
+    server.serve("0.0.0.0:8080", api.merge(mcp)).await?;
     Ok(())
 }

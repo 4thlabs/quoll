@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use notes_api::{Api, ApiServices};
 use quoll::server;
+use quoll::tools::{self, Tools};
 
 use crate::{Sessions, Store};
 
@@ -26,6 +27,13 @@ pub fn router(app: App) -> axum::Router {
         notes: app.clone(),
         admin: app,
     })
+}
+
+/// The routes of the api as tools for an agent, but the login: a password never goes through a model.
+pub fn tools(api: &axum::Router) -> Result<Tools, tools::Error> {
+    Tools::new(Api::openapi(), api.clone())
+        .all()
+        .without(["auth_token"])
 }
 
 /// The layers go in any order: a request gets its id, then its span, then its deadline and its body's limit.

@@ -18,6 +18,8 @@ pub mod auth;
 pub(crate) mod const_eq;
 pub(crate) mod content_type;
 pub mod fields;
+#[cfg(any(feature = "server", feature = "client"))]
+pub(crate) mod framing;
 pub mod group;
 pub mod headers;
 pub mod join;

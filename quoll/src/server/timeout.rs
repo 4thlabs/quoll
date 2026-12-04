@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::extract::Request;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use tower_service::Service;
 
@@ -82,20 +82,25 @@ layer_and_service! {
 
         Box::pin(async move {
             let Ok(answer) = tokio::time::timeout(duration, answer).await else {
-                tracing::error!(
-                    ?duration,
-                    "the route took longer than its deadline, answered 503"
-                );
-
-                let detail = format!("the server took longer than {duration:?} to answer");
-                let mut response =
-                    Error::new(StatusCode::SERVICE_UNAVAILABLE, detail).into_response();
-
-                response.extensions_mut().insert(Logged);
-                return Ok(response);
+                return Ok(past_deadline(duration));
             };
 
             Ok(answer?.into_response())
         })
     }
+}
+
+/// The 503 of a route that has not answered within `duration`, logged once at `ERROR`: a request's, and a tool
+/// call's, which `Timeout` bounds too.
+pub(crate) fn past_deadline(duration: Duration) -> Response {
+    tracing::error!(
+        ?duration,
+        "the route took longer than its deadline, answered 503"
+    );
+
+    let detail = format!("the server took longer than {duration:?} to answer");
+    let mut response = Error::new(StatusCode::SERVICE_UNAVAILABLE, detail).into_response();
+
+    response.extensions_mut().insert(Logged);
+    response
 }

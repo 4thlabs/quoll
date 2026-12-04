@@ -68,6 +68,8 @@ pub(crate) mod trace;
 pub use body_limit::body_limit;
 pub use builder::{Address, Builder, builder};
 pub use compression::compression;
+#[cfg(feature = "mcp")]
+pub(crate) use cors::Origins;
 pub use cors::{InvalidOrigin, cors};
 pub use request_id::{RequestId, request_id};
 pub use timeout::timeout;

@@ -923,7 +923,7 @@ impl Answer {
         Ok(E::from_items(stream::items(
             response,
             route,
-            stream::EventStream::default(),
+            crate::__private::framing::EventStream::default(),
         )))
     }
 
@@ -957,7 +957,7 @@ impl Answer {
         Ok(L::from_items(stream::items(
             response,
             route,
-            stream::JsonLineStream::default(),
+            crate::__private::framing::JsonLineStream::default(),
         )))
     }
 

@@ -1,0 +1,89 @@
+//! The answer of a tool call, which goes back to the model.
+
+use http::StatusCode;
+
+/// What a tool call answers, which goes back to the model as the result of its call: [`Tools::call`]'s, and over MCP
+/// a tool result's content.
+///
+/// Its text is the body of the route's answer: the JSON of its result, a problem from 400 on, or for a stream the
+/// window read. Its [`status`](Self::status) tells the route's answers from the model's own mistakes, which reached no
+/// route.
+///
+/// [`Tools::call`]: super::Tools::call
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    text: String,
+    is_error: bool,
+    status: Option<StatusCode>,
+}
+
+impl Output {
+    /// The route's answer, `text`, of `status`, an error from 400 on.
+    pub(super) fn answered(status: StatusCode, text: String) -> Self {
+        Self {
+            text,
+            is_error: status.is_client_error() || status.is_server_error(),
+            status: Some(status),
+        }
+    }
+
+    /// An answer that failed after its head, `text` saying what was read and why: of `status`, the route's, or the
+    /// problem's that ends a stream.
+    pub(super) fn failed_after(status: StatusCode, text: String) -> Self {
+        Self {
+            text,
+            is_error: true,
+            status: Some(status),
+        }
+    }
+
+    /// A mistake of the model's, which reached no route: `text` says what to write instead.
+    pub(super) fn mistake(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+            status: None,
+        }
+    }
+
+    /// The answer to a call of a tool that does not exist or is not exposed, which says the same of both.
+    pub(super) fn unknown_tool(name: &str) -> Self {
+        Self::mistake(unknown_tool(name))
+    }
+
+    /// The answer to a call whose arguments are not an object.
+    pub(super) fn not_an_object(name: &str) -> Self {
+        Self::mistake(format!(
+            "the arguments of the tool `{name}` are not a JSON object: write them as one, `{{}}` when there are none"
+        ))
+    }
+
+    /// Whether the call failed: the route answered an error, from 400 on, its stream failed after its 200, or the
+    /// model asked for a tool that does not exist or wrote its arguments wrong.
+    pub fn is_error(&self) -> bool {
+        self.is_error
+    }
+
+    /// The text that goes back to the model.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The text that goes back to the model, owned.
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
+    /// The status the route answered, which a stream that fails after its 200 replaces with its problem's; `None`
+    /// when the model erred and no route was called: an unknown tool, or arguments that are not an object.
+    ///
+    /// An app tells with it a token that expired, a 401, from a mistake of the model's.
+    pub fn status(&self) -> Option<StatusCode> {
+        self.status
+    }
+}
+
+/// What a call of the tool `name` answers when no exposed tool has that name.
+pub(super) fn unknown_tool(name: &str) -> String {
+    format!("Unknown tool: {name}")
+}

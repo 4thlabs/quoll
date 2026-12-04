@@ -732,16 +732,19 @@
 //! - [`client`], with the feature `client`: the builder of a client and its middleware, on reqwest-middleware.
 //! - [`server`], with the feature `server`: the builder of a server and its layers, on tower.
 //! - [`test`], with the feature `server`: a router served on a free port, which a test calls with the real client.
+//! - [`tools`], with the feature `server`: the routes of a contract as tools for LLM agents, read from its document,
+//!   and with the feature `mcp` served as an MCP endpoint on its router.
 //!
 //! What the macro generates for a contract, its traits, its router, its client and its document, is listed in the
 //! doc of [`api!`].
 //!
 //! # Features
 //!
-//! Both are off by default. A crate that holds the contract alone needs neither: the document is written without
-//! them, and the server and the command line turn on the one they need.
+//! Each is off by default. A crate that holds the contract alone needs none: the document is written without them,
+//! and the server and the command line turn on the one they need.
 //!
-//! - `server`: the code of the server, on axum and tokio, with [`server`] and [`test`].
+//! - `server`: the code of the server, on axum and tokio, with [`server`], [`test`] and [`tools`].
+//! - `mcp`: `server`, and the MCP endpoint of [`tools`], on rmcp, which stays out of every public signature.
 //! - `client`: the code of the client, on reqwest and reqwest-middleware, with [`client`]. It turns on two features of
 //!   reqwest: `rustls`, TLS through rustls with the platform's roots, so that a client calls an `https` URL as it is,
 //!   and `system-proxy`, the proxy settings of Windows and macOS, beside the `HTTP_PROXY` variables reqwest always
@@ -759,6 +762,8 @@
 #![cfg_attr(not(feature = "server"), doc = "[`server`]: crate#features")]
 #![cfg_attr(not(feature = "server"), doc = "[`server::builder()`]: crate#features")]
 #![cfg_attr(not(feature = "server"), doc = "[`test`]: crate#features")]
+#![cfg_attr(feature = "server", doc = "[`tools`]: tools")]
+#![cfg_attr(not(feature = "server"), doc = "[`tools`]: crate#features")]
 #![cfg_attr(feature = "server", doc = "[`server::timeout`]: server::timeout")]
 #![cfg_attr(feature = "server", doc = "[`RequestId`]: server::RequestId")]
 #![cfg_attr(not(feature = "server"), doc = "[`server::timeout`]: crate#features")]
@@ -796,6 +801,8 @@ pub(crate) mod stream;
 mod tcp_tunnel;
 #[cfg(feature = "server")]
 pub mod test;
+#[cfg(feature = "server")]
+pub mod tools;
 
 #[doc(hidden)]
 pub mod __private;
