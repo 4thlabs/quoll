@@ -556,7 +556,11 @@ async fn changes_stay_when_the_value_is_invalidated_and_end_once_the_cache_is_dr
     timeout(60 * SECOND, source.ended(5))
         .await
         .expect("reloaded within a minute");
-    assert_eq!(asked.elapsed(), 2 * SECOND, "both reloaded at once");
+    assert_eq!(
+        asked.elapsed(),
+        2 * SECOND + Duration::from_millis(100),
+        "both reloaded at once, but key 1 100 ms after its last load ended"
+    );
 
     let told = timeout(30 * SECOND, one.next()).await;
 
@@ -736,7 +740,11 @@ async fn a_failing_source_is_told_once_and_its_recovery_once_even_with_the_same_
     let before = source.loads();
 
     assert_eq!(told(&mut tab, 2 * HOUR).await, ["failed"], "once");
-    assert_eq!(source.loads() - before, 12, "over the failed loads of 2 h");
+    assert_eq!(
+        source.loads() - before,
+        17,
+        "over the failed loads of 2 h, the waits up to 10 minutes"
+    );
 
     let mut late = value.changes();
 

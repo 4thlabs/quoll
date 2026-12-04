@@ -42,6 +42,10 @@ const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 /// `fresh` of 112 ms or more is not changed.
 const WARM_FLOOR: Duration = Duration::from_millis(100);
 
+/// The longest wait after failed loads, unless `retry` is longer: a source down for an hour is tried again within 10
+/// minutes of its return, whatever the policy. It caps the waits of failures alone, not a value's reloads.
+pub(crate) const LONGEST: Duration = Duration::from_secs(600);
+
 /// `wait` after `at`, or `None` when it never comes.
 pub(crate) fn after(at: Instant, wait: Duration) -> Option<Instant> {
     if wait >= NEVER {
@@ -131,10 +135,12 @@ pub(crate) struct Table<K, V> {
 /// All the state of one key.
 pub(crate) struct Entry<V> {
     kept: Option<Arc<Kept<V>>>,
-    /// When the last load ended, whatever it gave: the loads with no reader start from it.
+    /// When the last load ended, whatever it gave: the loads with no reader start from it. The key's, which an
+    /// invalidation keeps.
     tried: Option<Instant>,
     /// The wait after the last load, when it failed: the policy's `retry`, doubled at each failure in a row, up to
-    /// `fresh`, or `retry` when `fresh` is shorter. With no value kept, the policy is the one of no value.
+    /// `fresh` or [`LONGEST`], whichever is shorter, and never under `retry`. With no value kept, the policy is the
+    /// one of no value. The key's, which an invalidation keeps and only a success ends.
     failed: Option<Duration>,
     loading: Option<Loading<V>>,
     /// The load asked for, by a refresh or a read, which the worker starts once it is free.
@@ -531,21 +537,6 @@ impl<K, V> Table<K, V> {
         followed
     }
 
-    /// Whether the load `load` of `key` runs on an entry with no value that a `Changes` follows: its failure then asks
-    /// for the policy of no value.
-    pub(crate) fn wants_cold(&self, hash: u64, key: &Arc<K>, load: u64) -> bool {
-        self.entries.find_same(hash, key).is_some_and(|at| {
-            let entry = self.entries.get(at);
-
-            entry.kept.is_none()
-                && entry.is_followed()
-                && entry
-                    .loading
-                    .as_ref()
-                    .is_some_and(|loading| loading.id == load)
-        })
-    }
-
     /// Evicts the keys least recently read past the capacity, but `new`, the key just made, and the keys whose load
     /// runs or is about to start: their readers and a new read would get two loads. Run as a key is made, with `new`,
     /// as each load ends, with `ended`, the key whose load it was, and as a key's last follower goes, so that the table
@@ -614,8 +605,9 @@ impl<K, V> Table<K, V> {
     /// Removes the entry at `at`, for an invalidation: its value, its window and its warm reloads go to `dropped`. Its
     /// running load becomes an orphan, which answers its readers and keeps nothing. A load asked for still runs: it is
     /// the first load of the key's new entry, which keeps it. What follows its changes stays with the new entry, told
-    /// the state with no value, and a followed key with no value reloads at once. A followed key that is failing keeps
-    /// its failure, when its last load ended and its wait, so that its reload waits as its retry does. While the
+    /// the state with no value, and a followed key with no value reloads. The key keeps its failure, when its last load
+    /// ended and its wait: they are the key's, not its value's, so that its reload waits the floor after its last load,
+    /// or its wait when it is failing. While the
     /// orphan runs, the key's new entry keeps its worker, so that a load asked for after the invalidation starts once
     /// the orphan ends. The state told before goes to `told`, to be dropped out of the lock.
     pub(crate) fn remove(
@@ -646,14 +638,10 @@ impl<K, V> Table<K, V> {
             entry.next = removed.next.take();
             entry.worker = removed.worker.take();
             entry.orphan_runs = orphan_runs;
-
-            // A followed key that is failing stays failing, so that its reload waits as its retry does.
-            if removed.is_followed() && removed.failed.is_some() {
-                entry.tried = removed.tried;
-                entry.failed = removed.failed;
-                entry.failure = removed.failure.take();
-            }
-
+            // The key's own: its wait and its floor go on, and only a success ends them.
+            entry.tried = removed.tried;
+            entry.failed = removed.failed;
+            entry.failure = removed.failure.take();
             entry.told = removed.told.take();
             told.extend(entry.publish());
             spawns.extend(self.settle(at, inner));
@@ -729,9 +717,9 @@ impl<K, V> Table<K, V> {
     /// removed. A table past its bound then evicts: the key counts toward it again. It spawns nothing: it runs as a
     /// follower drops. What it takes out is given back, to be dropped out of the lock.
     ///
-    /// A follower dropped while its thread unwinds evicts nothing and gives up no value: the `Drop` of a value would
-    /// run there, where one that panics aborts. The next new key or the next end of a load evicts then, and the next
-    /// load of the key drops its value.
+    /// A follower dropped while its thread unwinds removes nothing, evicts nothing and gives up no value: the `Drop` of
+    /// a value or of an error would run there, where one that panics aborts. The next new key or the next end of a load
+    /// evicts then, the next load of the key drops its value, and its worker removes an entry left with nothing.
     pub(crate) fn unfollow(
         &mut self,
         hash: u64,
@@ -760,9 +748,14 @@ impl<K, V> Table<K, V> {
             self.entries.unpin(at);
         }
 
+        // Neither leaves nor evicts while the thread unwinds: what they take out would drop there.
+        if unwinding {
+            return (told, kept);
+        }
+
         self.leave(at, dropped);
 
-        if last && !unwinding {
+        if last {
             self.evict(None, None, dropped);
         }
 
@@ -917,6 +910,8 @@ impl<K, V> Table<K, V> {
             // Nothing is kept of a failed load: the value before it stays, and the next load with no reader waits. In
             // a cache of capacity zero, a key nobody follows keeps none.
             Err(error) => {
+                let cold =
+                    cold.expect("the worker asks the policy of no value after each failed load");
                 let failure = Self::failed(entry, error, cold);
                 let before = (self.capacity == 0 && !entry.is_followed())
                     .then(|| entry.kept.take())
@@ -953,18 +948,12 @@ impl<K, V> Table<K, V> {
     }
 
     /// The end of a load of `entry` that failed with `error`: the key is failing, its error replaced and given back.
-    /// Its wait comes from the policy of the value kept, else from `cold`, the policy of no value, so that a follower's
-    /// demand retries a key that never loaded. A follower that came after the worker asked for `cold` waits as a cache
-    /// with no `expire_after` does. A key nobody follows retries nothing with no value: only a read loads it.
-    fn failed(entry: &mut Entry<V>, error: Error, cold: Option<Policy>) -> Option<Error> {
-        let policy = entry
-            .kept
-            .as_ref()
-            .map(|kept| kept.policy)
-            .or(cold)
-            .or_else(|| entry.is_followed().then_some(Policy::FOREVER));
+    /// Its wait, the key's own, doubles from the wait before it, by the policy of the value kept, else by `cold`, the
+    /// policy of no value, so that one rule holds whatever the key's state and its followers.
+    fn failed(entry: &mut Entry<V>, error: Error, cold: Policy) -> Option<Error> {
+        let policy = entry.kept.as_ref().map_or(cold, |kept| kept.policy);
 
-        entry.failed = policy.map(|policy| policy.retry_after(entry.failed));
+        entry.failed = Some(policy.retry_after(entry.failed));
         entry.failure.replace(error)
     }
 

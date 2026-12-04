@@ -71,6 +71,9 @@ const fn millis(n: u64) -> Duration {
 
 const ZERO: Duration = Duration::ZERO;
 
+/// The longest wait after failed loads, unless `retry` is longer.
+const LONGEST: Duration = secs(600);
+
 /// The policies a load gives its value, by index.
 const POLICIES: [Rules; 10] = [
     rules(secs(10), ZERO, false, RETRY),
@@ -86,7 +89,7 @@ const POLICIES: [Rules; 10] = [
 ];
 
 /// The policy of each key with no value, by index into `POLICIES`: a wait capped at `fresh`, a wait of zero, and a
-/// wait that doubles with no cap.
+/// wait capped at `LONGEST` alone.
 const COLD: [usize; KEYS as usize] = [0, 5, 7];
 
 const ADVANCES: [Duration; 11] = [
@@ -118,10 +121,18 @@ impl Rules {
         self.fresh.saturating_add(self.stale)
     }
 
+    /// Wait: `retry`, doubled at each failure in a row, up to `fresh` or `LONGEST`, whichever is shorter, and never
+    /// under `retry`.
     fn retry_after(self, before: Option<Duration>) -> Duration {
         before
             .map_or(self.retry, |wait| wait.saturating_mul(2))
-            .min(self.fresh.max(self.retry))
+            .min(self.fresh.min(LONGEST))
+            .max(self.retry)
+    }
+
+    /// The longest wait after failed loads.
+    fn longest(self) -> Duration {
+        self.fresh.min(LONGEST).max(self.retry)
     }
 }
 
@@ -231,6 +242,8 @@ struct Entry {
     failed: Option<Duration>,
     /// The error of the last load, when it failed, with or without a value kept.
     failure: Option<Got>,
+    /// The policy that gave `failed`.
+    wait_by: Option<Rules>,
     loading: Option<u64>,
     /// The load asked for, and the readers that wait for it.
     asked: Option<Vec<usize>>,
@@ -421,6 +434,26 @@ impl Model {
             let Some(oldest) = oldest else { break };
 
             self.evicted(oldest);
+        }
+    }
+
+    /// Wait, after each step: a key is failing exactly while it has a wait, which is never under the `retry` of the
+    /// policy that gave it, nor over the longest wait of that policy. The cache's loads follow these waits, which the
+    /// loads started check at each step.
+    fn waits(&self) {
+        for (k, entry) in &self.entries {
+            assert_eq!(
+                entry.failed.is_some(),
+                entry.failure.is_some(),
+                "key {k}: a wait exactly while failing"
+            );
+
+            if let (Some(wait), Some(policy)) = (entry.failed, entry.wait_by) {
+                assert!(
+                    policy.retry <= wait && wait <= policy.longest(),
+                    "key {k}: a wait of {wait:?} for {policy:?}"
+                );
+            }
         }
     }
 
@@ -781,8 +814,8 @@ impl Model {
         self.settle(k, Rt::Main);
     }
 
-    /// Row 12: the asked load, the worker and the followers stay, the followers told no value; a followed key reloads
-    /// (Reload time), and a failing key stays failing.
+    /// Row 12: the asked load, the worker, the followers, the failure, the wait and when the last load ended stay, the
+    /// followers told no value; a followed key reloads (Reload time).
     fn invalidate(&mut self, k: u8) {
         let Some(old) = self.entries.get_mut(&k).map(std::mem::take) else {
             return;
@@ -800,12 +833,11 @@ impl Model {
             entry.on_b = old.on_b;
             entry.orphan_runs = orphan_runs;
             entry.followers = old.followers;
-            // A followed key that is failing stays failing: its reload waits as its retry does.
-            if followed && old.failed.is_some() {
-                entry.tried = old.tried;
-                entry.failed = old.failed;
-                entry.failure = old.failure;
-            }
+            // The key's own: its wait and its floor go on, and only a success ends them.
+            entry.tried = old.tried;
+            entry.failed = old.failed;
+            entry.failure = old.failure;
+            entry.wait_by = old.wait_by;
             self.settle(k, Rt::Main);
         } else {
             self.remove_entry(k);
@@ -861,6 +893,7 @@ impl Model {
             End::Ok { content, policy } => {
                 entry.failed = None;
                 entry.failure = None;
+                entry.wait_by = None;
                 // Kept: a cache of capacity zero keeps a followed key's value alone, even for a key past the bound for
                 // its asked load.
                 entry.kept = (self.cap > 0 || followed).then_some(Kept {
@@ -871,15 +904,14 @@ impl Model {
                 });
                 true
             }
-            // With no value, the policy of no value is asked for a followed key alone: a key nobody follows retries
-            // nothing.
+            // The policy of the value kept, else the policy of no value, whatever follows the key.
             End::Err | End::ErrBadDisplay | End::Panic => {
-                let policy = match entry.kept {
-                    Some(kept) => Some(kept.policy),
-                    None => followed.then_some(POLICIES[COLD[k as usize]]),
-                };
+                let policy = entry
+                    .kept
+                    .map_or(POLICIES[COLD[k as usize]], |kept| kept.policy);
 
-                entry.failed = policy.map(|policy| policy.retry_after(entry.failed));
+                entry.failed = Some(policy.retry_after(entry.failed));
+                entry.wait_by = Some(policy);
                 entry.failure.replace(got).is_none()
             }
         };
@@ -1500,6 +1532,8 @@ impl StateMachineTest for CacheTest {
     }
 
     fn check_invariants(sut: &Sut, model: &Model) {
+        model.waits();
+
         // The loads: one at most per key, those the model starts, bound in order.
         for k in 0..KEYS {
             let running = sut.running(k);

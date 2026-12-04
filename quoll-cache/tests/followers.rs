@@ -815,10 +815,11 @@ impl Expiry<Value> for NeedsValue {
     }
 }
 
-// An `Expiry` that panics when it is asked with no value, which only a followed key asks.
+// An `Expiry` that panics when it is asked with no value: the readers and the followers keep the load's own error, and
+// the key waits as with no `expire_after`.
 // Model: rows 9 and 17, holds 4, an `Expiry` that panics.
 #[tokio::test(start_paused = true)]
-async fn an_expiry_that_panics_with_no_value_makes_the_failure_a_panic_and_the_key_still_retries() {
+async fn an_expiry_that_panics_with_no_value_keeps_the_loads_error_and_the_key_still_retries() {
     let source = Source::new();
     let value: Cache<Value> = Cache::builder()
         .source(&source)
@@ -828,13 +829,15 @@ async fn an_expiry_that_panics_with_no_value_makes_the_failure_a_panic_and_the_k
     source.fail.store(true, SeqCst);
     assert!(
         !value.get().await.unwrap_err().is_panic(),
-        "a key nobody follows keeps the loader's error: its `Expiry` is not asked"
+        "the reader keeps the loader's error"
     );
 
     let mut tab = value.changes();
     let told = timeout(30 * SECOND, tab.next()).await.unwrap().unwrap();
+    let error = told.unwrap_err();
 
-    assert!(told.unwrap_err().is_panic(), "the follower's own load");
+    assert!(!error.is_panic(), "the follower's own load: {error}");
+    assert_eq!(error.to_string(), "the source is down");
     source.fail.store(false, SeqCst);
 
     let asked = Instant::now();
@@ -937,6 +940,166 @@ async fn a_follower_dropped_while_its_thread_unwinds_evicts_nothing() {
         5,
         "key 3 evicted keys 1 and 2, then each evicted the other"
     );
+}
+
+// A followed key with no value and no `expire_after`, whose source is down for more than half an hour: its wait
+// doubles from 2 s and stops growing at 10 minutes. Each load takes a second. Back, the source is told within 10
+// minutes.
+// Model: Wait, rows 9 and 17, no `expire_after`.
+#[tokio::test(start_paused = true)]
+async fn the_wait_of_a_followed_key_stops_growing_at_ten_minutes_with_no_expire_after() {
+    let source = Source::new();
+    let value: Cache<Value> = Cache::builder()
+        .source(&source)
+        .build(|source: Arc<Source>, _| source.load());
+    let start = Instant::now();
+
+    source.fail.store(true, SeqCst);
+
+    let mut tab = value.changes();
+    let mut starts = Vec::new();
+
+    for n in 1..=12 {
+        timeout(20 * 60 * SECOND, source.started(n))
+            .await
+            .expect("retried within 20 minutes");
+        starts.push(start.elapsed().as_secs());
+    }
+
+    assert_eq!(
+        starts,
+        [0, 3, 8, 17, 34, 67, 132, 261, 518, 1031, 1632, 2233],
+        "waits of 2 s to 512 s, then 600 s"
+    );
+    assert_eq!(next(&mut tab).await, "failed");
+    sleep(2 * SECOND).await;
+    source.fail.store(false, SeqCst);
+
+    let back = Instant::now();
+    let told = timeout(20 * 60 * SECOND, tab.next()).await;
+
+    assert!(matches!(told, Ok(Some(Ok(_)))), "told the first success");
+    assert!(back.elapsed() <= 600 * SECOND, "{:?}", back.elapsed());
+}
+
+// A warm key that nobody follows fails its warm reloads. During its second one, a refresh is asked, the key is
+// invalidated, then followed: the refresh's load fails at 15 s, and the key's wait doubles from the 2 s it had, to 4 s.
+// Model: Wait, rows 6, 12 and 17.
+#[tokio::test(start_paused = true)]
+async fn the_wait_of_a_key_carries_on_across_an_invalidation_whatever_follows_it() {
+    let source = Source::new();
+    let value = cached(
+        Policy::fresh(10 * SECOND).stale(Duration::MAX).warm(),
+        &source,
+    );
+    let start = Instant::now();
+
+    value.get().await.unwrap();
+    source.fail.store(true, SeqCst);
+    // The warm reloads start at 10 s and fail at 11 s, then at 13 s.
+    timeout(60 * SECOND, source.started(3))
+        .await
+        .expect("reloaded within a minute");
+    drop(value.refresh());
+    value.invalidate();
+
+    let mut tab = value.changes();
+
+    // The orphan ends at 14 s, then the refresh's load runs, and fails at 15 s.
+    timeout(60 * SECOND, source.started(5))
+        .await
+        .expect("retried within a minute");
+    assert_eq!(start.elapsed(), 19 * SECOND, "4 s after 15 s, not 2 s");
+    assert_eq!(next(&mut tab).await, "failed");
+}
+
+/// A source that answers at once, and keeps when each of its loads started.
+#[derive(Default)]
+struct AtOnce {
+    starts: std::sync::Mutex<Vec<Instant>>,
+}
+
+// A followed key invalidated every 10 ms for half a second: each reload starts 100 ms or more after the last load
+// ended, as the key keeps when it ended.
+// Model: Reload time, rows 9 and 12.
+#[tokio::test(start_paused = true)]
+async fn a_followed_key_invalidated_every_ten_milliseconds_reloads_at_most_ten_times_a_second() {
+    let source = Arc::new(AtOnce::default());
+    let value: Cache<u32> =
+        Cache::builder()
+            .source(&source)
+            .build(|source: Arc<AtOnce>, _| async move {
+                source.starts.lock().unwrap().push(Instant::now());
+                Ok::<_, Down>(1)
+            });
+    let mut tab = value.changes();
+
+    assert!(matches!(
+        timeout(30 * SECOND, tab.next()).await,
+        Ok(Some(Ok(1)))
+    ));
+
+    for _ in 0..50 {
+        value.invalidate();
+        yield_now().await;
+        sleep(Duration::from_millis(10)).await;
+    }
+
+    let starts = source.starts.lock().unwrap().clone();
+    let gaps: Vec<Duration> = starts.windows(2).map(|pair| pair[1] - pair[0]).collect();
+
+    assert!(starts.len() >= 5, "it still reloads: {gaps:?}");
+    assert!(
+        gaps.iter().all(|&gap| gap >= Duration::from_millis(100)),
+        "{gaps:?}"
+    );
+}
+
+/// A policy of no value that retries after 7 s, told apart from the 2 s of the default.
+struct SlowCold;
+
+impl Expiry<Value> for SlowCold {
+    fn policy(&self, _: &One, value: Option<&Value>) -> Policy {
+        match value {
+            Some(_) => LONG,
+            None => Policy::fresh(600 * SECOND).retry(7 * SECOND),
+        }
+    }
+}
+
+// A follower that comes while the first load of a key fails: the key waits as the policy of no value says.
+// Model: Wait, rows 9 and 17.
+#[tokio::test(start_paused = true)]
+async fn a_follower_that_comes_during_a_failing_load_waits_as_the_policy_of_no_value_says() {
+    let source = Source::new();
+    let value: Cache<Value> = Cache::builder()
+        .source(&source)
+        .expire_after(SlowCold)
+        .build(|source: Arc<Source>, _| source.load());
+    let start = Instant::now();
+
+    source.fail.store(true, SeqCst);
+
+    let read = tokio::spawn({
+        let value = value.clone();
+
+        async move { value.get().await.is_err() }
+    });
+
+    source.started(1).await;
+
+    let mut tab = value.changes();
+
+    assert!(read.await.unwrap());
+    timeout(60 * SECOND, source.started(2))
+        .await
+        .expect("retried within a minute");
+    assert_eq!(
+        start.elapsed(),
+        8 * SECOND,
+        "the load fails at 1 s, then 7 s"
+    );
+    assert_eq!(next(&mut tab).await, "failed");
 }
 
 // Each follower compares each value it is told with the one it gave last: 3 values that differ and 3 that do not.

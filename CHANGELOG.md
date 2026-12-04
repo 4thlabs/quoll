@@ -30,6 +30,8 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.13.0" }
 
 - **Breaking: a followed `quoll-cache` key loads and stays whatever its state**: never loaded, failed, invalidated or
   past the bound; `Expiry::policy` takes `Option<&V>` ([#180](https://github.com/4thlabs/quoll/issues/180)).
+- **A failing `quoll-cache` key is retried within 10 minutes**: its wait doubles up to `fresh` or 10 minutes, whichever
+  is shorter, and an invalidation keeps it ([#180](https://github.com/4thlabs/quoll/issues/180)).
 - **`quoll-cache` hits under threads**: the keys are split into shards, one per 64 keys of capacity and 16 at most; a
   new key evicts the least recently read of its shard, row 19 ([#165](https://github.com/4thlabs/quoll/issues/165)).
 - **`client::request_id()`**: its id is made as the server's, which cannot fail, and `uuid` leaves quoll's

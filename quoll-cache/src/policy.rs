@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use crate::table::LONGEST;
+
 /// How long a value is used once it is loaded, and whether it is reloaded with no reader.
 ///
 /// - [`fresh(d)`](Policy::fresh): for `d` after its load ends, a read gets the value as it is.
@@ -11,7 +13,8 @@ use std::time::Duration;
 /// - [`.warm()`](Policy::warm): the value is reloaded with no reader at 9/10 of `fresh` after each load ends, from
 ///   its first load on, and never sooner than 100 ms after it.
 /// - [`.retry(first)`](Policy::retry): after a failed load, a load with no reader, a stale read's or a warm one, waits
-///   `first`, doubled at each failure in a row, up to `fresh`, or `first` when `fresh` is shorter. 2 s by default.
+///   `first`, doubled at each failure in a row, up to `fresh` or 10 minutes, whichever is shorter, and never under
+///   `first`. 2 s by default.
 ///
 /// These are the Age, the Reload time and the Wait of
 /// [the model](https://github.com/4thlabs/quoll/blob/main/docs/cache.md#the-model). A `fresh` of zero and no `stale`
@@ -53,7 +56,7 @@ const RETRY: Duration = Duration::from_secs(2);
 
 impl Policy {
     /// The policy of a cache built without `expire_after`: its values are kept until they are invalidated or evicted.
-    /// A key with no value whose `Expiry` panicked waits as this policy says.
+    /// A key with no value whose `Expiry` panicked waits as this policy says, up to the longest wait of 10 minutes.
     pub(crate) const FOREVER: Self = Self::fresh(Duration::MAX);
 
     /// A value fresh for `fresh` after its load ends, then expired, and never reloaded with no reader.
@@ -96,12 +99,12 @@ impl Policy {
         }
     }
 
-    /// After a failed load, a load with no reader waits `first`, doubled at each failure in a row, up to `fresh`, or
-    /// `first` when `fresh` is shorter. A stale read meanwhile gets the stale value and starts nothing. A warm reload
-    /// starts at the end of the wait, and never sooner than 100 ms after the failed load, as after a success. A read
-    /// with no usable value, a [`refresh`](crate::Cache::refresh) and the end of a
-    /// [`refresh_after`](crate::Cache::refresh_after) window load at once. A success, an invalidation or an eviction
-    /// ends the wait. 2 s by default.
+    /// After a failed load, a load with no reader waits `first`, doubled at each failure in a row, up to `fresh` or 10
+    /// minutes, whichever is shorter, and never under `first`. A stale read meanwhile gets the stale value and starts
+    /// nothing. A warm reload starts at the end of the wait, and never sooner than 100 ms after the failed load, as
+    /// after a success. A read with no usable value, a [`refresh`](crate::Cache::refresh) and the end of a
+    /// [`refresh_after`](crate::Cache::refresh_after) window load at once. The wait is the key's: an invalidation keeps
+    /// it, only a success ends it, and a key that goes absent forgets it. 2 s by default.
     ///
     /// A `first` above `fresh` is kept. `Duration::ZERO` tries again at the next read, and a warm reload 100 ms after
     /// the failed load. Against a source that keeps failing, a warm or followed key then loads 10 times a second with
@@ -140,20 +143,24 @@ impl Policy {
         self.warm
     }
 
-    /// The wait after a failed load, when the last load before it failed after `before`.
+    /// The wait after a failed load, when the last load before it failed after `before`: `retry`, doubled at each
+    /// failure in a row, up to `fresh` or 10 minutes, whichever is shorter.
     pub(crate) fn retry_after(&self, before: Option<Duration>) -> Duration {
         before
             .map_or(self.retry, |wait| wait.saturating_mul(2))
-            // Never under `first`: a value fresh for less than its retry would otherwise wait less than it says.
-            .min(self.fresh.max(self.retry))
+            .min(self.fresh.min(LONGEST))
+            // Never under `first`: a value fresh for less than its retry, or a wait carried from another policy across
+            // an invalidation, would otherwise wait less than it says.
+            .max(self.retry)
     }
 }
 
 /// The policy of each value of a cache, chosen from its key and the value itself, each time the value is loaded.
 ///
-/// After a load that fails for a followed key with no value, the cache asks it with `None`: the `retry` and the `fresh`
-/// of that policy give the key's wait before its next load with no reader, which the key's follower asks for. A key
-/// that nobody follows is never asked with `None`.
+/// After each failed load, the cache asks it with `None`: with no value kept, the `retry` and the `fresh` of that policy
+/// give the key's wait before its next load with no reader, which a follower of the key asks for. An `Expiry` that
+/// panics there is logged at `WARN`, the load's readers keep its error, and the key waits as a cache with no
+/// `expire_after` does.
 ///
 /// [`CacheBuilder::expire_after`](crate::CacheBuilder::expire_after) takes one. A [`Policy`] is an `Expiry` that gives
 /// itself to every value. A duration that the app's config gives per key goes here:
@@ -184,13 +191,61 @@ impl Policy {
 ///
 /// A cache of one value, `Cache<V>`, asks it with the key [`One`](crate::One).
 pub trait Expiry<V, K = crate::One> {
-    /// The policy of `value`, just loaded for `key`. `None` after a load of a followed `key` that failed with no value
-    /// kept: its policy gives the key's wait.
+    /// The policy of `value`, just loaded for `key`. `None` after a load of `key` that failed: with no value kept, its
+    /// policy gives the key's wait.
     fn policy(&self, key: &K, value: Option<&V>) -> Policy;
 }
 
 impl<V, K> Expiry<V, K> for Policy {
     fn policy(&self, _: &K, _: Option<&V>) -> Policy {
         *self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    // Model: Wait.
+    #[test]
+    fn a_wait_doubles_up_to_fresh_or_ten_minutes_and_never_under_retry() {
+        let card = Policy::fresh(1800 * SECOND);
+        let waits: Vec<u64> = std::iter::successors(Some(card.retry_after(None)), |&wait| {
+            Some(card.retry_after(Some(wait)))
+        })
+        .take(11)
+        .map(|wait| wait.as_secs())
+        .collect();
+
+        assert_eq!(waits, [2, 4, 8, 16, 32, 64, 128, 256, 512, 600, 600]);
+        assert_eq!(
+            Policy::FOREVER.retry_after(Some(400 * SECOND)),
+            LONGEST,
+            "no `expire_after`"
+        );
+        assert_eq!(
+            Policy::fresh(10 * SECOND).retry_after(Some(8 * SECOND)),
+            10 * SECOND,
+            "a `fresh` under 10 minutes"
+        );
+        assert_eq!(
+            Policy::fresh(SECOND).retry_after(None),
+            2 * SECOND,
+            "a `fresh` under `retry`"
+        );
+        assert_eq!(
+            Policy::FOREVER
+                .retry(1200 * SECOND)
+                .retry_after(Some(1200 * SECOND)),
+            1200 * SECOND,
+            "a `retry` over 10 minutes"
+        );
+        assert_eq!(
+            Policy::fresh(10 * SECOND).retry_after(Some(Duration::ZERO)),
+            2 * SECOND,
+            "a wait of zero carried from another policy"
+        );
     }
 }
