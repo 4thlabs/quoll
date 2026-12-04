@@ -1449,6 +1449,143 @@ mod tests {
         assert_eq!(query(&empty), None);
     }
 
+    /// What a request holds once written: its path, its query, its headers in order, and its body's content type and
+    /// text.
+    type Written = (
+        String,
+        Option<String>,
+        Vec<(String, String)>,
+        Option<(String, String)>,
+    );
+
+    /// What `request` holds.
+    fn written(request: &Request<'_>) -> Written {
+        let headers = request
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.to_string(),
+                    value.to_str().expect("visible ASCII").to_owned(),
+                )
+            })
+            .collect();
+        let body = request.body.as_ref().map(|body| {
+            (
+                body.content_type
+                    .to_str()
+                    .expect("visible ASCII")
+                    .to_owned(),
+                String::from_utf8(body.bytes.clone()).expect("UTF-8"),
+            )
+        });
+
+        (request.path.clone(), request.query.clone(), headers, body)
+    }
+
+    /// The request of a route with a path segment, a query, a joined query key, a header and a body with a fixed
+    /// field, as `body` writes its body, with a fixed header of the api's and the route's `own`.
+    fn full(
+        own: &'static [Fixed],
+        body: impl FnOnce(Request<'_>) -> Result<Request<'_>>,
+    ) -> Written {
+        #[derive(Serialize)]
+        struct Query {
+            page: Option<u32>,
+            tag: Vec<&'static str>,
+        }
+
+        const API: &[Fixed] = &[Fixed {
+            name: "X-Api-Version",
+            value: "2",
+        }];
+        let route = RouteHeaders {
+            own,
+            inherits: true,
+            leaves: &[],
+        };
+        let client = client("http://localhost").expect("a valid url");
+        let request = Request::new(&client, &ROUTE)
+            .path("/api/notes")
+            .segment("id", "a b/c")
+            .and_then(|request| {
+                request.path("/tags").query(&Query {
+                    page: Some(2),
+                    tag: vec!["x", "y&z"],
+                })
+            })
+            .and_then(|request| request.join("labels", Join::Comma, &["bug", "a b"]))
+            .and_then(|request| request.header(HeaderName::from_static("x-page"), &7))
+            .and_then(body)
+            .expect("a request")
+            .fixed(API, &route)
+            .accept(JSON);
+
+        written(&request)
+    }
+
+    /// The fixed `Content-Type` of a route of JSON, which its body takes.
+    const CHARSET: &[Fixed] = &[Fixed {
+        name: "Content-Type",
+        value: "application/json; charset=utf-8",
+    }];
+
+    /// The fixed field of the routes of [`full`].
+    const KIND: &[Field] = &[Field {
+        name: "kind",
+        value: crate::__private::fields::Value::Str("a"),
+    }];
+
+    /// The body of the routes of [`full`].
+    #[derive(Serialize)]
+    struct Note {
+        text: &'static str,
+        done: Option<bool>,
+    }
+
+    #[test]
+    fn a_request_is_written_as_the_client_sent_it() {
+        let note = || Note {
+            text: "milk & jar",
+            done: None,
+        };
+        let json = full(CHARSET, |request| request.json(note(), KIND));
+        let form = full(&[], |request| request.form(crate::Form(note()), KIND));
+        let text = full(&[], |request| {
+            Ok(request.text(crate::Text("milk".to_owned())))
+        });
+        let path = "/api/notes/a%20b%2Fc/tags".to_owned();
+        let query = Some("page=2&tag=x&tag=y%26z&labels=bug,a%20b".to_owned());
+        let headers = [("x-page", "7"), ("x-api-version", "2"), ("accept", JSON)]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .to_vec();
+        let body =
+            |content_type: &str, text: &str| Some((content_type.to_owned(), text.to_owned()));
+
+        assert_eq!(
+            json,
+            (
+                path.clone(),
+                query.clone(),
+                headers.clone(),
+                body(
+                    "application/json; charset=utf-8",
+                    r#"{"kind":"a","text":"milk & jar","done":null}"#
+                ),
+            )
+        );
+        assert_eq!(
+            form,
+            (
+                path.clone(),
+                query.clone(),
+                headers.clone(),
+                body(FORM, "kind=a&text=milk+%26+jar"),
+            )
+        );
+        assert_eq!(text, (path, query, headers, body(TEXT_UTF8, "milk")));
+    }
+
     #[test]
     fn a_url_that_is_not_an_apis_is_an_error_with_no_status() {
         let cases = [
