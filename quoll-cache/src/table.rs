@@ -1029,7 +1029,8 @@ impl<K, V> Table<K, V> {
     }
 
     /// Clears the worker `worker` of `key`, dropped before its end: by its runtime, which stops, or by a panic. The key
-    /// keeps its value, its window and its warm policy, and its next call starts a worker. The load it ran and the
+    /// keeps its value, its window and its followers, and with any of them its wait and the demand of its policy of no
+    /// value: a key left with none of them is removed. Its next call starts a worker. The load it ran and the
     /// load asked for end with it: they are given back, to be dropped out of the lock. When its runtime `stopped`,
     /// and not by a panic, the followers that wait are woken, to give the key a worker on their own runtime.
     pub(crate) fn forget(

@@ -11,7 +11,9 @@ use crate::table::LONGEST;
 ///   background, unless the last load failed less than its wait ago. Past both, the value is expired: a read waits
 ///   for a new load.
 /// - [`.warm()`](Policy::warm): the value is reloaded with no reader at 9/10 of `fresh` after each load ends, from
-///   its first load on, and never sooner than 100 ms after it.
+///   its first load on, whether that load failed or not, and never sooner than 100 ms after it. A key with no value is
+///   loaded again at the end of each wait while its loads fail, when the cache's [`Expiry`] gives a warm policy for
+///   `None`.
 /// - [`.retry(first)`](Policy::retry): after a failed load, a load with no reader, a stale read's or a warm one, waits
 ///   `first`, doubled at each failure in a row, up to `fresh` or 10 minutes, whichever is shorter, and never under
 ///   `first`. 2 s by default.

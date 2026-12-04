@@ -532,6 +532,40 @@ async fn a_read_that_fails_after_an_invalidation_makes_a_warm_key_retry() {
     );
 }
 
+// Model: Warm, rows 6, 12, 17 and 18.
+#[tokio::test(start_paused = true)]
+async fn a_refresh_asked_before_an_invalidation_that_fails_makes_a_warm_key_retry() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND).warm(), &source);
+    let start = Instant::now();
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.fail.store(true, Ordering::SeqCst);
+    source.started(2).await;
+
+    let queued = value.refresh();
+
+    value.invalidate();
+    assert!(
+        queued.await.is_err(),
+        "the refresh's load, once the orphan ends"
+    );
+    assert_eq!(start.elapsed(), 12 * SECOND);
+
+    // The refresh's load is the entry's own, as a load asked after the invalidation is: a warm demand again.
+    timeout(120 * SECOND, source.started(4))
+        .await
+        .expect("loaded again within two minutes");
+    assert_eq!(start.elapsed(), 16 * SECOND, "its wait of 4 s");
+
+    sleep_until(start + 130 * SECOND).await;
+    assert_eq!(
+        source.loads(),
+        14,
+        "then a wait of 10 s, its `fresh`, after each load of 1 s"
+    );
+}
+
 // Model: row 6.
 #[tokio::test(start_paused = true)]
 async fn a_refresh_gives_the_value_loaded_after_it() {
@@ -1211,6 +1245,36 @@ impl Expiry<u64> for Broken {
 
         Policy::fresh(60 * SECOND)
     }
+}
+
+/// Warm for a value, and broken for no value.
+struct BrokenForNone;
+
+impl Expiry<u64> for BrokenForNone {
+    fn policy(&self, _: &One, value: Option<&u64>) -> Policy {
+        assert!(value.is_some(), "the expiry broke");
+
+        Policy::fresh(60 * SECOND).warm()
+    }
+}
+
+// Model: Warm, row 17.
+#[tokio::test(start_paused = true)]
+async fn an_expiry_that_panics_for_no_value_falls_back_to_a_policy_that_is_not_warm() {
+    let source = Source::new(Duration::ZERO);
+    let value: Cache<u64> = Cache::builder()
+        .source(&source)
+        .expire_after(BrokenForNone)
+        .build(|source: Arc<Source>, _| source.load());
+
+    source.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        value.get().await.map_err(|error| error.to_string()),
+        Err("the source is down".to_owned()),
+        "the load's own error"
+    );
+    sleep(3600 * SECOND).await;
+    assert_eq!(source.loads(), 1, "no load with no reader");
 }
 
 // Model: rows 16 and 17.
