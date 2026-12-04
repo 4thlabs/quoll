@@ -183,7 +183,7 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | 17 | a load fails or panics | its key's load, no value | failing, with its error and the next wait, from the policy that the `Expiry` gives for `None`, which the Value keeps (Warm); its last load ended now; then row 19 | its readers: the error; with no reader, the same `WARN`, unless a `get_with` gave the load; the followers: rule F | what is due next |
 | 18 | a load ends | an orphan | nothing kept, and the key's history written as by any load: its last load ended now; a success ends the failure and the wait; a failure makes the key failing, with its error and the next wait, from the policy that the `Expiry` gives for `None`, which the Value never keeps: an orphan writes the key's history, never its demand (Warm); then row 19 | its readers: its outcome; with no reader, a failure's `WARN`, as in row 17; the followers: rule F | the asked load, else what is due next |
 | 19 | a new key, the end of a load, or a key's last follower dropped, past its shard's part of the capacity | the oldest evictable key of that shard, but the key just made; an entry that row 11 left as its thread unwound is one | absent | the readers of its asked load: an `Error`, "dropped" | nothing |
-| 20 | the worker's runtime stops | a worker | no worker, and no load running or asked; the value, the window, the wait and the followers stay; then row 19 | the readers of those loads: an `Error`, "dropped" | the key's next call, or a follower waiting in `next()`, starts a worker |
+| 20 | the worker's runtime stops | a worker | no worker, and no load running or asked; the value, the window and the followers stay, and with any of them the failure, the wait, when the last load ended and the policy of no value; absent if none of them is left; then row 19 | the readers of those loads: an `Error`, "dropped" | the key's next call, or a follower waiting in `next()`, starts a worker |
 | 21 | the key is not due | a worker, idle | no worker, and absent if nothing is left | nobody | nothing |
 
 **Rule F** says what a follower is told. The state a follower sees is the value kept, and whether the key is failing.
@@ -297,7 +297,7 @@ fn main() {
 `Policy` is an `Expiry` that gives itself. The cache asks the `Expiry` each time a value is loaded, and that policy
 holds for that value. A duration that the app's config gives per key goes there. After a load that fails for a key
 with no value, the cache asks it with `None`: that policy gives the key's wait (row 17), which a follower's reloads
-wait for.
+or a warm policy for `None` wait for.
 
 ```rust
 use std::collections::HashMap;
@@ -517,10 +517,10 @@ fn main() {
   as its retry would. A key nobody follows loses the demand of its warm policy with its value, and stops its reloads.
 - A load running then still answers its readers, and keeps nothing (row 18). Its end and its failure are still the
   key's: the 100 ms after the last load and the wait hold, however often the key is invalidated, and its success ends
-  the wait. A refresh asked before the invalidation still loads once that load ends, and its value is kept: a key has
-  one load at a time. That load's failure is not a demand: a warm key nobody follows is not loaded again after it. A
-  read or a refresh asked after the invalidation is a new demand: when its load fails, a warm key is tried again at
-  the end of its wait.
+  the wait. The orphan's failure is not a demand: a warm key nobody follows is not loaded again after it. A refresh
+  asked before the invalidation still loads once the orphan ends, and its value is kept: a key has one load at a time.
+  That load is the key's own, as a read or a refresh asked after the invalidation is: when it fails, a warm key is
+  tried again at the end of its wait.
 - `invalidate_entries_if(predicate)` invalidates each key for which `predicate` is true. `invalidate_all()`
   invalidates every key. Both go over the shards one after the other, not all at one moment: a key made by a read
   while they run may be invalidated or kept.
