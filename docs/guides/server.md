@@ -353,10 +353,33 @@ fn served(router: axum::Router) -> Result<axum::Router, server::InvalidOrigin> {
 }
 ```
 
-`cors` returns a `server::InvalidOrigin` for what is not an origin, such as `*` or `https://example.com/app`. It
-allows no credentials: a page of another origin sends a token or a key in a header. Such a page reads `Location`,
-`WWW-Authenticate`, `Retry-After`, `Allow` and `X-Request-Id` in an answer, beside the headers that every page
-reads.
+`https://*.example.com` stands for the subdomains of `example.com`, at any depth: `https://app.example.com` and
+`https://a.b.example.com`. It does not include `example.com` itself, which is listed apart. The scheme and the port
+are kept: `http://app.example.com` and `https://app.example.com:8443` are refused, and `https://*.example.com:8443`
+stands for the subdomains on that port. The `*` is the whole leftmost label, once.
+
+```rust
+use quoll::server;
+
+fn served(router: axum::Router) -> Result<axum::Router, server::InvalidOrigin> {
+    let router = server::builder()
+        .with(server::cors(["https://example.com", "https://*.example.com"])?)
+        .into_router(router);
+
+    Ok(router)
+}
+```
+
+A pattern trusts every host under its domain. quoll has no list of public suffixes, so `https://*.github.io` or
+`https://*.vercel.app` trusts every site of those hosts, other people's included. A pattern also trusts a subdomain
+whose DNS record points to a service that someone else took over, or a host that serves your users' own content.
+When the hosts are few, list them.
+
+`cors` returns a `server::InvalidOrigin` for what is not an origin, such as `*`, `https://example.com/app` or
+`https://app-*.example.com`, and for a pattern that is too wide: `https://*.com` and `http://*.localhost:5173`, whose
+domain is one label. It allows no credentials: a page of another origin sends a token or a key in a header. Such a
+page reads `Location`, `WWW-Authenticate`, `Retry-After`, `Allow` and `X-Request-Id` in an answer, beside the headers
+that every page reads.
 
 The docs of each helper, under `quoll::server`, say in full what it does: which ids `request_id` keeps, what `trace`
 logs and at which level, and what `compression` leaves out.

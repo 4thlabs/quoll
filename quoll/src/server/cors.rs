@@ -25,6 +25,13 @@ const MAX_AGE: Duration = Duration::from_secs(60 * 60);
 ///   and a port when it is not the scheme's default, with no path, no user and no query. The scheme and the host are
 ///   read case aside, an IPv6 address is compressed, `[::1]`, and a default port is dropped, as a browser sends them.
 ///   A host a browser reads as an IPv4 address is written as one, `127.0.0.1`.
+/// - `https://*.example.com` stands for the subdomains of `example.com`, at any depth: `https://app.example.com` and
+///   `https://a.b.example.com`, but not `https://example.com`, which is listed apart. The scheme and the port are
+///   kept: `http://app.example.com` and `https://app.example.com:8443` are not among them, and
+///   `https://*.example.com:8443` stands for the subdomains on that port. The `*` is the whole leftmost label, once,
+///   and the domain after it has two labels or more and is no IP address. There is no list of public suffixes:
+///   `https://*.github.io` trusts every site there, and a pattern trusts a subdomain whose DNS record someone else
+///   took over.
 /// - Every method a contract serves is allowed: `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS`. Any
 ///   header a page asks for is allowed too, as the routes' headers, a scheme's and `X-Request-Id` are the
 ///   application's: the origins listed are trusted.
@@ -51,17 +58,17 @@ const MAX_AGE: Duration = Duration::from_secs(60 * 60);
 ///
 /// # Errors
 ///
-/// [`InvalidOrigin`] for the first of `origins` that is not an origin, as `*`, `null` or `https://example.com/app`.
+/// [`InvalidOrigin`] for the first of `origins` that is not an origin, as `*`, `null`, `https://example.com/app` or
+/// `https://app-*.example.com`, or that is too wide, as `https://*.com`.
 pub fn cors(
     origins: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Result<CorsLayer, InvalidOrigin> {
-    let origins = origins
-        .into_iter()
-        .map(|origin| origin_value(origin.as_ref()))
-        .collect::<Result<Vec<_>, _>>()?;
+    let origins = Origins::parse(origins)?;
 
     let layer = tower_http::cors::CorsLayer::new()
-        .allow_origin(AllowOrigin::list(origins))
+        .allow_origin(AllowOrigin::predicate(move |origin, _| {
+            origins.allows(origin)
+        }))
         .allow_methods([
             Method::GET,
             Method::HEAD,
@@ -84,55 +91,180 @@ pub fn cors(
     Ok(CorsLayer(layer))
 }
 
-/// `origin` as a browser writes it in `Origin`: its scheme and its host in lowercase, and its port unless it is the
-/// scheme's default.
-fn origin_value(origin: &str) -> Result<HeaderValue, InvalidOrigin> {
-    let invalid = || InvalidOrigin {
-        origin: origin.to_owned(),
-    };
-    let uri: Uri = origin.parse().map_err(|_| invalid())?;
+/// A list of origins and patterns of subdomains, parsed once, which tells whether a request's `Origin` is one of them.
+#[derive(Debug, Clone)]
+pub(crate) struct Origins(Vec<Allowed>);
 
+/// An entry of [`Origins`].
+#[derive(Debug, Clone)]
+enum Allowed {
+    /// An origin, as a browser writes it.
+    Exact(HeaderValue),
+    /// The subdomains of a domain, at any depth: `start` is `https://`, and `end` is `.example.com` or
+    /// `.example.com:8443`.
+    Subdomains { start: String, end: String },
+}
+
+impl Origins {
+    /// Parses each entry of `origins`: an origin, `https://app.example.com`, or the subdomains of a domain,
+    /// `https://*.example.com`.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidOrigin`] for the first entry that is neither.
+    pub(crate) fn parse(
+        origins: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Self, InvalidOrigin> {
+        origins
+            .into_iter()
+            .map(|origin| Allowed::parse(origin.as_ref()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Origins)
+    }
+
+    /// Whether `origin`, the `Origin` of a request as a browser sends it, is one of the list's.
+    pub(crate) fn allows(&self, origin: &HeaderValue) -> bool {
+        self.0
+            .iter()
+            .any(|allowed| allowed.allows(origin.as_bytes()))
+    }
+}
+
+impl Allowed {
+    /// `entry` as an origin, or as the subdomains of a domain when its host's leftmost label is `*`.
+    fn parse(entry: &str) -> Result<Self, InvalidOrigin> {
+        let not_an_origin = || InvalidOrigin::new(entry, Refusal::NotAnOrigin);
+        let pattern = entry
+            .split_once("://")
+            .and_then(|(scheme, rest)| Some((scheme, rest.strip_prefix("*.")?)));
+
+        let Some((scheme, domain)) = pattern else {
+            if entry.contains('*') {
+                return Err(not_an_origin());
+            }
+
+            return origin_parts(entry)
+                .and_then(|parts| parts.value())
+                .map(Allowed::Exact)
+                .ok_or_else(not_an_origin);
+        };
+
+        if domain.contains('*') {
+            return Err(not_an_origin());
+        }
+
+        // The domain is read as an origin of its own: its case, its default port and no path, as an exact entry.
+        let parts = origin_parts(&format!("{scheme}://{domain}")).ok_or_else(not_an_origin)?;
+        let host = &parts.host;
+
+        // No IP address, and no empty label: `*..example.com`, or a final dot, which no browser sends.
+        if host.starts_with('[')
+            || host.parse::<Ipv4Addr>().is_ok()
+            || host.split('.').any(str::is_empty)
+        {
+            return Err(not_an_origin());
+        }
+
+        if !host.contains('.') {
+            return Err(InvalidOrigin::new(entry, Refusal::TooWide));
+        }
+
+        Ok(Allowed::Subdomains {
+            start: format!("{}://", parts.scheme),
+            end: format!(".{host}{}", parts.port_text()),
+        })
+    }
+
+    /// Whether `origin` is this entry's: the same bytes for an origin, as tower-http's `AllowOrigin::list` compares
+    /// them, and for subdomains, labels between the scheme and the domain, each one a browser could send.
+    fn allows(&self, origin: &[u8]) -> bool {
+        match self {
+            Allowed::Exact(value) => value.as_bytes() == origin,
+            Allowed::Subdomains { start, end } => origin
+                .strip_prefix(start.as_bytes())
+                .and_then(|rest| rest.strip_suffix(end.as_bytes()))
+                .is_some_and(|labels| labels.split(|byte| *byte == b'.').all(is_label)),
+        }
+    }
+}
+
+/// Whether `label` is a label of a host as a browser sends it: lowercase letters, digits, `-` and `_`, punycode
+/// included, and not empty.
+fn is_label(label: &[u8]) -> bool {
+    !label.is_empty()
+        && label.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+}
+
+/// An origin as a browser writes it in `Origin`.
+struct OriginParts {
+    /// `http` or `https`.
+    scheme: &'static str,
+    /// The host, as [`host_value`] writes it.
+    host: String,
+    /// The port, unless it is the scheme's default.
+    port: Option<u16>,
+}
+
+impl OriginParts {
+    /// `:8443`, or nothing for the scheme's default.
+    fn port_text(&self) -> String {
+        self.port.map(|port| format!(":{port}")).unwrap_or_default()
+    }
+
+    /// `https://app.example.com:8443`, as a header's value.
+    fn value(&self) -> Option<HeaderValue> {
+        HeaderValue::try_from(format!(
+            "{}://{}{}",
+            self.scheme,
+            self.host,
+            self.port_text()
+        ))
+        .ok()
+    }
+}
+
+/// `origin` as a browser writes it in `Origin`: its scheme and its host in lowercase, and its port unless it is the
+/// scheme's default. `None` for what is not an origin.
+fn origin_parts(origin: &str) -> Option<OriginParts> {
+    let uri: Uri = origin.parse().ok()?;
     let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
-        return Err(invalid());
+        return None;
     };
 
     // `http` reads a URI with no path as one whose path is `/`: the text tells them apart.
     if origin.len() != scheme.len() + "://".len() + authority.as_str().len() {
-        return Err(invalid());
+        return None;
     }
 
-    let scheme = scheme.to_ascii_lowercase();
-    let default_port = match scheme.as_str() {
-        "http" => 80,
-        "https" => 443,
-        _ => return Err(invalid()),
+    let (scheme, default_port) = match scheme.to_ascii_lowercase().as_str() {
+        "http" => ("http", 80),
+        "https" => ("https", 443),
+        _ => return None,
     };
 
     if authority.as_str().contains('@') || authority.host().is_empty() {
-        return Err(invalid());
+        return None;
     }
 
     // `http` does not check the port: `:`, `:99999` or `:+80` would read as no port, the scheme's default.
     let port = match &authority.as_str()[authority.host().len()..] {
         "" => None,
         after_host => {
-            let digits = after_host
-                .strip_prefix(':')
-                .filter(|digits| {
-                    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-                })
-                .ok_or_else(invalid)?;
+            let digits = after_host.strip_prefix(':').filter(|digits| {
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            })?;
 
-            Some(digits.parse::<u16>().map_err(|_| invalid())?)
+            Some(digits.parse::<u16>().ok()?)
         }
     };
-    let host = host_value(authority.host()).ok_or_else(invalid)?;
-    let text = match port {
-        Some(port) if port != default_port => format!("{scheme}://{host}:{port}"),
-        _ => format!("{scheme}://{host}"),
-    };
 
-    HeaderValue::try_from(text).map_err(|_| invalid())
+    Some(OriginParts {
+        scheme,
+        host: host_value(authority.host())?,
+        port: port.filter(|port| *port != default_port),
+    })
 }
 
 /// `host` as a browser writes it in `Origin`, which the URL standard serializes: a name in lowercase, an IPv6 address
@@ -206,13 +338,30 @@ fn ipv6_text(address: Ipv6Addr) -> String {
     )
 }
 
-/// An origin given to [`cors`] that is not one.
+/// An origin given to [`cors`] that is not one, or a pattern of subdomains that is too wide.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidOrigin {
     origin: String,
+    refusal: Refusal,
+}
+
+/// Why an entry is an [`InvalidOrigin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// Neither an origin nor a pattern of subdomains.
+    NotAnOrigin,
+    /// A pattern whose domain is one label, `https://*.com`.
+    TooWide,
 }
 
 impl InvalidOrigin {
+    fn new(origin: &str, refusal: Refusal) -> Self {
+        InvalidOrigin {
+            origin: origin.to_owned(),
+            refusal,
+        }
+    }
+
     /// The origin, as it was given.
     pub fn origin(&self) -> &str {
         &self.origin
@@ -221,11 +370,20 @@ impl InvalidOrigin {
 
 impl fmt::Display for InvalidOrigin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "`{}` is not an origin: write `https://host`, or `https://host:port`, with no path",
-            self.origin
-        )
+        let origin = &self.origin;
+
+        match self.refusal {
+            Refusal::NotAnOrigin => write!(
+                f,
+                "`{origin}` is not an origin: write `https://host`, `https://host:port` or `https://*.host`, \
+                 with no path"
+            ),
+            Refusal::TooWide => write!(
+                f,
+                "`{origin}` is too wide: a `*` stands for the subdomains of a domain, as \
+                 `https://*.example.com`"
+            ),
+        }
     }
 }
 
@@ -302,7 +460,16 @@ mod tests {
     use super::*;
 
     fn written(origin: &str) -> Result<String, InvalidOrigin> {
-        origin_value(origin).map(|value| value.to_str().expect("ASCII").to_owned())
+        match Allowed::parse(origin)? {
+            Allowed::Exact(value) => Ok(value.to_str().expect("ASCII").to_owned()),
+            Allowed::Subdomains { start, end } => Ok(format!("{start}*{end}")),
+        }
+    }
+
+    fn allows(entry: &str, origin: &str) -> bool {
+        Origins::parse([entry])
+            .expect(entry)
+            .allows(&HeaderValue::from_str(origin).expect(origin))
     }
 
     #[test]
@@ -379,12 +546,144 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_of_subdomains_is_read_as_its_domain_is() {
+        for (given, read) in [
+            ("https://*.example.com", "https://*.example.com"),
+            ("HTTPS://*.Example.COM:443", "https://*.example.com"),
+            ("https://*.example.com:8443", "https://*.example.com:8443"),
+            ("http://*.example.com:80", "http://*.example.com"),
+            (
+                "https://*.xn--bcher-kva.example",
+                "https://*.xn--bcher-kva.example",
+            ),
+            ("https://*.co.uk", "https://*.co.uk"),
+            ("https://*.github.io", "https://*.github.io"),
+        ] {
+            assert_eq!(written(given).as_deref(), Ok(read), "{given}");
+        }
+    }
+
+    #[test]
+    fn a_star_anywhere_else_is_not_an_origin() {
+        for entry in [
+            "*",
+            "*.com",
+            "https://*",
+            "https://*.",
+            "http://localhost:*",
+            "https://*.example.com:*",
+            "https://app-*.example.com",
+            "https://*-preview.example.com",
+            "https://app.*.example.com",
+            "https://*.*.example.com",
+            "https://*.1.2.3.4",
+            "https://*.[::1]",
+            "https://*..example.com",
+            "https://*.example.com.",
+            "https://*.example.com/",
+            "https://*.bücher.example",
+            "ftp://*.example.com",
+        ] {
+            let error = written(entry).expect_err(entry);
+
+            assert_eq!(error.origin(), entry);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "`{entry}` is not an origin: write `https://host`, `https://host:port` or \
+                     `https://*.host`, with no path"
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn a_pattern_over_one_label_is_too_wide() {
+        for entry in ["https://*.com", "http://*.localhost:5173"] {
+            let error = written(entry).expect_err(entry);
+
+            assert_eq!(error.origin(), entry);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "`{entry}` is too wide: a `*` stands for the subdomains of a domain, as \
+                     `https://*.example.com`"
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn a_pattern_allows_the_subdomains_of_its_domain_alone() {
+        for (origin, allowed) in [
+            ("https://app.example.com", true),
+            ("https://a.b.example.com", true),
+            ("https://xn--bcher-kva.example.com", true),
+            ("https://my_app-2.example.com", true),
+            ("https://example.com", false),
+            ("http://app.example.com", false),
+            ("https://app.example.com:8443", false),
+            ("https://app.example.com:443", false),
+            ("https://evil-example.com", false),
+            ("https://app.example.com.evil.com", false),
+            ("https://APP.example.com", false),
+            ("https://.example.com", false),
+            ("https://a..example.com", false),
+            ("https://evil.com:443@app.example.com", false),
+            ("https://evil.com/.example.com", false),
+            ("null", false),
+        ] {
+            assert_eq!(allows("https://*.example.com", origin), allowed, "{origin}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_keeps_its_port_and_its_domain() {
+        assert!(allows(
+            "https://*.example.com:8443",
+            "https://app.example.com:8443"
+        ));
+        assert!(!allows(
+            "https://*.example.com:8443",
+            "https://app.example.com"
+        ));
+        assert!(!allows(
+            "https://*.example.com:8443",
+            "https://app.example.com:8444"
+        ));
+        assert!(allows(
+            "https://*.xn--bcher-kva.example",
+            "https://app.xn--bcher-kva.example"
+        ));
+        assert!(!allows(
+            "https://*.xn--bcher-kva.example",
+            "https://xn--bcher-kva.example"
+        ));
+    }
+
+    #[test]
+    fn an_origin_allows_itself_as_a_browser_sends_it() {
+        assert!(allows(
+            "HTTPS://App.Example.COM:443",
+            "https://app.example.com"
+        ));
+        assert!(!allows(
+            "https://app.example.com",
+            "https://App.example.com"
+        ));
+        assert!(!allows(
+            "https://app.example.com",
+            "https://a.app.example.com"
+        ));
+    }
+
+    #[test]
     fn the_error_says_what_to_write() {
         let error = cors(["https://example.com/app"]).expect_err("a path");
 
         assert_eq!(
             error.to_string(),
-            "`https://example.com/app` is not an origin: write `https://host`, or `https://host:port`, with no path"
+            "`https://example.com/app` is not an origin: write `https://host`, `https://host:port` or `https://*.host`, with no path"
         );
     }
 }

@@ -819,6 +819,81 @@ async fn a_listed_origin_is_still_refused_by_a_cookie_scheme() {
     assert_eq!(problem(response).await.0, StatusCode::FORBIDDEN);
 }
 
+fn with_subdomains(app: &App) -> axum::Router {
+    router(app).layer(quoll::server::cors(["https://*.example.com"]).expect("a pattern"))
+}
+
+const VARY: &str = "origin, access-control-request-method, access-control-request-headers";
+
+#[tokio::test]
+async fn a_pattern_allows_a_subdomain_at_any_depth_and_echoes_it() {
+    let (url, _) = serve(with_subdomains(&App::default())).await;
+    let http = reqwest::Client::new();
+    let origin = "https://a.b.example.com";
+
+    let preflight = http
+        .request(reqwest::Method::OPTIONS, format!("{url}/api/notes/3"))
+        .header("origin", origin)
+        .header("access-control-request-method", "PUT")
+        .send()
+        .await
+        .expect("the server answers");
+    let call = http
+        .get(format!("{url}/api/notes/3"))
+        .header("origin", origin)
+        .send()
+        .await
+        .expect("the server answers");
+
+    for (name, response) in [("preflight", &preflight), ("call", &call)] {
+        assert_eq!(
+            response.headers()["access-control-allow-origin"],
+            origin,
+            "{name}"
+        );
+        assert_eq!(response.headers()["vary"], VARY, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_pattern_allows_neither_its_apex_nor_a_lookalike() {
+    let (url, _) = serve(with_subdomains(&App::default())).await;
+    let http = reqwest::Client::new();
+
+    for origin in ["https://example.com", "https://evil-example.com"] {
+        let preflight = http
+            .request(reqwest::Method::OPTIONS, format!("{url}/api/notes/3"))
+            .header("origin", origin)
+            .header("access-control-request-method", "PUT")
+            .send()
+            .await
+            .expect("the server answers");
+        let call = http
+            .get(format!("{url}/api/notes/3"))
+            .header("origin", origin)
+            .send()
+            .await
+            .expect("the server answers");
+
+        for response in [&preflight, &call] {
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin"),
+                "{origin}"
+            );
+            assert_eq!(response.headers()["vary"], VARY, "{origin}");
+        }
+    }
+}
+
+#[test]
+fn cors_refuses_a_pattern_that_is_too_wide() {
+    let error = quoll::server::cors([ORIGIN, "https://*.com"]).expect_err("one label");
+
+    assert_eq!(error.origin(), "https://*.com");
+}
+
 #[test]
 fn cors_refuses_what_is_not_an_origin() {
     let error = quoll::server::cors([ORIGIN, "*"]).expect_err("`*` is no origin");
