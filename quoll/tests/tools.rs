@@ -74,7 +74,7 @@ fn all_exposes_every_route_but_the_routes_of_bytes() {
     assert!(names.contains(&"feeds_feed".to_owned()));
     assert!(!names.contains(&"covers_upload".to_owned()));
     assert!(!names.contains(&"covers_cover".to_owned()));
-    assert_eq!(names.len(), 25);
+    assert_eq!(names.len(), 26);
 }
 
 #[test]
@@ -108,6 +108,7 @@ fn without_and_read_only_narrow_what_is_exposed() {
             "arguments_note",
             "arguments_shelf",
             "arguments_tagged",
+            "arguments_tidy",
             "books_add",
             "books_get",
             "books_remove",
@@ -519,15 +520,72 @@ async fn a_mistake_of_the_model_reaches_no_route() {
         "the argument `id` is missing: it is a parameter of the route's path"
     );
 
-    for arguments in [json!({}), json!({ "body": null })] {
-        let output = tools.call("books_add", arguments, &caller).await;
+    let output = tools.call("books_add", json!({}), &caller).await;
 
-        assert_eq!(output.status(), None);
-        assert_eq!(
-            output.text(),
-            "the argument `body` is missing: it is the route's body"
-        );
-    }
+    assert_eq!(output.status(), None);
+    assert_eq!(
+        output.text(),
+        "the argument `body` is missing: it is the route's body"
+    );
+}
+
+#[tokio::test]
+async fn a_json_body_of_null_is_the_routes_to_take() {
+    let tools = tools().all();
+    let none = HeaderMap::new();
+
+    // An `Option<T>` body takes `null`, as it does over HTTP.
+    let output = tools
+        .call("arguments_tidy", json!({ "body": null }), &none)
+        .await;
+
+    assert_eq!(output.status(), Some(StatusCode::OK));
+    assert_eq!(json_of(&output)["body"], "none");
+
+    // A body that is no `Option<T>` refuses it itself.
+    let output = tools
+        .call("books_add", json!({ "body": null }), &bearer("secret"))
+        .await;
+
+    assert!(
+        output
+            .status()
+            .is_some_and(|status| status.is_client_error())
+    );
+
+    // A text has no `null`: the model forgot its body.
+    let output = tools
+        .call("arguments_note", json!({ "body": null }), &none)
+        .await;
+
+    assert_eq!(output.status(), None);
+    assert_eq!(
+        output.text(),
+        "the argument `body` is missing: it is the route's body"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_streams_window_starts_with_the_call() {
+    let tools = tools().all();
+    let started = tokio::time::Instant::now();
+
+    // A head that takes 50 ms, and a window of 30 ms: the call ends once the head is read, not 30 ms after it.
+    let output = tools
+        .call(
+            "feeds_private",
+            json!({ "max_seconds": 0.03 }),
+            &bearer("late"),
+        )
+        .await;
+
+    assert_eq!(output.status(), Some(StatusCode::OK));
+    assert_eq!(json_of(&output)["ended"], false);
+    assert!(
+        started.elapsed() < Duration::from_millis(80),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]

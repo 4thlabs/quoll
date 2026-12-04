@@ -248,15 +248,10 @@ fn same_origin(origin: &Uri, host: &Authority) -> bool {
 ///
 /// A 401, whose detail never shows the value, when the key is given twice, is empty or is not UTF-8 once decoded.
 pub fn query(request: &Parts, key: &str) -> Result<Option<String>> {
-    let query = request.uri.query().unwrap_or_default();
     let mut found: Option<String> = None;
 
-    for pair in query.split('&') {
-        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-
-        if decode(name).as_deref() != Some(key) {
-            continue;
-        }
+    for pair in query_pairs(request, key) {
+        let value = pair.split_once('=').map_or("", |(_, value)| value);
 
         if found.is_some() {
             return Err(Error::unauthorized(format!(
@@ -275,6 +270,17 @@ pub fn query(request: &Parts, key: &str) -> Result<Option<String>> {
         ))),
         found => Ok(found),
     }
+}
+
+/// The pairs of `request`'s query whose key, decoded as a form's, is `key`, as they are written: those [`query`] reads.
+pub(crate) fn query_pairs<'a>(request: &'a Parts, key: &'a str) -> impl Iterator<Item = &'a str> {
+    let query = request.uri.query().unwrap_or_default();
+
+    query.split('&').filter(move |pair| {
+        let name = pair.split_once('=').map_or(*pair, |(name, _)| name);
+
+        decode(name).as_deref() == Some(key)
+    })
 }
 
 /// A key or a value of a query, decoded as a form's: `+` is a space, then each `%XX` its byte. `None` when it is not
