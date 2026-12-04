@@ -417,8 +417,10 @@ let tools = Tools::new(Api::openapi(), api)
 - An empty list refuses every browser: `allowed_origins(Vec::<&str>::new())`.
 
 The origins are written as `server::cors` takes them, `https://host` or `https://host:port`, and the same error refuses
-a mistake at start-up: `https://claude.ai/` is not an origin. A page of another origin also needs `server::cors` to
-list it, as its JSON request needs a preflight. The metadata of OAuth is read by any page.
+a mistake at start-up: `https://claude.ai/` is not an origin. `https://*.example.com` lets in the subdomains of
+`example.com`, at any depth, but not `https://example.com` itself, which is listed on its own. A page of another
+origin also needs `server::cors` to list it, as its JSON request needs a preflight. The metadata of OAuth is read by
+any page.
 
 A cookie route keeps its own origin check, whatever the list: a call that sends a cookie from another site is the
 route's 403.

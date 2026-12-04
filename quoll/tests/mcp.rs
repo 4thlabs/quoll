@@ -630,9 +630,43 @@ async fn an_empty_list_of_origins_refuses_every_browser() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+#[tokio::test]
+async fn a_pattern_of_subdomains_lets_in_the_subdomains_alone() {
+    let tools = tools()
+        .all()
+        .allowed_origins(["https://*.example.com"])
+        .unwrap();
+    let url = serve(tools).await;
+
+    for origin in ["https://app.example.com", "https://a.b.example.com"] {
+        let response = post(&url, &initialize(), &[(ORIGIN, origin)]).await;
+
+        assert_eq!(response.status(), StatusCode::OK, "{origin}");
+    }
+
+    for origin in [
+        "https://example.com",
+        "https://app.example.com.evil.example",
+        "https://appexample.com",
+        "https://evil-example.com",
+        "http://app.example.com",
+        "https://app.example.com:8443",
+    ] {
+        let response = post(&url, &initialize(), &[(ORIGIN, origin)]).await;
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{origin}");
+    }
+}
+
 #[test]
 fn an_origin_that_is_not_one_is_refused_at_start_up() {
-    for origin in ["https://claude.ai/", "*", "claude.ai"] {
+    for origin in [
+        "https://claude.ai/",
+        "*",
+        "claude.ai",
+        "https://app-*.example.com",
+        "https://*.com",
+    ] {
         let error = tools().all().allowed_origins([origin]).unwrap_err();
 
         assert_eq!(error.origin(), origin);
