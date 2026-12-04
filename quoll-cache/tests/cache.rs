@@ -346,6 +346,192 @@ async fn an_invalidated_key_stops_its_warm_reloads() {
     assert_eq!(asked.elapsed(), SECOND, "the next read waits for a load");
 }
 
+// Model: Warm, Reload time, row 17.
+#[tokio::test(start_paused = true)]
+async fn a_warm_value_whose_first_load_fails_is_loaded_again_with_no_reader() {
+    let source = Source::new(Duration::ZERO);
+    let value = cached(
+        Policy::fresh(60 * SECOND).stale(120 * SECOND).warm(),
+        &source,
+    );
+    let start = Instant::now();
+
+    source.fail.store(true, Ordering::SeqCst);
+    drop(value.refresh());
+
+    // Down until 20 s: a wait of 2 s, 4 s, 8 s and 16 s after each failure. Back at 30 s, then warm, 54 s after each
+    // load.
+    for (load, at) in [(2, 2), (3, 6), (4, 14)] {
+        timeout(120 * SECOND, source.started(load))
+            .await
+            .expect("loaded again within two minutes");
+        assert_eq!(start.elapsed(), at * SECOND, "load {load}");
+    }
+
+    source.fail.store(false, Ordering::SeqCst);
+
+    for (load, at) in [(5, 30), (6, 84), (7, 138)] {
+        timeout(120 * SECOND, source.started(load))
+            .await
+            .expect("loaded again within two minutes");
+        assert_eq!(start.elapsed(), at * SECOND, "load {load}");
+    }
+
+    sleep_until(start + 400 * SECOND).await;
+    assert_eq!(source.loads(), 11, "kept loaded with no reader");
+
+    let asked = Instant::now();
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    assert_eq!(asked.elapsed(), Duration::ZERO, "read at once");
+}
+
+// Model: Warm, row 17.
+#[tokio::test(start_paused = true)]
+async fn a_value_that_is_not_warm_whose_first_load_fails_waits_for_a_read() {
+    let source = Source::new(Duration::ZERO);
+    let value = cached(Policy::fresh(10 * SECOND).stale(Duration::MAX), &source);
+
+    source.fail.store(true, Ordering::SeqCst);
+    drop(value.refresh());
+    sleep(20 * SECOND).await;
+    source.fail.store(false, Ordering::SeqCst);
+    sleep(380 * SECOND).await;
+    assert_eq!(source.loads(), 1, "no load with no reader");
+}
+
+// Model: Warm, Wait, row 17.
+#[tokio::test(start_paused = true)]
+async fn a_warm_key_that_never_loads_is_tried_again_at_its_wait() {
+    let source = Source::new(Duration::ZERO);
+    let cache = keyed(Policy::fresh(60 * SECOND).warm(), &source);
+    let start = Instant::now();
+
+    source.fail.store(true, Ordering::SeqCst);
+    assert!(cache.get(7).await.is_err());
+
+    // A wait of 2 s doubled up to the minute of `fresh`.
+    for (load, at) in [
+        (2, 2),
+        (3, 6),
+        (4, 14),
+        (5, 30),
+        (6, 62),
+        (7, 122),
+        (8, 182),
+    ] {
+        timeout(120 * SECOND, source.started(load))
+            .await
+            .expect("loaded again within two minutes");
+        assert_eq!(start.elapsed(), at * SECOND, "load {load}");
+    }
+
+    sleep_until(start + 3600 * SECOND).await;
+    assert_eq!(
+        source.loads(),
+        64,
+        "a load a minute until the key is evicted"
+    );
+}
+
+/// Warm once a value is kept: a key with no value is not tried again with no reader.
+struct WarmOnceLoaded;
+
+impl Expiry<u32, u32> for WarmOnceLoaded {
+    fn policy(&self, _: &u32, value: Option<&u32>) -> Policy {
+        let policy = Policy::fresh(60 * SECOND);
+
+        if value.is_some() {
+            policy.warm()
+        } else {
+            policy
+        }
+    }
+}
+
+// Model: Warm, row 17.
+#[tokio::test(start_paused = true)]
+async fn a_key_whose_policy_of_no_value_is_not_warm_is_not_tried_again() {
+    let source = Source::new(Duration::ZERO);
+    let cache: Cache<u32, u32> = Cache::builder()
+        .source(&source)
+        .expire_after(WarmOnceLoaded)
+        .build(|source: Arc<Source>, key| async move { source.load().await.map(|_| key) });
+
+    source.fail.store(true, Ordering::SeqCst);
+    assert!(cache.get(7).await.is_err());
+    sleep(3600 * SECOND).await;
+    assert_eq!(source.loads(), 1, "no load with no reader");
+
+    source.fail.store(false, Ordering::SeqCst);
+    assert_eq!(cache.get(7).await.ok(), Some(7));
+    source.started(3).await;
+    assert_eq!(source.loads(), 3, "warm once loaded");
+}
+
+// Model: Warm, row 12.
+#[tokio::test(start_paused = true)]
+async fn an_invalidated_warm_value_that_is_failing_is_forgotten() {
+    let source = Source::new(Duration::ZERO);
+    let value = cached(Policy::fresh(10 * SECOND).warm(), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.fail.store(true, Ordering::SeqCst);
+    source.started(2).await;
+    value.invalidate();
+    sleep(60 * SECOND).await;
+    assert_eq!(source.loads(), 2, "nothing loads once it is forgotten");
+}
+
+// Model: Warm, rows 12 and 18.
+#[tokio::test(start_paused = true)]
+async fn a_warm_value_invalidated_while_a_reload_that_fails_runs_is_forgotten() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND).warm(), &source);
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.fail.store(true, Ordering::SeqCst);
+    source.started(2).await;
+    value.invalidate();
+    source.ended(2).await;
+    sleep(120 * SECOND).await;
+    assert_eq!(source.loads(), 2, "the orphan fails, then nothing loads");
+}
+
+// Model: Warm, rows 4, 12, 17 and 18.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_fails_after_an_invalidation_makes_a_warm_key_retry() {
+    let source = Source::new(SECOND);
+    let value = cached(Policy::fresh(10 * SECOND).warm(), &source);
+    let start = Instant::now();
+
+    assert_eq!(value.get().await.ok(), Some(1));
+    source.fail.store(true, Ordering::SeqCst);
+    source.started(2).await;
+    value.invalidate();
+    assert!(
+        value.get().await.is_err(),
+        "the read's load, once the orphan ends"
+    );
+    assert_eq!(start.elapsed(), 12 * SECOND);
+
+    // The read's load is the entry's own: a warm demand again. Its wait is the key's, which the orphan's failure began:
+    // 4 s, then 8 s.
+    for (load, at) in [(4, 16), (5, 25)] {
+        timeout(120 * SECOND, source.started(load))
+            .await
+            .expect("loaded again within two minutes");
+        assert_eq!(start.elapsed(), at * SECOND, "load {load}");
+    }
+
+    sleep_until(start + 130 * SECOND).await;
+    assert_eq!(
+        source.loads(),
+        14,
+        "then a wait of 10 s, its `fresh`, after each load of 1 s"
+    );
+}
+
 // Model: row 6.
 #[tokio::test(start_paused = true)]
 async fn a_refresh_gives_the_value_loaded_after_it() {
