@@ -168,9 +168,10 @@ The OpenAI formats write `"strict": false`, as the schemas of a contract do not 
 - `text()` is the answer's body, the route's JSON or its problem;
 - `is_error()` is whether the call failed, an error status included;
 - `status()` is the route's status, or `None` when the model erred and no route was called. That is an unknown tool,
-  arguments that are not an object, a missing path argument or body, a header argument that is not a header's value,
-  a window that is not a number, a body that is not a form's fields, or a joined value that holds its separator. Give
-  the text back to the model either way: it says what to fix.
+  arguments that are not an object, a missing path argument or body, a text or form body of `null`, a header
+  argument that is not a header's value, a window that is not a number, a body that is not a form's fields, or a
+  joined value that holds its separator. A JSON body of `null` goes to the route, which takes it as an `Option<T>`
+  does. Give the text back to the model either way: it says what to fix.
 
 A tool that is not exposed answers word for word like one that does not exist, `Unknown tool: notes_remove`.
 
@@ -201,8 +202,10 @@ The answer is `{ "items": [...], "ended": false }`. `ended` is whether the call 
 that its last item fills before the end comes says `false`. A stream that fails adds the `problem` it ended with, and
 is an error.
 
-The window bounds the items alone. The route's own answer comes first: a 401 or a 403 is the call's answer, whatever
-the window's seconds.
+The window bounds the items alone, and starts with the call. The route's own answer comes first: a 401 or a 403 is
+the call's answer, whatever the window's seconds, and a head that comes late leaves a short window. The head is
+bounded by the deadline of `server::timeout` over MCP. Through `call()`, which has no deadline, a stream route whose
+handler never answers holds the call, whatever `max_seconds` says: bound the call where you await it.
 
 The app sets the ceiling of both, which the schema gives as their `maximum`. A larger argument is cut to it:
 

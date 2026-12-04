@@ -34,19 +34,19 @@ const ORIGIN_HEADERS: [HeaderName; 3] = [HOST, ORIGIN, HeaderName::from_static("
 pub(super) struct Caller {
     /// The headers of the document's schemes, and those the origin check reads.
     headers: HeaderMap,
-    /// The keys of the document's query schemes, with their value.
-    query: Vec<(String, String)>,
+    /// The pairs of the caller's query that the document's query schemes read, as they are written.
+    credentials: Vec<String>,
     /// The extensions of the caller's request, its `RequestId` and its `Timeout` among them.
     extensions: Extensions,
 }
 
 impl Caller {
     /// What a call passes on: the headers of `headers` that `catalog`'s schemes and the origin check read, the pairs
-    /// of `query`, a query scheme's each, and `extensions`.
+    /// of the caller's query that its query schemes read, `credentials`, as written, and `extensions`.
     pub(super) fn new(
         catalog: &Catalog,
         headers: &HeaderMap,
-        query: Vec<(String, String)>,
+        credentials: Vec<String>,
         extensions: Extensions,
     ) -> Self {
         let mut passed = HeaderMap::new();
@@ -59,7 +59,7 @@ impl Caller {
 
         Self {
             headers: passed,
-            query,
+            credentials,
             extensions,
         }
     }
@@ -149,11 +149,12 @@ pub(super) async fn run(
         };
     };
 
-    // The window bounds the items alone: the route's head, its 401 or its 403, is the answer whatever the window.
+    // The window starts with the call, so that the call lasts `max_seconds` at most once the head is read; the head is
+    // bounded by the deadline alone, so that the route's 401 or 403 is the answer, whatever the window.
+    let until = Instant::now() + wait;
     let response = bounded(deadline, send(router, request))
         .await
         .unwrap_or_else(past_deadline);
-    let until = Instant::now() + wait;
 
     let status = response.status();
     let content_type = response
@@ -235,9 +236,10 @@ fn request(
 ) -> Result<Request<Body>, String> {
     let Caller {
         mut headers,
-        mut query,
+        credentials,
         extensions,
     } = caller;
+    let mut query: Vec<(String, String)> = Vec::new();
     let mut path_values: Vec<(&str, String)> = Vec::new();
 
     for (name, value) in &tool.fixed {
@@ -309,17 +311,15 @@ fn request(
         }
     }
 
-    let body = match (
-        tool.body,
-        arguments.get("body").filter(|body| !body.is_null()),
-    ) {
-        (Some(kind), Some(body)) => Some(written_body(kind, body)?),
-        (Some(_), None) => {
+    // A JSON body of `null` is the route's to take, as an `Option<T>` does; a text or a form has no `null`.
+    let body = match (tool.body, arguments.get("body")) {
+        (None, _) => None,
+        (Some(BodyKind::Text | BodyKind::Form), Some(Value::Null)) | (Some(_), None) => {
             return Err("the argument `body` is missing: it is the route's body".to_owned());
         }
-        (None, _) => None,
+        (Some(kind), Some(body)) => Some(written_body(kind, body)?),
     };
-    let uri = uri(&tool.path, &path_values, &query);
+    let uri = uri(&tool.path, &path_values, &query, &credentials);
     let mut request = Request::new(match &body {
         Some((_, text)) => Body::from(text.clone()),
         None => Body::empty(),
@@ -350,8 +350,14 @@ fn written_body(kind: BodyKind, body: &Value) -> Result<(&'static str, String), 
     }
 }
 
-/// The path `template` with its parameters replaced by `values`, each encoded, then `query`, encoded.
-fn uri(template: &str, values: &[(&str, String)], query: &[(String, String)]) -> String {
+/// The path `template` with its parameters replaced by `values`, each encoded, then `query`, encoded, and `written`,
+/// pairs of a query as they are written.
+fn uri(
+    template: &str,
+    values: &[(&str, String)],
+    query: &[(String, String)],
+    written: &[String],
+) -> String {
     let mut uri = String::with_capacity(template.len());
     let mut rest = template;
 
@@ -373,11 +379,18 @@ fn uri(template: &str, values: &[(&str, String)], query: &[(String, String)]) ->
 
     uri.push_str(rest);
 
-    for (index, (key, value)) in query.iter().enumerate() {
-        uri.push(if index == 0 { '?' } else { '&' });
-        uri.extend(utf8_percent_encode(key, SEGMENT));
-        uri.push('=');
-        uri.extend(utf8_percent_encode(value, SEGMENT));
+    let encoded = query.iter().map(|(key, value)| {
+        format!(
+            "{}={}",
+            utf8_percent_encode(key, SEGMENT),
+            utf8_percent_encode(value, SEGMENT)
+        )
+    });
+    let pairs: Vec<String> = encoded.chain(written.iter().cloned()).collect();
+
+    if !pairs.is_empty() {
+        uri.push('?');
+        uri.push_str(&pairs.join("&"));
     }
 
     uri
@@ -537,9 +550,13 @@ mod tests {
             "/api/notes/{id}/tags/{tag}",
             &[("id", "3".into()), ("tag", "a b/c".into())],
             &[("q".into(), "x+y&z".into()), ("q".into(), "é".into())],
+            &["token=a%20b".into()],
         );
 
-        assert_eq!(uri, "/api/notes/3/tags/a%20b%2Fc?q=x%2By%26z&q=%C3%A9");
+        assert_eq!(
+            uri,
+            "/api/notes/3/tags/a%20b%2Fc?q=x%2By%26z&q=%C3%A9&token=a%20b"
+        );
     }
 
     #[test]

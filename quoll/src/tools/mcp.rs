@@ -438,9 +438,11 @@ impl Gate {
     fn uncredited_call(&self, request: &Parts, body: &[u8]) -> Option<&Arc<Tool>> {
         let message: Value = serde_json::from_slice(body).ok()?;
 
-        // A request of JSON-RPC, which rmcp answers: no batch, which it refuses, and no notification, which does
-        // nothing.
-        if message.get("id").is_none() || message["method"] != "tools/call" {
+        // A request of JSON-RPC, which rmcp answers, its id a number or a string: no batch, which rmcp refuses, no
+        // notification, which does nothing, and no `null` id, which MCP forbids.
+        let is_request = matches!(message.get("id"), Some(Value::Number(_) | Value::String(_)));
+
+        if !is_request || message["method"] != "tools/call" {
             return None;
         }
 
@@ -621,8 +623,9 @@ impl ServerHandler for Bridge {
     }
 }
 
-/// What a call passes on of `request`, the MCP request: its credentials, the keys of the query schemes as their scheme
-/// reads them, and its extensions, but the paths axum matched for it, which would be joined to the route's.
+/// What a call passes on of `request`, the MCP request: its credentials, the pairs of its query that a query scheme
+/// reads, as they are written, so that the route reads them and refuses them as its scheme does, and its extensions,
+/// but the paths axum matched for it, which would be joined to the route's.
 fn caller(catalog: &Catalog, request: &Parts) -> Caller {
     let query = catalog
         .schemes
@@ -631,7 +634,7 @@ fn caller(catalog: &Catalog, request: &Parts) -> Caller {
             Scheme::Query(key) => Some(key),
             _ => None,
         })
-        .filter_map(|key| Some((key.clone(), auth::query(request, key).ok()??)))
+        .flat_map(|key| auth::query_pairs(request, key).map(str::to_owned))
         .collect();
     let mut extensions = request.extensions.clone();
 
@@ -693,6 +696,34 @@ mod tests {
     use http::header::HOST;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_body_is_read_up_to_its_limit() {
+        let whole = vec![b'x'; REQUEST_LIMIT];
+
+        assert_eq!(whole_body(Body::from(whole.clone())).await.unwrap(), whole);
+
+        let past = whole_body(Body::from(vec![b'x'; REQUEST_LIMIT + 1])).await;
+
+        assert_eq!(
+            past.unwrap_err().status(),
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_fails_is_a_400() {
+        let chunks: [Result<&[u8], std::io::Error>; 2] = [
+            Ok(b"{\"jsonrpc\""),
+            Err(std::io::Error::other("the client went away")),
+        ];
+        let failed = whole_body(Body::from_stream(futures_util::stream::iter(chunks)))
+            .await
+            .unwrap_err();
+
+        assert_eq!(failed.status(), Some(StatusCode::BAD_REQUEST));
+        assert!(failed.to_string().contains("could not be read"), "{failed}");
+    }
 
     #[test]
     fn a_path_is_checked_before_axum_reads_it() {

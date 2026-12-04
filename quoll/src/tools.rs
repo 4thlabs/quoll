@@ -288,7 +288,8 @@ impl Tools {
     /// `caller` gives headers alone: a query scheme's key is passed on over MCP only, from the endpoint's URL. The
     /// route's request carries no extension of a request of the app's, so no `RequestId` and no deadline: a call
     /// made while serving a request runs under that request's own `server::timeout`, and one made elsewhere is
-    /// bounded by what awaits it.
+    /// bounded by what awaits it. The head of a stream's answer is waited for as a whole answer is, as `max_seconds`
+    /// bounds its items alone: a stream route whose handler never answers holds a call with no deadline.
     pub fn call(
         &self,
         name: &str,

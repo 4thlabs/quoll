@@ -78,6 +78,7 @@ quoll::api! {
         GET  "/tagged?tags={tags}&ids={ids}"
             => tagged(#[join(",")] tags: Vec<String>, ids: Vec<u32>) -> Seen;
         POST "/token"              => token(account: Form<Account>) -> String;
+        PATCH "/tidy"              => tidy(order: Option<NewBook>) -> Seen;
         GET  "/articles?filter[name]={name}&page[size]={size}"
             => articles(name: Option<String>, size: Option<u32>) -> Seen;
     }
@@ -129,7 +130,7 @@ pub struct User {
 
 fn known(credential: &str) -> Result<User> {
     match credential {
-        "secret" => Ok(User {
+        "secret" | "late" => Ok(User {
             name: "ana".into(),
             scopes: Vec::new(),
         }),
@@ -150,9 +151,9 @@ impl quoll::Scoped for User {
 impl Authenticate<Bearer> for App {
     type Caller = User;
 
-    /// `slow` is refused after 50 ms, as by a provider that takes its time.
+    /// `slow` is refused after 50 ms, as by a provider that takes its time, and `late` is `ana` after 50 ms.
     async fn authenticate(&self, token: String) -> Result<User> {
-        if token == "slow" {
+        if token == "slow" || token == "late" {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
@@ -260,6 +261,13 @@ impl ArgumentsServer for App {
         }))
     }
 
+    async fn tidy(&self, order: Option<NewBook>) -> Result<Response<Seen>> {
+        Ok(Response::new(Seen {
+            body: Some(order.map_or_else(|| "none".to_owned(), |order| order.title)),
+            ..Seen::default()
+        }))
+    }
+
     async fn articles(&self, name: Option<String>, size: Option<u32>) -> Result<Response<Seen>> {
         Ok(Response::new(Seen {
             body: name,
@@ -314,7 +322,11 @@ impl FeedsServer for App {
     }
 
     async fn private(&self, _user: &User) -> Result<Response<Events<Book>>> {
-        Ok(Response::new(Events::new(stream::iter([book(1)]))))
+        use futures_util::StreamExt;
+
+        let books = stream::iter([book(1)]).chain(stream::pending());
+
+        Ok(Response::new(Events::new(books)))
     }
 
     async fn cut(&self) -> Result<Response<JsonLines<Book>>> {

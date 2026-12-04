@@ -409,13 +409,40 @@ async fn a_credential_the_routes_scheme_reads_as_none_gets_the_401() {
 }
 
 #[tokio::test]
+async fn a_query_key_the_scheme_refuses_reaches_the_route_as_written() {
+    let url = serve(tools().all()).await;
+    let call = tools_call("schemes_either", json!({}));
+
+    // The route gives its own answer, as it does over HTTP, not the one of a request with no key.
+    for (query, refusal) in [("token=a&token=b", "more than once"), ("token=", "empty")] {
+        let response = post_at(&format!("{url}/mcp?{query}"), &call, &[]).await;
+        let result = answer(response).await;
+        let text = result["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        assert_eq!(result["result"]["isError"], true, "{query}");
+        assert!(text.contains(refusal), "{query}: {text}");
+    }
+}
+
+#[tokio::test]
 async fn only_a_request_of_tools_call_gets_the_401() {
     let url = serve(tools().all()).await;
     let mut notification = tools_call("schemes_me", json!({}));
 
     notification.as_object_mut().unwrap().remove("id");
 
-    for body in [json!([tools_call("schemes_me", json!({}))]), notification] {
+    let mut null_id = tools_call("schemes_me", json!({}));
+
+    null_id["id"] = Value::Null;
+
+    for body in [
+        json!([tools_call("schemes_me", json!({}))]),
+        notification,
+        null_id,
+    ] {
         let response = post(&url, &body, &[]).await;
 
         assert_ne!(response.status(), StatusCode::UNAUTHORIZED, "{body}");
@@ -452,6 +479,10 @@ async fn the_route_sees_its_own_matched_path() {
                         matched.lock().unwrap().push(path.as_str().to_owned());
                     }
 
+                    if let Some(uri) = request.extensions().get::<axum::extract::OriginalUri>() {
+                        matched.lock().unwrap().push(uri.path().to_owned());
+                    }
+
                     next.run(request).await
                 }
             },
@@ -466,7 +497,10 @@ async fn the_route_sees_its_own_matched_path() {
         .await
         .unwrap();
 
-    assert_eq!(matched.lock().unwrap().as_slice(), ["/api/request-id"]);
+    assert_eq!(
+        matched.lock().unwrap().as_slice(),
+        ["/api/request-id", "/api/request-id"]
+    );
 }
 
 #[tokio::test]
