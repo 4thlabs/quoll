@@ -1,7 +1,7 @@
 # Caching
 
 > [!NOTE]
-> **Validated** by the maintainer on 2026-12-04.
+> **Validated** by the maintainer on 2026-12-05.
 
 **`quoll-cache`** keeps values on the server: any async call of the app, kept in a `Cache` field of its state. A value
 is loaded once, read by many, and kept by time, by event, or by both. It is a crate of its own, in this repository,
@@ -152,7 +152,8 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
   100 ms or more after it.
 - **Due**: when the key's work starts with no reader. An asked load is due now. Otherwise the key is due at the end of
   its window or at its reload time, whichever comes first. With neither, it has no due time. The worker of a
-  followed, failing key also wakes as its value expires, to tell its followers (row 22): that starts no load.
+  followed, failing key also wakes as its value expires, to tell its followers (row 22), during a load too: that
+  starts no load.
 - **Never**: a time 100 years away or more is no time at all. Such a window, reload or wait never comes.
 - **Evictable**: the key has no running load, no orphan, no asked load whose worker exists, and no follower.
 - **Shard**: a cache has one shard per 64 keys of its capacity, 16 at most and one at least. The key's hash picks its
@@ -186,7 +187,7 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | 19 | a new key, the end of a load, or a key's last follower dropped, past its shard's part of the capacity | the oldest evictable key of that shard, but the key just made; an entry that row 11 left as its thread unwound is one | absent | the readers of its asked load: an `Error`, "dropped" | nothing |
 | 20 | the worker's runtime stops | a worker | no worker, and no load running or asked; the value, the window and the followers stay, and with any of them the failure, the wait, when the last load ended and the policy of no value; absent if none of them is left; then row 19 | the readers of those loads: an `Error`, "dropped" | the key's next call, or a follower waiting in `next()`, starts a worker |
 | 21 | the key is not due, and no followed, failing key's value is left to expire | a worker, idle | no worker, and absent if nothing is left | nobody | nothing |
-| 22 | the value of a followed, failing key expires | a worker | as it was | the followers: the error (rule F) | nothing; a load that runs then goes on |
+| 22 | the value of a followed, failing key expires | a worker, idle or running a load, whenever its followers came | as it was | the followers: the error (rule F) | nothing; a load that runs then goes on |
 
 **Rule F** says what a follower is told: what a read gets. The **value served** is the value kept, unless the key is
 failing and the value is expired: a read then gets the failure. A follower that waits in `next()` is told the state as
@@ -206,8 +207,10 @@ soon as it changes, or as a failing key's value expires (row 22), and only the l
    outcome, or an `Error`, "dropped", when the load ends before it starts. A reader waits longer only for a load that
    stalls, or for one asked with no runtime to run it.
 3. **A follower is told the latest state.** Once it waits, a follower has been told the latest state, on any
-   executor. The key's worker tells the expiry of a failing key's value: a key with no worker, made where no runtime
-   runs or after its worker's runtime stopped, tells that expiry at its next call from a runtime (row 20).
+   executor. The key's worker tells the expiry of a failing key's value, during a load too. The expiry waits for that
+   worker, as the key's loads do. A key with no worker, made where no runtime runs or after its worker's runtime
+   stopped, tells it at its next call from a runtime (row 20). A worker on a `current_thread` runtime that nothing
+   drives tells it once that runtime runs again or stops.
 4. **No user code under the lock**, but a key's `Eq`, which runs before any change. The cache catches a panic in the
    user's code it calls, and the panic changes nothing but the answer of the call that ran it. It never catches a
    `Drop` (see [Errors and panics](#errors-and-panics)).
@@ -236,7 +239,7 @@ soon as it changes, or as a failing key's value expires (row 22), and only the l
 | a `retry` above `fresh` | the wait is never under `retry` (Wait) |
 | `max_capacity(0)` | the values of the followed keys alone are kept (Kept); any other key is evicted as its last load ends (row 19), and its readers share that load; a key whose last follower is dropped is evicted then (row 11); each `build` logs it at `WARN` |
 | a call off a runtime | A call of the key: rows 4 to 7 |
-| an undriven `current_thread` runtime | its worker does not run: the key's loads stall (holds 2) |
+| an undriven `current_thread` runtime | its worker does not run: the key's loads stall (holds 2), and the expiry of a followed, failing key's value waits for it (holds 3) |
 | a runtime that stops | row 20 |
 | a load, an `Expiry` for a value or a key's `Clone` that panics | rows 16 and 17: the `Error`'s `is_panic()` is true |
 | an `Expiry` that panics for `None` | logged at `WARN`, which says a key with no value retries as with no `expire_after`, as a key with a value waits by its value's policy; the readers and the followers keep the load's own error, and the wait is that of `Policy::fresh(Duration::MAX)`, the policy with no `expire_after`: 2 s doubled up to 10 minutes (row 17) |
@@ -246,7 +249,8 @@ soon as it changes, or as a failing key's value expires (row 22), and only the l
 | a value's `Clone` that panics | the reader that clones it panics, alone |
 | a `Drop` that panics | not caught: it panics where the last handle of what it drops goes; in a key's worker, it may stop the key's work until the key's next call |
 
-Outside the model, and documented as limits: a runtime without timers panics the worker of a key that sleeps, and a
+Outside the model, and documented as limits: a runtime without timers panics the worker of a key that sleeps or that
+waits for an expiry during a load, and a
 key's `Eq` that calls its own cache takes the cache's lock again.
 
 ## The policy
@@ -388,8 +392,9 @@ fn main() {
   load of a cached value was dropped before it ended".
 - The runtime needs its timers: `enable_time` or `enable_all` on its builder, which `#[tokio::main]` and
   `#[tokio::test]` turn on. On a runtime without them, the worker of a warm key or of a window panics in tokio as it
-  goes to sleep, and the read itself still returns. A follower's `next()` sets no timer: it waits there. tokio gives
-  no way to check it beforehand.
+  goes to sleep, and the read itself still returns. So does the worker of a followed key that fails while it serves
+  a value, as it waits for the expiry, during a load too: that load's readers then get "dropped". A follower's
+  `next()` sets no timer: it waits there. tokio gives no way to check it beforehand.
 - On a `current_thread` runtime, a load runs only while that runtime is driven, inside its `block_on`. A reader on
   another runtime waits for it. The cache cannot detect it, as tokio cannot.
 
@@ -482,15 +487,19 @@ async fn main() -> Result<(), quoll_cache::Error> {
 - A failure while a value is served is no change: a read still gets the value. With no reader, the cache logs the
   failure at `WARN` (row 16).
 - A value that expires while its key fails is told then, as `Err`. The key's worker wakes at the expiry, as it does
-  for a reload, even during a load, and wakes the followers (row 22). A follower sets no timer of its own: it is told
-  on any executor, a thread with no runtime included. A card stale for ever whose source is down for 2 h tells
-  nothing. The containers, usable for 180 s, give one `Err` 180 s after their last load, whatever the number of
-  failed loads, and one `Ok` when the source is back.
-- Three limits come from the worker. A key with no worker tells the expiry at its next call from a runtime, as its
-  loads wait for it: a follower made and polled where no runtime runs, on a key with no worker, or a key whose
-  worker's runtime has stopped (row 20). The first follower of a key, made during a load, is told an expiry that
-  comes during that load at the load's end. A followed, failing key whose `retry` is 100 years or more keeps its
-  worker, asleep, until its value expires.
+  for a reload, and wakes the followers (row 22). It waits for the expiry during a load too, for a follower made
+  during that load as well. A follower sets no timer of its own: it is told on any executor, a thread with no runtime
+  included. A card stale for ever whose source is down for 2 h tells nothing. The containers, usable for 180 s, give
+  one `Err` 180 s after their last load, whatever the number of failed loads, and one `Ok` when the source is back.
+- Three limits come from the worker:
+  - The expiry waits for the key's worker, as its loads do. A key with no worker tells it at its next call from a
+    runtime: a follower made and polled where no runtime runs, on a key with no worker, or a key whose worker's
+    runtime has stopped (row 20). A worker on a `current_thread` runtime that nothing drives tells it once that
+    runtime runs again or stops.
+  - A followed, failing key whose `retry` is 100 years or more keeps its worker, asleep, until its value expires.
+  - On a runtime without timers, the worker that waits for the expiry panics, during a load too. A follower made
+    during a load that started with nobody following the key panics it then, and that load's readers get "dropped"
+    (see [Runtimes](#runtimes)).
 - It gives the latest state. A value or a failure that came and went while nothing waited is not seen.
 - `next()` gives `None` once the cache is dropped.
 - A follower is a standing demand for its key's value. A followed value is warm: while a `Changes` of a key lives,

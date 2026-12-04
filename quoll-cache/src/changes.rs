@@ -23,9 +23,10 @@ use crate::table::{Kept, Told};
 /// come each value served that differs from the one before it, by `PartialEq`, the failure once no value is served,
 /// and the first value after it, even an equal one. A failure while a value is served is no change: the cache logs
 /// it at `WARN`. A failing key's value that expires is told as the failure, at its expiry: the key's worker wakes
-/// the followers then, and a follower waiting on any executor is told. A key with no worker, made where no runtime
-/// runs or after its worker's runtime stopped, tells the expiry at its next call from a runtime, as its loads wait
-/// for it.
+/// the followers then, during a load too, and a follower waiting on any executor is told. The expiry waits for the
+/// key's worker, as its loads do. A key with no worker, made where no runtime runs or after its worker's runtime
+/// stopped, tells it at its next call from a runtime. A worker on a `current_thread` runtime that nothing drives
+/// tells it once that runtime runs again or stops.
 ///
 /// A `Changes` is a standing demand for its key's value. While one lives, the key is reloaded as a
 /// [warm](crate::Policy::warm) one is, at 9/10 of its `fresh`, and a value fresh for no time only while it is failing.
@@ -105,7 +106,7 @@ impl<V: Clone> Changes<V> {
     ///
     /// `Some(Err(error))` with the error of the last load, when a read would get it: the key fails with no value, or
     /// with a value that expired. It comes once per row of failures, and at the expiry of the value while the key
-    /// fails, which the key's worker tells. A failure while a value is served gives nothing.
+    /// fails, which the key's worker tells, during a load too. A failure while a value is served gives nothing.
     pub async fn next(&mut self) -> Option<Result<V, Error>> {
         loop {
             // Its cache dropped: the key's entry, which held what this follower is told, is gone.

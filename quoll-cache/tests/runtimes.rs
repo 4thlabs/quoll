@@ -696,3 +696,106 @@ fn a_key_nobody_follows_that_fails_reloads_on_a_runtime_without_timers() {
         assert_eq!(count.load(Ordering::SeqCst), 3);
     });
 }
+
+// A limit: a follower made and polled on a thread with no runtime, on a key with no worker, as the key is not warm and
+// its last load ended. Its value expires at 2 s while the key fails: the follower is told at the key's next call from
+// a runtime, as its loads wait for one. The value is usable long enough for a loaded machine to give it first.
+// Model: rows 5, 10 and 22, rule F.
+#[test]
+fn a_follower_with_no_runtime_on_a_key_with_no_worker_is_told_the_expiry_at_its_next_call() {
+    let runtime = threads(1);
+    let (_count, value) = down_after_one(Policy::fresh(SECOND).stale(SECOND));
+
+    runtime.block_on(async {
+        assert_eq!(value.get().await.ok(), Some(1));
+        assert!(value.refresh().await.is_err());
+    });
+
+    let mut changes = value.changes();
+    let (send, told) = mpsc::channel();
+
+    thread::spawn(move || {
+        while let Some(item) = block_on(changes.next()) {
+            if send.send(item.map_err(|error| error.to_string())).is_err() {
+                return;
+            }
+        }
+    });
+
+    assert_eq!(told.recv_timeout(6 * SECOND), Ok(Ok(1)), "the value served");
+    assert!(
+        told.recv_timeout(3 * SECOND).is_err(),
+        "nothing told at the expiry, with no worker"
+    );
+
+    let read = runtime
+        .block_on(value.get())
+        .map_err(|error| error.to_string());
+
+    assert_eq!(read, Err("down".to_owned()), "what a read gets");
+    assert_eq!(
+        told.recv_timeout(6 * SECOND),
+        Ok(Err("down".to_owned())),
+        "told at the key's next call"
+    );
+}
+
+// A limit: on a runtime built without timers, a follower made during a load that started with nobody following its
+// failing key gives that load an expiry to wait for. The worker panics in tokio as it sets the timer, during the load,
+// whose reader gets "dropped".
+// Model: rows 9 and 20, rule F.
+#[test]
+fn a_follower_made_during_a_load_on_a_runtime_without_timers_ends_its_reader_as_dropped() {
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let count = Arc::new(AtomicU32::new(0));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let opens = Arc::clone(&gate);
+    let value: Cache<u32> = Cache::builder()
+        .source(&count)
+        .expire_after(Policy::fresh(3600 * SECOND).stale(3600 * SECOND))
+        .build(move |count: Arc<AtomicU32>, _| {
+            let opens = Arc::clone(&opens);
+
+            async move {
+                match count.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(1),
+                    1 => Err("down"),
+                    _ => {
+                        opens.notified().await;
+                        Err("down again")
+                    }
+                }
+            }
+        });
+
+    runtime.block_on(async {
+        assert_eq!(value.get().await.ok(), Some(1));
+        assert!(value.refresh().await.is_err());
+
+        let reader = tokio::spawn(std::future::IntoFuture::into_future(value.refresh()));
+
+        tokio::task::yield_now().await;
+        assert_eq!(count.load(Ordering::SeqCst), 3, "the load runs");
+
+        let mut changes = value.changes();
+
+        assert_eq!(
+            changes.next().await.map(|told| told.ok()),
+            Some(Some(1)),
+            "the value served"
+        );
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        gate.notify_one();
+
+        let read = reader.await.unwrap().map_err(|error| error.to_string());
+
+        assert_eq!(
+            read,
+            Err("the load of a cached value was dropped before it ended".to_owned())
+        );
+    });
+}

@@ -49,7 +49,9 @@ use crate::{Changes, Error, Refresh};
 ///
 /// The runtime needs its timers: `enable_time` or `enable_all` on its builder, which `#[tokio::main]` and
 /// `#[tokio::test]` turn on. On a runtime without them, the worker of a warm key or of a window panics in tokio as it
-/// goes to sleep, and the read itself still returns. tokio gives no way to check it beforehand.
+/// goes to sleep, and the read itself still returns. So does the worker of a followed key that fails while it serves a
+/// value, as it waits for the expiry, during a load too: that load's readers then get an [`Error`]. tokio gives no way
+/// to check it beforehand.
 ///
 /// A cache holds 10 000 keys at most, or the bound of [`max_capacity`](crate::CacheBuilder::max_capacity), but for the
 /// keys whose load runs or is about to start, the keys whose load still runs after an invalidation, the followed keys,

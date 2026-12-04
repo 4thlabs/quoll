@@ -82,9 +82,10 @@ impl<V> Asked<V> {
 /// The end of a load, which its readers wait for.
 pub(crate) type Done<V> = watch::Receiver<Option<Outcome<V>>>;
 
-/// The state of a key as what follows its changes sees it: the value kept, and the error of the last load when it
-/// failed. Never written but by [`Entry::publish`], from the entry, under the table's lock: it is the entry's
-/// state, not a copy that each path updates.
+/// The state of a key as what follows its changes sees it: the value served when it was written, which is the value
+/// kept unless it expired while the key fails, and the error of the last load when it failed. Never written but by
+/// [`Entry::publish`], from the entry, under the table's lock: it is the entry's state, not a copy that each path
+/// updates.
 pub(crate) struct Told<V> {
     pub(crate) kept: Option<Arc<Kept<V>>>,
     pub(crate) failure: Option<Error>,
@@ -172,7 +173,7 @@ struct Loading<V> {
 struct Worker {
     id: u64,
     wake: Arc<Notify>,
-    /// Until when it sleeps, while it does.
+    /// Until when it waits, asleep or during a load: `None` with no deadline, in a load or once made or roused.
     until: Option<Instant>,
 }
 
@@ -206,8 +207,6 @@ pub(crate) enum Step<V> {
         id: u64,
         ends: Ends<V>,
         own: Option<Own<V>>,
-        /// When the value served stops being served while the key fails: the load wakes its followers then.
-        expires: Option<Instant>,
     },
     /// Sleeps until then, or until it is woken.
     Sleep(Instant),
@@ -318,29 +317,35 @@ impl<V> Entry<V> {
     }
 
     /// A follower of the key's state, from the state as it is.
-    fn follow(&mut self) -> watch::Receiver<Told<V>> {
+    fn follow(&mut self, now: Instant) -> watch::Receiver<Told<V>> {
         if self.told.is_none() {
-            self.told = Some(watch::Sender::new(self.state()));
+            self.told = Some(watch::Sender::new(self.state(now)));
         }
 
         self.told.as_ref().expect("made above").subscribe()
     }
 
-    /// The state as what follows the changes sees it.
-    fn state(&self) -> Told<V> {
+    /// The state as what follows the changes sees it at `now`: the value a read is served, and the failure.
+    fn state(&self, now: Instant) -> Told<V> {
+        let failing = self.failure.is_some();
+
         Told {
-            kept: self.kept.clone(),
+            kept: self
+                .kept
+                .clone()
+                .filter(|kept| !failing || kept.usable(now)),
             failure: self.failure.clone(),
         }
     }
 
-    /// Tells the entry's state to what follows its changes, after each change of its value or its failure: the one
-    /// place the state told is written. The followers wake when the value kept is another one, or when a failure
-    /// starts or ends. A failure after a failure only replaces the error a new follower is told first. No user code
-    /// runs here: the state replaced is given back, to be dropped out of the lock.
-    fn publish(&self) -> Option<Told<V>> {
+    /// Tells the entry's state at `now` to what follows its changes: the one place the state told is written, called
+    /// after each change of its value or its failure, and by the worker at each of its wakes. The followers wake when
+    /// the value served is another one, or none, the expiry of a failing key's value included, or when a failure starts
+    /// or ends. Called again with nothing changed, it wakes no one. No user code runs here: the state replaced is given
+    /// back, to be dropped out of the lock.
+    fn publish(&self, now: Instant) -> Option<Told<V>> {
         let told = self.told.as_ref()?;
-        let mut state = Some(self.state());
+        let mut state = Some(self.state(now));
         let mut before = None;
 
         told.send_if_modified(|told| {
@@ -360,14 +365,18 @@ impl<V> Entry<V> {
     /// Wakes the worker when it sleeps past what is due, or for what is no longer due, so that it decides again: a
     /// change that makes a key due sooner, or that ends what it waited for. Whether the key has a worker.
     fn rouse(&mut self, due: Option<Instant>) -> bool {
+        let runs = self.runs();
         let Some(worker) = &mut self.worker else {
             return false;
         };
 
-        if worker
-            .until
-            .is_some_and(|until| due.is_none_or(|due| due < until))
-        {
+        let sooner = match worker.until {
+            Some(until) => due.is_none_or(|due| due < until),
+            // A load that waits with no deadline: an expiry to tell during it.
+            None => due.is_some() && runs,
+        };
+
+        if sooner {
             worker.until = None;
             worker.wake.notify_one();
         }
@@ -466,31 +475,22 @@ impl<V> Entry<V> {
             .filter(|expires| *expires > now)
     }
 
-    /// When the key's worker wakes: what is due, or the expiry its followers are told.
+    /// When the key's worker wakes: what is due, or the expiry its followers are told. While a load runs, the expiry
+    /// alone: the next load waits for its end.
     fn until(&self, now: Instant) -> Option<Instant> {
+        if self.runs() {
+            return self.expires(now);
+        }
+
         [self.due(now), self.expires(now)]
             .into_iter()
             .flatten()
             .min()
     }
 
-    /// Wakes the followers of a failing key whose value expired since its last load ended: each tells the failure
-    /// once. A load that ends past the expiry calls it before it writes its end.
-    fn tell_expired(&self, now: Instant) {
-        let Some(told) = &self.told else {
-            return;
-        };
-        let expired = self
-            .kept
-            .as_ref()
-            .and_then(|kept| kept.usable_until())
-            .is_some_and(|expires| {
-                expires <= now && self.tried.is_none_or(|tried| tried < expires)
-            });
-
-        if self.failure.is_some() && expired {
-            told.send_modify(|_| {});
-        }
+    /// Whether the entry's worker runs a load: the entry's own, or its orphan's.
+    fn runs(&self) -> bool {
+        self.loading.is_some() || self.orphan_runs
     }
 
     /// When the key has something to do: now for a load asked for, else the window's end or the warm reload.
@@ -587,7 +587,7 @@ impl<K, V> Table<K, V> {
     /// A follower of the entry at `at`, found or made by [`Touch::Follow`]: the key is pinned out of the order, and its
     /// load, when one runs, no longer counted among the order's.
     pub(crate) fn follow(&mut self, at: At) -> watch::Receiver<Told<V>> {
-        let followed = self.entries.get_mut(at).follow();
+        let followed = self.entries.get_mut(at).follow(Instant::now());
 
         if !self.entries.is_pinned(at) {
             if self.entries.get(at).loading.is_some() {
@@ -708,7 +708,7 @@ impl<K, V> Table<K, V> {
             entry.failed = removed.failed;
             entry.failure = removed.failure.take();
             entry.told = removed.told.take();
-            told.extend(entry.publish());
+            told.extend(entry.publish(Instant::now()));
             spawns.extend(self.settle(at, inner));
         } else {
             dropped.push(self.entries.remove(at));
@@ -855,8 +855,9 @@ impl<K, V> Table<K, V> {
         let id = self.ids;
         let entry = self.entries.get_mut(at);
 
-        // A worker that wakes past the expiry of a failing key's value, at it or late, tells it first.
-        entry.tell_expired(now);
+        // A worker that wakes past the expiry of a failing key's value, at it or late, tells it first. The state it
+        // replaced holds the entry's own value and error: no user code runs as it drops.
+        drop(entry.publish(now));
 
         let asked = if let Some(next) = entry.next.take() {
             // A window that has ended is this load too: its events came before it starts.
@@ -875,26 +876,24 @@ impl<K, V> Table<K, V> {
         };
 
         if let Some(Asked { ends, own }) = asked {
-            // A followed key alone: a key nobody follows sets no timer for its load. Its first follower, made during
-            // the load, is told an expiry that comes during it at the load's end.
-            let expires = entry.expires(now);
-
             self.ids += 1;
             entry.loading = Some(Loading {
                 id,
                 done: ends.subscribe(),
             });
 
+            // What the load waits on beside its end: the expiry of a followed failing key's value, or nothing.
+            let until = entry.until(now);
+
+            if let Some(own) = &mut entry.worker {
+                own.until = until;
+            }
+
             if !self.entries.is_pinned(at) {
                 self.loads += 1;
             }
 
-            return Step::Load {
-                id,
-                ends,
-                own,
-                expires,
-            };
+            return Step::Load { id, ends, own };
         }
 
         match entry.until(now) {
@@ -913,11 +912,23 @@ impl<K, V> Table<K, V> {
         }
     }
 
-    /// The expiry of `key`'s value while its load runs: its followers wake, and tell the failure.
-    pub(crate) fn expired(&self, hash: u64, key: &Arc<K>, worker: u64) {
-        if let Some(at) = self.own(hash, key, worker) {
-            self.entries.get(at).tell_expired(Instant::now());
+    /// A wake of the worker `worker` of `key` while its load runs: the state told at `now`, then what the load waits on
+    /// beside its end, recorded for [`Entry::rouse`]: the expiry of a followed failing key's value, or nothing. The
+    /// state replaced holds the entry's own value and error: no user code runs as it drops.
+    pub(crate) fn waits(&mut self, hash: u64, key: &Arc<K>, worker: u64) -> Option<Instant> {
+        let now = Instant::now();
+        let at = self.own(hash, key, worker)?;
+        let entry = self.entries.get_mut(at);
+
+        drop(entry.publish(now));
+
+        let until = entry.until(now);
+
+        if let Some(own) = &mut entry.worker {
+            own.until = until;
         }
+
+        until
     }
 
     /// The entry of `key` while `worker` is its worker.
@@ -968,9 +979,7 @@ impl<K, V> Table<K, V> {
         };
         let entry = self.entries.get_mut(at);
 
-        // Found by its load: it ends here. An expiry its race did not tell, as the load ended at it or before its
-        // timer fired, is told before `tried` moves past it.
-        entry.tell_expired(now);
+        // Found by its load: it ends here.
         entry.loading = None;
         entry.tried = Some(now);
 
@@ -1038,7 +1047,7 @@ impl<K, V> Table<K, V> {
             .map(|due| due.saturating_duration_since(now));
 
         Finished {
-            replaced: (replaced.0, replaced.1, entry.publish()),
+            replaced: (replaced.0, replaced.1, entry.publish(now)),
             retry_in,
         }
     }
@@ -1086,7 +1095,7 @@ impl<K, V> Table<K, V> {
             .map(|due| due.saturating_duration_since(now));
 
         Finished {
-            replaced: (kept, failure, entry.publish()),
+            replaced: (kept, failure, entry.publish(now)),
             retry_in,
         }
     }
