@@ -182,12 +182,13 @@ where
         .await
         .unwrap_or_else(|_| Err(Error::panicked()));
     // A key with no value that fails waits as its policy with no value says, which the `Expiry` gives out of the lock
-    // after each failed load: the table knows, as the load ends, whether the key keeps a value. An `Expiry` that panics
-    // there is logged, its readers keep the load's own error, and the key waits as a cache with no `expire_after` does.
+    // after each failed load: the table knows, as the load ends, whether the key keeps a value, and a key that does
+    // waits by its value's policy. An `Expiry` that panics there is logged, its readers keep the load's own error, and a
+    // key with no value waits as a cache with no `expire_after` does: the log claims that alone.
     let cold = loaded.is_err().then(|| {
         panic::catch_unwind(AssertUnwindSafe(|| chooser(key, None))).unwrap_or_else(|_| {
             tracing::warn!(
-                "the expiry of a key with no value panicked: the key retries as with no expire_after, 2 s doubled up to 10 min"
+                "the expiry of a key with no value panicked: a key with no value retries as with no expire_after"
             );
             Policy::FOREVER
         })

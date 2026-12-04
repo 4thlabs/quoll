@@ -726,7 +726,9 @@ impl<K, V> Table<K, V> {
     ///
     /// A follower dropped while its thread unwinds removes nothing, evicts nothing and gives up no value: the `Drop` of
     /// a value or of an error would run there, where one that panics aborts. The next new key or the next end of a load
-    /// evicts then, the next load of the key drops its value, and its worker removes an entry left with nothing.
+    /// evicts then, the next load of the key drops its value, and its worker removes an entry left with nothing. A key
+    /// with no worker, made where no runtime runs, keeps its entry, empty or with its value in a cache of capacity zero,
+    /// until an eviction picks it: back in the order as the key read last, it counts toward the bound.
     pub(crate) fn unfollow(
         &mut self,
         hash: u64,

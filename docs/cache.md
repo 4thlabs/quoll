@@ -171,7 +171,7 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | 8 | `refresh_after(w)` | `w` of 100 years or more | as it was, with no entry made | nobody | nothing |
 | 9 | `changes` | any, absent included | one more follower; a key made evicts nothing | its first `next()`: the error if the key is failing, else the value kept, else nothing yet | while followed, warm reloads (see Warm): with no value, a load at its reload time, at once when none of its loads has ended |
 | 10 | `next()` | any | as it was: a call of the key | the follower: the next state it did not give (rule F) | nothing more |
-| 11 | a `Changes` dropped | the last follower | no followers, the key read last, with no value in a cache of capacity zero, and absent if nothing is left; then row 19; while the follower's thread unwinds, neither the value goes nor row 19 runs | nobody | the reloads its following made stop |
+| 11 | a `Changes` dropped | the last follower | no followers, the key read last, with no value in a cache of capacity zero, and absent if nothing is left; then row 19; while the follower's thread unwinds, neither the value goes nor row 19 runs, and a key with no worker keeps its entry, empty or with its value in a cache of capacity zero, until row 19 picks it | nobody | the reloads its following made stop |
 | 12 | `invalidate`, a tag, a predicate | any | no value and no window; the failure, the wait and when the last load ended stay, as the key's; the asked load, the worker and the followers stay, with the running load as an orphan; absent if none of them is left | the followers: no value, which tells them nothing (rule F); the readers of the orphan: its outcome | once the orphan ends, the asked load, else the reload of a followed key (Reload time) |
 | 13 | the last `Cache` dropped | any | absent | the followers: `None`; the readers of an asked load: an `Error`, "dropped" | the running loads end, for their readers |
 | 14 | the key is due | a worker, idle | the load runs: the asked one, else the window's, else the warm reload; a window that has ended joins the asked load | nobody | that load: the asked load's own load if it has one, else the cache's, given the key as the entry stores it |
@@ -179,7 +179,7 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | 16 | a load fails or panics | its key's load, a value kept | failing, with its error and the next wait; its last load ended now; then row 19 | its readers: the error; with no reader, a `WARN` whose `retry_in` is the time until due, unless a `get_with` gave the load; the followers: rule F | what is due next |
 | 17 | a load fails or panics | its key's load, no value | failing, with its error and the next wait, from the policy that the `Expiry` gives for `None`; its last load ended now; then row 19 | its readers: the error; with no reader, the same `WARN`, unless a `get_with` gave the load; the followers: rule F | what is due next |
 | 18 | a load ends | an orphan | nothing kept, and the key's history written as by any load: its last load ended now; a success ends the failure and the wait; a failure makes the key failing, with its error and the next wait, from the policy that the `Expiry` gives for `None`; then row 19 | its readers: its outcome; with no reader, a failure's `WARN`, as in row 17; the followers: rule F | the asked load, else what is due next |
-| 19 | a new key, the end of a load, or a key's last follower dropped, past its shard's part of the capacity | the oldest evictable key of that shard, but the key just made | absent | the readers of its asked load: an `Error`, "dropped" | nothing |
+| 19 | a new key, the end of a load, or a key's last follower dropped, past its shard's part of the capacity | the oldest evictable key of that shard, but the key just made; an entry that row 11 left as its thread unwound is one | absent | the readers of its asked load: an `Error`, "dropped" | nothing |
 | 20 | the worker's runtime stops | a worker | no worker, and no load running or asked; the value, the window, the wait and the followers stay; then row 19 | the readers of those loads: an `Error`, "dropped" | the key's next call, or a follower waiting in `next()`, starts a worker |
 | 21 | the key is not due | a worker, idle | no worker, and absent if nothing is left | nobody | nothing |
 
@@ -204,7 +204,8 @@ A follower that waits in `next()` is told the state as soon as it changes, and o
    `Drop` (see [Errors and panics](#errors-and-panics)).
 5. **A key has a task only while it has work.** A key has a worker exactly while a load runs or something is due,
    and a call from a runtime started that worker.
-6. **A key has an entry only while it holds something.**
+6. **A key has an entry only while it holds something**, but for a key with no worker whose last follower was dropped
+   while its thread unwound: its entry stays until an eviction picks it (row 11).
 7. **The capacity.** A shard holds no more keys than its part of the capacity, and so a cache no more than its
    capacity, but for the keys whose load runs or is about to start, an orphan's key included, the followed keys, and
    the key just made.
@@ -229,8 +230,8 @@ A follower that waits in `next()` is told the state as soon as it changes, and o
 | an undriven `current_thread` runtime | its worker does not run: the key's loads stall (holds 2) |
 | a runtime that stops | row 20 |
 | a load, an `Expiry` for a value or a key's `Clone` that panics | rows 16 and 17: the `Error`'s `is_panic()` is true |
-| an `Expiry` that panics for `None` | logged at `WARN`, which says the key retries as with no `expire_after`; the readers and the followers keep the load's own error, and the wait is that of `Policy::fresh(Duration::MAX)`, the policy with no `expire_after`: 2 s doubled up to 10 minutes (row 17) |
-| a `Changes` dropped while its thread unwinds | row 11 removes nothing, drops no value and evicts nothing, as the `Drop` of a value or an error that panics there aborts; the next new key or end of a load evicts (row 19), the key's next load drops its value in a cache of capacity zero, and its worker removes an entry left with nothing |
+| an `Expiry` that panics for `None` | logged at `WARN`, which says a key with no value retries as with no `expire_after`, as a key with a value waits by its value's policy; the readers and the followers keep the load's own error, and the wait is that of `Policy::fresh(Duration::MAX)`, the policy with no `expire_after`: 2 s doubled up to 10 minutes (row 17) |
+| a `Changes` dropped while its thread unwinds | row 11 removes nothing, drops no value and evicts nothing, as the `Drop` of a value or an error that panics there aborts; the next new key or end of a load evicts (row 19), the key's next load drops its value in a cache of capacity zero, and its worker removes an entry left with nothing; a key with no worker keeps its entry, empty or with its value in a cache of capacity zero, until an eviction picks it (row 19) |
 | a key's `Hash` or `Eq` that panics | the call panics before any change (holds 4) |
 | a `PartialEq` or a `Display` that panics | caught and logged at `WARN`; a `PartialEq` that panics counts as a change |
 | a value's `Clone` that panics | the reader that clones it panics, alone |
