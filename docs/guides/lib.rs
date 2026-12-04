@@ -34,6 +34,10 @@ mod client {}
 mod authentication {}
 
 #[cfg(doctest)]
+#[doc = include_str!("agents.md")]
+mod agents {}
+
+#[cfg(doctest)]
 #[doc = include_str!("errors.md")]
 mod errors {}
 

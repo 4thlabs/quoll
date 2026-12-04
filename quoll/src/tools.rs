@@ -1,0 +1,351 @@
+//! The routes of a contract as tools for LLM agents: [`Tools`], read from the OpenAPI document `Api::openapi()` gives,
+//! each call sent to the api's own router, in the same process.
+//!
+//! One tool per route of the document, which the server's own authentication and authorization guard as they guard
+//! the page:
+//!
+//! - **Its name** is the route's operation id, `notes_get`, and its description the route's `///`, or `GET
+//!   /api/notes/{id}` when it has none.
+//! - **Its input** is one JSON object: each path, query and header parameter by its name, and `body` for the route's
+//!   body, each with the schema of the document, the schemas it refers to under `$defs`. A parameter whose name is
+//!   taken, as `body` on a route with a body, or by another parameter, is named with its place after two
+//!   underscores: `id__query`.
+//! - **Its hints** come from the method: `GET` and `HEAD` read only, `DELETE` destroys, and `GET`, `HEAD`, `PUT` and
+//!   `DELETE` are idempotent.
+//! - **A call** is the route's HTTP request, sent to the router with the caller's credentials: `Authorization`, the
+//!   header, the cookie or the query key of each scheme of the document, with `Host`, `Origin` and `Sec-Fetch-Site`.
+//!   An answer of the route is the call's [`Output`], its body as text, an error from 400 on. A call never fails:
+//!   an unknown tool, or arguments that are not an object, are an [`Output`] too, which tells the model what it did
+//!   wrong.
+//! - **A stream**, `Events<T>` or `JsonLines<T>`, gives the items sent within a window, `{"items": [...], "ended":
+//!   false}`, `ended` being whether the stream reached its end. The tool takes `max_items`, 20 by default, and
+//!   `max_seconds`, 5 by default, under a ceiling that [`Tools::stream_limits`] sets.
+//! - **A route of bytes**, whose body is `Bytes` or whose result is `Bytes` or a `ByteStream`, is never a tool.
+//!
+//! Nothing is exposed until the app says so: [`Tools::only`] names the routes or the groups to expose, and
+//! [`Tools::all`] exposes every one; [`Tools::without`] and [`Tools::read_only`] narrow either.
+//!
+//! An app that runs its own LLM loop gives the model [`Tools::definitions`] and runs each call with [`Tools::call`]. The
+//! feature `mcp` serves the tools as an MCP endpoint on the server's own router, with `Tools::mcp`.
+//!
+//! ```
+//! use quoll::tools::{Format, Tools};
+//! use quoll::{Authenticate, Bearer, Error, Response, Result};
+//!
+//! quoll::api! {
+//!     pub api Api = "/api";
+//!
+//!     #[auth(Bearer)]
+//!     pub group Notes {
+//!         /// The text of a note.
+//!         GET "/notes/{id}" => get(id: i64) -> String;
+//!     }
+//! }
+//!
+//! struct App;
+//!
+//! impl Authenticate<Bearer> for App {
+//!     type Caller = String;
+//!
+//!     async fn authenticate(&self, token: String) -> Result<String> {
+//!         match token.as_str() {
+//!             "mF_9.B5f-4.1JqM" => Ok("ana".into()),
+//!             _ => Err(Error::unauthorized("unknown or expired token")),
+//!         }
+//!     }
+//! }
+//!
+//! impl NotesServer for App {
+//!     async fn get(&self, user: &String, id: i64) -> Result<Response<String>> {
+//!         Ok(Response::new(format!("note {id} of {user}")))
+//!     }
+//! }
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> std::result::Result<(), quoll::tools::Error> {
+//! let api = Api::router(ApiServices { notes: App });
+//! let tools = Tools::new(Api::openapi(), api).only(["Notes"])?;
+//!
+//! let definitions = serde_json::to_value(tools.definitions(Format::Anthropic)).unwrap();
+//!
+//! assert_eq!(definitions[0]["name"], "notes_get");
+//! assert_eq!(definitions[0]["description"], "The text of a note.");
+//!
+//! // The headers of the user's own request, which hold their token.
+//! let mut caller = http::HeaderMap::new();
+//!
+//! caller.insert(http::header::AUTHORIZATION, "Bearer mF_9.B5f-4.1JqM".parse().unwrap());
+//!
+//! let output = tools.call("notes_get", serde_json::json!({ "id": 3 }), &caller).await;
+//!
+//! assert_eq!(output.text(), r#""note 3 of ana""#);
+//! assert!(!output.is_error());
+//!
+//! let output = tools.call("notes_get", serde_json::json!({ "id": 3 }), &http::HeaderMap::new()).await;
+//!
+//! assert!(output.is_error());
+//! assert_eq!(output.status(), Some(http::StatusCode::UNAUTHORIZED));
+//! # Ok(())
+//! # }
+//! ```
+
+mod call;
+mod catalog;
+mod definitions;
+mod error;
+#[cfg(feature = "mcp")]
+mod mcp;
+mod output;
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use http::{HeaderMap, Method};
+use serde::Serialize;
+
+use self::call::{Caller, NoProgress};
+use self::catalog::{Catalog, Tool};
+use crate::openapi::Document;
+
+pub use definitions::{Definitions, Format};
+pub use error::{Error, ErrorKind};
+pub use output::Output;
+
+/// The most items a stream tool reads by default, and the most it may be asked for.
+const MAX_ITEMS: usize = 100;
+
+/// The longest a stream tool waits by default, and the longest it may be asked to: under the 60 s that MCP clients
+/// wait for a first byte.
+const MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// The longest wait of a stream tool's ceiling: anything longer is cut to it.
+const LONGEST_WAIT: Duration = Duration::from_secs(59);
+
+/// The routes of a contract as tools for LLM agents, read from its OpenAPI document and called on its router, as the
+/// [module](self) says.
+///
+/// A cheap handle: a clone shares the document read, and each step gives the tools it narrows.
+#[derive(Clone)]
+pub struct Tools {
+    catalog: Arc<Catalog>,
+    router: Router,
+    chosen: Chosen,
+    limits: Limits,
+    #[cfg(feature = "mcp")]
+    origins: Option<crate::server::Origins>,
+}
+
+/// Which routes the steps expose.
+#[derive(Debug, Clone, Default)]
+struct Chosen {
+    all: bool,
+    only: BTreeSet<usize>,
+    without: BTreeSet<usize>,
+    read_only: bool,
+}
+
+/// The ceiling of a stream tool's window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    max_items: usize,
+    max_wait: Duration,
+}
+
+impl Tools {
+    /// The tools of `document`, `Api::openapi()`, each called on `router`, the router `Api::router` gives: none is
+    /// exposed yet.
+    ///
+    /// The router is the api's own, without the layers of a [`server::Builder`](crate::server::Builder): a call of
+    /// the MCP endpoint goes through those, and each tool call then goes to the route.
+    pub fn new(document: Document, router: Router) -> Self {
+        Self {
+            catalog: Arc::new(Catalog::read(document.value())),
+            router,
+            chosen: Chosen::default(),
+            limits: Limits {
+                max_items: MAX_ITEMS,
+                max_wait: MAX_WAIT,
+            },
+            #[cfg(feature = "mcp")]
+            origins: None,
+        }
+    }
+
+    /// Exposes the routes `names` names: each an operation id, `notes_get`, or a group, `Notes`, all its routes.
+    ///
+    /// # Errors
+    ///
+    /// An [`Error`] of [`ErrorKind::UnknownTool`] that names every name of `names` that is neither an operation nor a
+    /// group of the document, with the closest one, and every route of bytes it names, which is never a tool.
+    pub fn only(mut self, names: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Self, Error> {
+        let found = self.catalog.find(names, true)?;
+
+        self.chosen.only.extend(found);
+        Ok(self)
+    }
+
+    /// Exposes every route but the routes of bytes.
+    #[must_use]
+    pub fn all(mut self) -> Self {
+        self.chosen.all = true;
+        self
+    }
+
+    /// Exposes none of the routes `names` names, operation ids or groups, as [`only`](Self::only) reads them, whatever
+    /// the other steps say.
+    ///
+    /// # Errors
+    ///
+    /// An [`Error`] of [`ErrorKind::UnknownTool`] that names every name of `names` that is neither an operation nor a
+    /// group of the document, with the closest one.
+    pub fn without(
+        mut self,
+        names: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Self, Error> {
+        let found = self.catalog.find(names, false)?;
+
+        self.chosen.without.extend(found);
+        Ok(self)
+    }
+
+    /// Exposes the routes of `GET` and `HEAD` alone, of those the other steps expose.
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.chosen.read_only = true;
+        self
+    }
+
+    /// The ceiling of a stream tool's window: the most items it reads, and the longest it waits for them, 100 items
+    /// and 30 s by default.
+    ///
+    /// A tool's `max_items` and `max_seconds` are cut to them, and its schema says so. A `max_items` of 0 is read as
+    /// 1, and a wait of 60 s or more is cut to 59 s, under the 60 s that MCP clients wait for a first byte.
+    #[must_use]
+    pub fn stream_limits(mut self, max_items: usize, max_wait: Duration) -> Self {
+        self.limits = Limits {
+            max_items: max_items.max(1),
+            max_wait: max_wait.min(LONGEST_WAIT),
+        };
+        self
+    }
+
+    /// The definitions of the exposed tools, in the order of the document, as the API of `format` takes them in its
+    /// request.
+    ///
+    /// ```
+    /// use quoll::tools::{Format, Tools};
+    ///
+    /// quoll::api! {
+    ///     pub api Api = "/api";
+    ///
+    ///     pub group Health {
+    ///         /// Whether the server answers.
+    ///         GET "/health" => check() -> String;
+    ///     }
+    /// }
+    ///
+    /// # struct App;
+    /// # impl HealthServer for App {
+    /// #     async fn check(&self) -> quoll::Result<quoll::Response<String>> {
+    /// #         Ok(quoll::Response::new("ok".into()))
+    /// #     }
+    /// # }
+    /// # fn main() {
+    /// let tools = Tools::new(Api::openapi(), Api::router(ApiServices { health: App })).all();
+    /// let request = serde_json::json!({
+    ///     "model": "claude-opus-5-5",
+    ///     "max_tokens": 1024,
+    ///     "tools": tools.definitions(Format::Anthropic),
+    ///     "messages": [{ "role": "user", "content": "Is the server up?" }],
+    /// });
+    ///
+    /// assert_eq!(request["tools"][0]["name"], "health_check");
+    /// assert_eq!(request["tools"][0]["description"], "Whether the server answers.");
+    /// # }
+    /// ```
+    pub fn definitions(&self, format: Format) -> Definitions {
+        Definitions::new(format, self.exposed(), self.limits)
+    }
+
+    /// Calls the exposed tool `name` with `arguments`, its input, for the caller whose credentials `caller` holds: the
+    /// headers of the caller's own request, or headers made for it.
+    ///
+    /// `arguments` is an object, `{"id": 3}`, or its JSON text, as OpenAI gives a call's `arguments`. The future it
+    /// gives holds none of what it is given, and is `Send`.
+    ///
+    /// The call never fails: a tool that is not exposed answers as one that does not exist, and arguments that are not
+    /// an object answer with what the model must write, each an [`Output`] that [`is_error`](Output::is_error) and
+    /// with no [`status`](Output::status).
+    pub fn call(
+        &self,
+        name: &str,
+        arguments: impl Serialize,
+        caller: &HeaderMap,
+    ) -> impl Future<Output = Output> + Send + 'static {
+        let tool = self.exposed_tool(name);
+        let arguments = serde_json::to_value(arguments);
+        let caller = Caller::of_headers(&self.catalog, caller);
+        let router = self.router.clone();
+        let limits = self.limits;
+        let name = name.to_owned();
+
+        async move {
+            let Some(tool) = tool else {
+                return Output::unknown_tool(&name);
+            };
+            let Some(arguments) = arguments.ok().and_then(call::object) else {
+                return Output::not_an_object(&name);
+            };
+
+            call::run(router, &tool, arguments, caller, limits, &mut NoProgress).await
+        }
+    }
+
+    /// The exposed tools, in the order of the document.
+    fn exposed(&self) -> impl Iterator<Item = &Arc<Tool>> {
+        self.catalog
+            .tools
+            .iter()
+            .enumerate()
+            .filter(|(index, tool)| self.exposes(*index, tool))
+            .map(|(_, tool)| tool)
+    }
+
+    /// The exposed tool named `name`.
+    fn exposed_tool(&self, name: &str) -> Option<Arc<Tool>> {
+        let (index, tool) = self
+            .catalog
+            .tools
+            .iter()
+            .enumerate()
+            .find(|(_, tool)| tool.name == name)?;
+
+        self.exposes(index, tool).then(|| Arc::clone(tool))
+    }
+
+    /// Whether the steps expose `tool`, the `index`th of the document.
+    fn exposes(&self, index: usize, tool: &Tool) -> bool {
+        let chosen = &self.chosen;
+        let read_only = matches!(tool.method, Method::GET | Method::HEAD);
+
+        tool.binary.is_none()
+            && (chosen.all || chosen.only.contains(&index))
+            && !chosen.without.contains(&index)
+            && (read_only || !chosen.read_only)
+    }
+}
+
+impl fmt::Debug for Tools {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let exposed: Vec<&str> = self.exposed().map(|tool| tool.name.as_str()).collect();
+
+        f.debug_struct("Tools")
+            .field("exposed", &exposed)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}

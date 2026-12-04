@@ -1,0 +1,424 @@
+# Agents
+
+`quoll::tools` gives the routes of a contract to an LLM agent, as tools. It reads them from `Api::openapi()` and
+calls them on the server's own router, in the same process. So a tool is always its route: the same arguments, the
+same authentication, the same errors.
+
+Two ways to use it:
+
+- **An LLM API**: `definitions()` writes the tool list for the Messages API or OpenAI's, and `call()` runs the tool
+  calls the model asks for.
+- **MCP**: `.mcp("/mcp")` serves the tools on the server, for ChatGPT, Claude.ai, Claude Code or the Messages API's
+  MCP connector. It needs the feature `mcp`.
+
+```toml
+[dependencies]
+quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.14.0", features = ["mcp"] }
+```
+
+`definitions()` and `call()` need only the feature `server`.
+
+## Routes as tools
+
+```rust
+use http::HeaderMap;
+use quoll::tools::{Format, Tools};
+use quoll::{Authenticate, Bearer, Error, Response, Result};
+use serde_json::json;
+
+quoll::api! {
+    /// Notes, kept per user.
+    pub api Api = "/api";
+
+    #[auth(Bearer)]
+    pub group Notes {
+        /// A note of the caller, by its id.
+        GET "/notes/{id}" => get(id: i64) -> String;
+        /// Removes a note.
+        DELETE "/notes/{id}" => remove(id: i64);
+    }
+}
+
+struct App;
+
+impl Authenticate<Bearer> for App {
+    type Caller = String;
+
+    async fn authenticate(&self, token: String) -> Result<String> {
+        match token.as_str() {
+            "ana-token" => Ok("ana".into()),
+            _ => Err(Error::unauthorized("unknown or expired token")),
+        }
+    }
+}
+
+impl NotesServer for App {
+    async fn get(&self, user: &String, id: i64) -> Result<Response<String>> {
+        Ok(Response::new(format!("note {id} of {user}")))
+    }
+
+    async fn remove(&self, _user: &String, _id: i64) -> Result<Response<()>> {
+        Ok(Response::new(()))
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let api = Api::router(ApiServices { notes: App });
+    let tools = Tools::new(Api::openapi(), api).all().without(["notes_remove"])?;
+
+    let list = serde_json::to_value(tools.definitions(Format::Anthropic))?;
+
+    assert_eq!(
+        list,
+        json!([{
+            "name": "notes_get",
+            "description": "A note of the caller, by its id.",
+            "input_schema": {
+                "type": "object",
+                "properties": { "id": { "type": "integer", "format": "int64" } },
+                "required": ["id"],
+            },
+        }])
+    );
+
+    let mut caller = HeaderMap::new();
+
+    caller.insert("authorization", "Bearer ana-token".parse()?);
+
+    let output = tools.call("notes_get", json!({ "id": 3 }), &caller).await;
+
+    assert_eq!(output.text(), r#""note 3 of ana""#);
+    assert!(!output.is_error());
+    Ok(())
+}
+```
+
+`Tools::new` exposes nothing. Then each step narrows or widens the list:
+
+- `.all()` exposes every route.
+- `.only(names)` exposes the operations and groups it names: `notes_get`, or the group's tag, `Notes`.
+- `.without(names)` hides them.
+- `.read_only()` keeps the `GET` and `HEAD` routes.
+
+`.only` and `.without` return a `Result`. A name that matches nothing is an error that names it, with the closest
+name:
+
+```rust
+# use quoll::tools::Tools;
+# quoll::api! {
+#     pub api Api = "/api";
+#     pub group Auth {
+#         POST "/token" => token(login: String) -> String;
+#     }
+# }
+# struct App;
+# impl AuthServer for App {
+#     async fn token(&self, _login: String) -> quoll::Result<quoll::Response<String>> {
+#         Ok(quoll::Response::new(String::new()))
+#     }
+# }
+let api = Api::router(ApiServices { auth: App });
+let error = Tools::new(Api::openapi(), api)
+    .all()
+    .without(["auth_tokn"])
+    .unwrap_err();
+
+assert_eq!(
+    error.to_string(),
+    "no operation or group of the document is named `auth_tokn` (did you mean `auth_token`?)"
+);
+```
+
+A route that takes or returns bytes, `Bytes` or `ByteStream`, is never a tool: `.all()` leaves it out, and `.only`
+naming it is the same error, with the reason.
+
+## What a tool is
+
+- **Its name** is the route's operation id, `notes_get`.
+- **Its description** is the route's `///` doc, as the OpenAPI document holds it: its first paragraph, then the rest.
+  A route with no doc is described as `GET /api/notes/{id}`, which tells a model little. Write a doc on each route you
+  expose.
+- **Its arguments** are one JSON object. The path, query and header parameters keep their names, and each field of a
+  query struct is an argument of its own. The body is the argument `body`.
+- **A name taken twice** gets the suffix of its place: `__path`, `__query` or `__header`. A query struct with a field
+  `id`, on a route with a path parameter `id`, gives `id` and `id__query`. `body` and the window of a stream keep
+  their names, and the other argument gets the suffix.
+
+The tools of a model's API take the same arguments, written as their JSON text or as a value: `call()` reads a string
+as the object it holds.
+
+## Calling tools from an LLM API
+
+`definitions(format)` writes the tool list, which serializes as JSON:
+
+| `Format`     | For                                         |
+| ------------ | ------------------------------------------- |
+| `Anthropic`  | the `tools` of the Messages API             |
+| `OpenAi`     | the `tools` of OpenAI's Responses API       |
+| `OpenAiChat` | the `tools` of OpenAI's Chat Completions    |
+
+The OpenAI formats write `"strict": false`, as the schemas of a contract do not follow strict mode's rules.
+
+`call(name, arguments, caller)` sends the route's request to the router and gives an `Output`:
+
+- `text()` is the answer's body, the route's JSON or its problem;
+- `is_error()` is whether the call failed, an error status included;
+- `status()` is the route's status, or `None` when the model erred: an unknown tool, or arguments that are not an
+  object. Give the text back to the model either way: it says what to fix.
+
+A tool that is not exposed answers word for word like one that does not exist, `Unknown tool: notes_remove`.
+
+`caller` holds the headers of the user the agent acts for. The route reads its credentials there, as it would from
+the user's own request:
+
+- the credentials of the document's schemes: `Authorization`, each header scheme's header, `Cookie`, and the key of a
+  query scheme;
+- `Host`, `Origin` and `Sec-Fetch-Site`, so that a cookie route's origin check holds.
+
+No other header is passed on. A header argument of the route wins over the caller's header of its name.
+
+The future that `call()` returns is `Send` and `'static`: it holds nothing it was given, so it can be spawned.
+
+## Streams
+
+A route that streams, `Events` or `JsonLines`, is read for a window: a tool call returns one result. The model sets
+the window with two arguments, which its schema gives:
+
+- `max_items`, the most items to read, 20 by default;
+- `max_seconds`, how long to read, 5 by default.
+
+The answer is `{ "items": [...], "ended": false }`. `ended` is whether the stream reached its end. A stream that fails
+adds the `problem` it ended with, and is an error.
+
+The app sets the ceiling of both, which the schema gives as their `maximum`. A larger argument is cut to it:
+
+```rust
+# use std::time::Duration;
+# use quoll::tools::Tools;
+# quoll::api! {
+#     pub api Api = "/api";
+#     pub group Health {
+#         GET "/health" => check() -> String;
+#     }
+# }
+# struct App;
+# impl HealthServer for App {
+#     async fn check(&self) -> quoll::Result<quoll::Response<String>> {
+#         Ok(quoll::Response::new("ok".into()))
+#     }
+# }
+# let api = Api::router(ApiServices { health: App });
+let tools = Tools::new(Api::openapi(), api)
+    .all()
+    .stream_limits(50, Duration::from_secs(10));
+```
+
+The ceiling is 100 items and 30 seconds by default. `max_items` 0 is read as 1, and a wait of 60 s or more is cut to
+59 s.
+
+## The MCP endpoint
+
+```rust,no_run
+# use quoll::tools::Tools;
+# use quoll::{Authenticate, Bearer, Error, Response, Result, server};
+# quoll::api! {
+#     /// Notes, kept per user.
+#     pub api Api = "/api";
+#     #[auth(Bearer)]
+#     pub group Notes {
+#         /// A note of the caller, by its id.
+#         GET "/notes/{id}" => get(id: i64) -> String;
+#     }
+# }
+# struct App;
+# impl Authenticate<Bearer> for App {
+#     type Caller = String;
+#     async fn authenticate(&self, token: String) -> Result<String> {
+#         Ok(token)
+#     }
+# }
+# impl NotesServer for App {
+#     async fn get(&self, user: &String, id: i64) -> Result<Response<String>> {
+#         Ok(Response::new(format!("note {id} of {user}")))
+#     }
+# }
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let api = Api::router(ApiServices { notes: App });
+    let tools = Tools::new(Api::openapi(), api.clone()).all();
+
+    server::builder()
+        .with(server::request_id())
+        .with(server::timeout(std::time::Duration::from_secs(10)))
+        .serve("0.0.0.0:8080", api.merge(tools.mcp("/mcp")?))
+        .await?;
+    Ok(())
+}
+```
+
+`.mcp(path)` gives a router to merge at the root of the server, beside the api. It serves MCP's Streamable HTTP
+transport at `path`:
+
+- **Stateless**: no session, so any instance of the server answers any message.
+- **In server-sent events**: a stream sends one progress notification per item it reads, when the client asks for
+  progress.
+- **The route sees the MCP request**: its credentials, as above, and a clone of each of its extensions, the
+  `RequestId` included. The layers of the server run once, on the MCP request.
+- **The deadline holds**: a call that is not a stream is bounded by the server's `server::timeout`, and its 503 is an
+  error of the tool. A stream is bounded by its window.
+
+`.mcp` returns a `Result`. It refuses a path that does not start with `/`, and a path with a parameter.
+
+Behind a reverse proxy, keep the `Host` and the path: the proxy forwards `https://notes.example.com/mcp` to the
+server's `/mcp`, with the client's `Host`. quoll reads no `X-Forwarded-*` header. A proxy that strips a prefix or
+rewrites `Host` gives OAuth's metadata a URL the client refuses, and sign-in fails.
+
+The endpoint checks no `Host`: a public server is called by its own name.
+
+## Signing in
+
+An MCP client signs its user in with OAuth when an exposed route takes an `openid` scheme:
+
+```rust
+use quoll::tools::Tools;
+use quoll::{Authenticate, Response, Result, Scoped, test};
+use serde_json::{Value, json};
+
+quoll::api! {
+    /// Notes, kept per user.
+    pub api Api = "/api";
+
+    pub scheme Login = openid "https://accounts.example.com/.well-known/openid-configuration";
+
+    #[auth(Login, scopes("notes.read"))]
+    pub group Notes {
+        /// A note of the caller, by its id.
+        GET "/notes/{id}" => get(id: i64) -> String;
+    }
+}
+
+/// A user, with the scopes of their token.
+struct User {
+    name: String,
+    scopes: Vec<String>,
+}
+
+impl Scoped for User {
+    fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|own| own == scope)
+    }
+}
+
+struct App;
+
+impl Authenticate<Login> for App {
+    type Caller = User;
+
+    async fn authenticate(&self, _token: String) -> Result<User> {
+        // The app checks the provider's token: its signature, its audience and its expiry.
+        Ok(User {
+            name: "ana".into(),
+            scopes: vec!["notes.read".into()],
+        })
+    }
+}
+
+impl NotesServer for App {
+    async fn get(&self, user: &User, id: i64) -> Result<Response<String>> {
+        Ok(Response::new(format!("note {id} of {}", user.name)))
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let api = Api::router(ApiServices { notes: App });
+    let mcp = Tools::new(Api::openapi(), api.clone()).all().mcp("/mcp")?;
+    let url = test::spawn(api.merge(mcp)).await;
+
+    let metadata = reqwest::get(format!("{url}/.well-known/oauth-protected-resource/mcp"))
+        .await?
+        .text()
+        .await?;
+
+    assert_eq!(
+        serde_json::from_str::<Value>(&metadata)?,
+        json!({
+            "resource": format!("{url}/mcp"),
+            "authorization_servers": ["https://accounts.example.com"],
+            "scopes_supported": ["notes.read"],
+            "bearer_methods_supported": ["header"],
+            "resource_name": "quoll-guides",
+        })
+    );
+    Ok(())
+}
+```
+
+`.mcp("/mcp")` serves RFC 9728's metadata, at `/.well-known/oauth-protected-resource/mcp`. A client reads it to find
+where to sign its user in.
+
+- `authorization_servers` is the issuer: the scheme's URL without `/.well-known/openid-configuration`. `.mcp` refuses
+  a scheme whose URL does not end that way, as it names no issuer.
+- `scopes_supported` holds the scopes of the exposed routes. `resource_name` is the document's `info.title`, the
+  contract crate's name.
+- The URL is `https://` and the request's `Host`, or `http://` for a loopback host, `localhost` or `127.0.0.1`.
+
+A `tools/call` of a route that takes the scheme, is not optional, and carries no credential of the route's schemes
+is answered `401`, with
+`WWW-Authenticate: Bearer resource_metadata="https://notes.example.com/.well-known/oauth-protected-resource/mcp", scope="notes.read"`.
+The client then signs its user in and sends the call again with the token. Everything else passes without a
+credential: the handshake, the tool list and the public tools.
+
+A call with a credential goes to the route, which answers it. A token the route refuses is the route's 401, as an
+error of the tool, with the same challenge in the result's `_meta["mcp/www_authenticate"]`, which ChatGPT reads. A
+tool that is public or takes the scheme carries `_meta.securitySchemes`, `noauth` or `oauth2` with its scopes, which
+ChatGPT reads too.
+
+quoll checks the token as the scheme's `Authenticate` does: the provider and its tokens are the app's.
+
+## The origin of a page
+
+MCP's transport says that a server must check the `Origin` header, against DNS rebinding. The endpoint does not, by
+default:
+
+- Claude's own testing page warns that a strict check refuses Anthropic's requests, and the origins that Claude.ai and
+  ChatGPT send are not known;
+- after a DNS rebinding, the attacker's page holds no token of the user's and gets none of the user's cookies. It
+  reaches only the routes that need no credential, which it reaches on the api itself.
+
+An app that wants the check lists the pages that may call the endpoint:
+
+```rust
+# use quoll::tools::Tools;
+# quoll::api! {
+#     pub api Api = "/api";
+#     pub group Health {
+#         GET "/health" => check() -> String;
+#     }
+# }
+# struct App;
+# impl HealthServer for App {
+#     async fn check(&self) -> quoll::Result<quoll::Response<String>> {
+#         Ok(quoll::Response::new("ok".into()))
+#     }
+# }
+# let api = Api::router(ApiServices { health: App });
+let tools = Tools::new(Api::openapi(), api)
+    .all()
+    .allowed_origins(["https://claude.ai", "https://inspector.example.com"])?;
+# Ok::<(), quoll::server::InvalidOrigin>(())
+```
+
+- A request with no `Origin`, from Claude Code, the Messages API or any server, passes.
+- A listed `Origin` passes. To keep Claude.ai's browser client, list `https://claude.ai`.
+- Any other gets a `403` problem, `the origin `https://evil.example` is not allowed to call this MCP endpoint`,
+  before anything else, the 401 included.
+- An empty list refuses every browser: `allowed_origins(Vec::<&str>::new())`.
+
+The origins are written as `server::cors` takes them, `https://host` or `https://host:port`, and the same error refuses
+a mistake at start-up: `https://claude.ai/` is not an origin. A page of another origin also needs `server::cors` to
+list it, as its JSON request needs a preflight. The metadata of OAuth is read by any page.
+
+A cookie route keeps its own origin check, whatever the list: a call that sends a cookie from another site is the
+route's 403.

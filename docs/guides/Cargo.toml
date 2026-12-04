@@ -9,9 +9,10 @@ publish = false
 [lib]
 path = "lib.rs"
 
-# The contract of `listed`, whose docs `cargo doc` checks; the doctests take it from here too.
+# The contract of `listed`, whose docs `cargo doc` checks; the doctests take it from here too, `mcp` for the agents
+# guide.
 [dependencies]
-quoll = { path = "../../quoll", features = ["server", "client"] }
+quoll = { path = "../../quoll", features = ["server", "client", "mcp"] }
 
 [dev-dependencies]
 anyhow = "1"

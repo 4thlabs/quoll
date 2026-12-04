@@ -59,7 +59,9 @@ cargo quoll dev                                                    # the notes s
 
 ## Layout
 
-- `quoll/`: the crate users depend on. Its features `server` (axum) and `client` (reqwest) are each off by default.
+- `quoll/`: the crate users depend on. Its features `server` (axum), `client` (reqwest) and `mcp` (`server` and rmcp)
+  are each off by default. `quoll::tools`, with `server`, gives the routes to agents as tools, and its MCP endpoint
+  needs `mcp`: its spec is the section "Tools for agents" of `docs/spec.md`.
 - `quoll-macros/`: the proc macro behind `quoll::api!`. `quoll` re-exports it, and users never name it.
 - `quoll-cache/`: values kept in memory, `Cache` and its builder, with no dependency on `quoll`. Users depend on it
   from git, at the same tag as `quoll`. `quoll`'s feature `server` depends on it, for `From<quoll_cache::Error>`. Its
@@ -142,10 +144,10 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
 
   - `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` and
     `cargo doc --workspace --no-deps`. The last three run once per feature combination of `quoll`: none, `server`,
-    `client` and both, and build and test `quoll-cache` and `quoll-redact` each time. Two more rows run
+    `client`, `mcp` and all three, and build and test `quoll-cache` and `quoll-redact` each time. Two more rows run
     `quoll-redact` and `quoll-cache` alone, outside the unification of features. They leave the guides out, with
     `--exclude quoll-guides`. The guides turn on `quoll`'s features, and cargo would unify them into the whole
-    build. So a local `cargo test --workspace` builds `quoll` with both features.
+    build. So a local `cargo test --workspace` builds `quoll` with all three features.
   - The same three for the guides, with `--package quoll-guides`.
   - The same three for `quoll-cli`, with `--package quoll-cli`, which does not depend on `quoll`. Its clippy and
     tests also run on macOS and Windows, in the job `cli`, where `cargo quoll dev` stops its children in other ways.

@@ -21,6 +21,7 @@ In reading order:
 | [Another API](guides/another-api.md)         | a contract of an API quoll did not write: headers, errors, forms, two answers, pages     |
 | [OpenAPI](guides/openapi.md)                 | `Api::openapi()`, what the document holds, schema names, contracts that are only called  |
 | [TypeScript](guides/typescript.md)           | `cargo quoll gen`, `build` and `dev`, a generator, orval's mutator, streams, Next.js, CI |
+| [Agents](guides/agents.md)                   | routes as tools: an LLM API's tool list and calls, the MCP endpoint, sign-in, origins    |
 
 The Rust blocks of the guides are compiled and run as the doctests of the crate `quoll-guides`, in `guides/`:
 

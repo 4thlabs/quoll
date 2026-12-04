@@ -1,0 +1,712 @@
+//! `quoll::tools`: the routes of a contract as tools, their definitions read from its document, and their calls sent
+//! to its router with `call()`.
+
+#![cfg(feature = "server")]
+
+mod support {
+    pub(crate) mod tools;
+}
+
+use std::time::Duration;
+
+use http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
+use http::{HeaderMap, HeaderValue, StatusCode};
+use quoll::tools::{ErrorKind, Format, Output, Tools};
+use serde_json::{Value, json};
+
+use support::tools::{Api, router};
+
+fn tools() -> Tools {
+    Tools::new(Api::openapi(), router())
+}
+
+/// The names of the tools `tools` exposes, sorted.
+fn names(tools: &Tools) -> Vec<String> {
+    let mut names: Vec<String> = definitions(tools, Format::Anthropic)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+
+    names.sort();
+    names
+}
+
+fn definitions(tools: &Tools, format: Format) -> Value {
+    serde_json::to_value(tools.definitions(format)).unwrap()
+}
+
+/// The Anthropic definition of the exposed tool `name`.
+fn definition(tools: &Tools, name: &str) -> Value {
+    definitions(tools, Format::Anthropic)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == name)
+        .unwrap_or_else(|| panic!("no tool {name}"))
+        .clone()
+}
+
+fn bearer(token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+
+    headers.insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+    headers
+}
+
+/// The JSON of `output`'s text.
+fn json_of(output: &Output) -> Value {
+    serde_json::from_str(output.text()).unwrap_or_else(|_| panic!("not JSON: {}", output.text()))
+}
+
+#[test]
+fn nothing_is_exposed_by_default() {
+    assert!(names(&tools()).is_empty());
+}
+
+#[test]
+fn all_exposes_every_route_but_the_routes_of_bytes() {
+    let names = names(&tools().all());
+
+    assert!(names.contains(&"books_get".to_owned()));
+    assert!(names.contains(&"feeds_feed".to_owned()));
+    assert!(!names.contains(&"covers_upload".to_owned()));
+    assert!(!names.contains(&"covers_cover".to_owned()));
+    assert_eq!(names.len(), 21);
+}
+
+#[test]
+fn only_names_operations_and_groups() {
+    let tools = tools().only(["Books", "arguments_token"]).unwrap();
+
+    assert_eq!(
+        names(&tools),
+        [
+            "arguments_token",
+            "books_add",
+            "books_get",
+            "books_remove",
+            "books_replace"
+        ]
+    );
+}
+
+#[test]
+fn without_and_read_only_narrow_what_is_exposed() {
+    let tools = tools()
+        .all()
+        .without(["Feeds", "Schemes", "arguments_token"])
+        .unwrap();
+
+    assert_eq!(
+        names(&tools),
+        [
+            "arguments_headers",
+            "arguments_note",
+            "arguments_shelf",
+            "arguments_tagged",
+            "books_add",
+            "books_get",
+            "books_remove",
+            "books_replace",
+        ]
+    );
+    assert_eq!(
+        names(&tools.read_only()),
+        [
+            "arguments_headers",
+            "arguments_shelf",
+            "arguments_tagged",
+            "books_get"
+        ]
+    );
+}
+
+#[test]
+fn a_name_that_matches_nothing_is_an_error_that_names_it() {
+    let error = tools().all().without(["auth_token", "Book"]).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::UnknownTool);
+    assert_eq!(
+        error.to_string(),
+        "no operation or group of the document is named `auth_token`, `Book` (did you mean `Books`?)"
+    );
+
+    let error = tools().only(["books_gte"]).unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "no operation or group of the document is named `books_gte` (did you mean `books_get`?)"
+    );
+}
+
+#[test]
+fn a_route_of_bytes_named_by_only_is_an_error_with_its_reason() {
+    let error = tools().only(["covers_upload", "covers_cover"]).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::UnknownTool);
+    assert_eq!(
+        error.to_string(),
+        "`covers_upload` takes bytes, which is never a tool; `covers_cover` returns bytes, which is never a tool"
+    );
+
+    // Its group, and `without`, still name it.
+    assert!(names(&tools().only(["Covers"]).unwrap()).is_empty());
+    assert!(tools().all().without(["covers_cover"]).is_ok());
+}
+
+#[test]
+fn a_tool_is_described_by_its_doc_and_its_arguments() {
+    let tools = tools().all();
+
+    assert_eq!(
+        definition(&tools, "books_get"),
+        json!({
+            "name": "books_get",
+            "description": "A book, by its id.\n\nThe whole record, as it was last written.",
+            "input_schema": {
+                "type": "object",
+                "properties": { "id": { "type": "integer", "format": "int64" } },
+                "required": ["id"],
+            },
+        })
+    );
+    assert_eq!(
+        definition(&tools, "books_replace")["input_schema"],
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "integer", "format": "int64" },
+                "body": { "$ref": "#/$defs/NewBook" },
+            },
+            "required": ["id", "body"],
+            "$defs": {
+                "NewBook": {
+                    "type": "object",
+                    "properties": { "title": { "type": "string" } },
+                    "required": ["title"],
+                },
+            },
+        })
+    );
+    assert_eq!(
+        definition(&tools, "schemes_key")["description"],
+        "GET /api/key"
+    );
+}
+
+#[test]
+fn a_taken_name_is_suffixed_with_its_place() {
+    let tools = tools().all();
+    let shelf = definition(&tools, "arguments_shelf");
+    let note = definition(&tools, "arguments_note");
+
+    let keys = |tool: &Value| {
+        tool["input_schema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(keys(&shelf), ["id", "id__query", "tag"]);
+    assert_eq!(
+        shelf["input_schema"]["properties"]["id__query"]["description"],
+        "Books of this id, which the path's `id` does not say."
+    );
+    assert_eq!(keys(&note), ["body", "body__query"]);
+}
+
+#[test]
+fn a_stream_tool_takes_its_window_under_the_ceiling() {
+    let tools = tools().all().stream_limits(50, Duration::from_secs(90));
+    let feed = definition(&tools, "feeds_feed");
+
+    assert_eq!(
+        feed["input_schema"]["properties"]["max_items"],
+        json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 20,
+            "description": "The most items to read, before the call answers.",
+        })
+    );
+    assert_eq!(
+        feed["input_schema"]["properties"]["max_seconds"]["maximum"],
+        59.0
+    );
+    assert_eq!(
+        feed["input_schema"]["properties"]["max_seconds"]["default"],
+        5.0
+    );
+    assert!(
+        feed["description"]
+            .as_str()
+            .unwrap()
+            .contains("`ended` being whether the stream reached its end")
+    );
+
+    let small = tools.stream_limits(0, Duration::from_secs(2));
+    let feed = definition(&small, "feeds_feed");
+
+    assert_eq!(
+        feed["input_schema"]["properties"]["max_items"]["maximum"],
+        1
+    );
+    assert_eq!(
+        feed["input_schema"]["properties"]["max_items"]["default"],
+        1
+    );
+    assert_eq!(
+        feed["input_schema"]["properties"]["max_seconds"]["default"],
+        2.0
+    );
+}
+
+#[test]
+fn each_format_writes_its_own_shape() {
+    let tools = tools().only(["books_get"]).unwrap();
+    let schema = definition(&tools, "books_get")["input_schema"].clone();
+    let description = "A book, by its id.\n\nThe whole record, as it was last written.";
+
+    assert_eq!(
+        definitions(&tools, Format::OpenAi),
+        json!([{
+            "type": "function",
+            "name": "books_get",
+            "description": description,
+            "parameters": schema,
+            "strict": false,
+        }])
+    );
+    assert_eq!(
+        definitions(&tools, Format::OpenAiChat),
+        json!([{
+            "type": "function",
+            "function": {
+                "name": "books_get",
+                "description": description,
+                "parameters": schema,
+                "strict": false,
+            },
+        }])
+    );
+}
+
+#[tokio::test]
+async fn a_call_is_the_routes_request_with_the_callers_credential() {
+    let tools = tools().all();
+
+    let output = tools
+        .call("books_get", json!({ "id": 3 }), &bearer("secret"))
+        .await;
+
+    assert!(!output.is_error());
+    assert_eq!(output.status(), Some(StatusCode::OK));
+    assert_eq!(json_of(&output), json!({ "id": 3, "title": "book 3" }));
+
+    let output = tools
+        .call("books_get", json!({ "id": 3 }), &HeaderMap::new())
+        .await;
+
+    assert!(output.is_error());
+    assert_eq!(output.status(), Some(StatusCode::UNAUTHORIZED));
+    assert_eq!(json_of(&output)["status"], 401);
+}
+
+#[tokio::test]
+async fn an_error_of_the_route_is_its_problem() {
+    let tools = tools().all();
+
+    let output = tools
+        .call("books_get", json!({ "id": 42 }), &bearer("secret"))
+        .await;
+
+    assert!(output.is_error());
+    assert_eq!(output.status(), Some(StatusCode::NOT_FOUND));
+    assert_eq!(json_of(&output)["detail"], "no such book");
+
+    // The router's own 400.
+    let output = tools
+        .call("books_get", json!({ "id": "x" }), &bearer("secret"))
+        .await;
+
+    assert_eq!(output.status(), Some(StatusCode::BAD_REQUEST));
+    assert!(
+        output
+            .text()
+            .contains("the path parameter `id` is not valid")
+    );
+}
+
+#[tokio::test]
+async fn a_body_a_created_and_a_no_content_answer() {
+    let tools = tools().all();
+    let caller = bearer("secret");
+
+    let output = tools
+        .call("books_add", json!({ "body": { "title": "Dune" } }), &caller)
+        .await;
+
+    assert_eq!(output.status(), Some(StatusCode::CREATED));
+    assert_eq!(json_of(&output), json!({ "id": 10, "title": "Dune" }));
+
+    let output = tools
+        .call("books_remove", json!({ "id": 3 }), &caller)
+        .await;
+
+    assert_eq!(output.status(), Some(StatusCode::NO_CONTENT));
+    assert_eq!(output.text(), "204 No Content");
+    assert!(!output.is_error());
+}
+
+#[tokio::test]
+async fn path_query_header_and_suffixed_arguments_reach_their_places() {
+    let tools = tools().all();
+    let none = HeaderMap::new();
+
+    let shelf = tools
+        .call(
+            "arguments_shelf",
+            json!({ "id": 7, "id__query": 3, "tag": "a b&c" }),
+            &none,
+        )
+        .await;
+
+    assert_eq!(json_of(&shelf)["id"], 7);
+    assert_eq!(
+        json_of(&shelf)["filter"],
+        json!({ "id": 3, "tag": "a b&c" })
+    );
+
+    let note = tools
+        .call(
+            "arguments_note",
+            json!({ "body__query": "in the query", "body": "in the body" }),
+            &none,
+        )
+        .await;
+
+    assert_eq!(json_of(&note)["body"], "in the query");
+    assert_eq!(json_of(&note)["text"], "in the body");
+
+    let headers = tools
+        .call("arguments_headers", json!({ "X-Page": 4 }), &none)
+        .await;
+
+    assert_eq!(json_of(&headers)["page"], 4);
+
+    let tagged = tools
+        .call(
+            "arguments_tagged",
+            json!({ "tags": ["a", "b,c"], "ids": [1, 2] }),
+            &none,
+        )
+        .await;
+
+    assert_eq!(json_of(&tagged)["ids"], json!([1, 2]));
+    assert_eq!(json_of(&tagged)["tags"], json!(["a", "b", "c"]));
+}
+
+#[tokio::test]
+async fn a_form_body_is_written_as_a_form() {
+    let tools = tools().all();
+    let none = HeaderMap::new();
+
+    let output = tools
+        .call(
+            "arguments_token",
+            json!({ "body": { "user": "ana", "password": "pw" } }),
+            &none,
+        )
+        .await;
+
+    assert_eq!(output.text(), r#""secret""#);
+
+    let output = tools
+        .call(
+            "arguments_token",
+            json!({ "body": { "user": "ana", "password": "no" } }),
+            &none,
+        )
+        .await;
+
+    assert_eq!(output.status(), Some(StatusCode::UNAUTHORIZED));
+}
+
+#[tokio::test]
+async fn the_arguments_may_be_the_json_text_of_an_object() {
+    let tools = tools().all();
+
+    let output = tools
+        .call("books_get", r#"{"id": 2}"#, &bearer("secret"))
+        .await;
+
+    assert_eq!(json_of(&output)["id"], 2);
+}
+
+#[tokio::test]
+async fn a_mistake_of_the_model_reaches_no_route() {
+    let tools = tools().only(["Books"]).unwrap();
+    let caller = bearer("secret");
+
+    for arguments in [json!([3]), json!(3), json!("[3]")] {
+        let output = tools.call("books_get", arguments, &caller).await;
+
+        assert!(output.is_error());
+        assert_eq!(output.status(), None);
+        assert_eq!(
+            output.text(),
+            "the arguments of the tool `books_get` are not a JSON object: write them as one, `{}` when there are none"
+        );
+    }
+
+    let output = tools.call("books_get", json!({}), &caller).await;
+
+    assert_eq!(output.status(), None);
+    assert_eq!(
+        output.text(),
+        "the argument `id` is missing: it is a parameter of the route's path"
+    );
+}
+
+#[tokio::test]
+async fn an_unexposed_tool_answers_as_an_unknown_one() {
+    let tools = tools().only(["Books"]).unwrap();
+
+    let unexposed = tools
+        .call("schemes_key", json!({}), &HeaderMap::new())
+        .await;
+    let unknown = tools
+        .call("schemes_nope", json!({}), &HeaderMap::new())
+        .await;
+
+    assert_eq!(unexposed.text(), "Unknown tool: schemes_key");
+    assert_eq!(unknown.text(), "Unknown tool: schemes_nope");
+    assert_eq!(unexposed.status(), None);
+    assert!(unexposed.is_error());
+
+    // A route of bytes, which is never a tool.
+    let bytes = tools
+        .call("covers_cover", json!({ "id": 1 }), &HeaderMap::new())
+        .await;
+
+    assert_eq!(bytes.text(), "Unknown tool: covers_cover");
+}
+
+#[tokio::test]
+async fn each_schemes_credential_is_passed_on() {
+    let tools = tools().all();
+
+    let mut key = HeaderMap::new();
+
+    key.insert("x-api-key", HeaderValue::from_static("secret"));
+
+    let output = tools.call("schemes_key", json!({}), &key).await;
+
+    assert_eq!(output.text(), r#""ana""#);
+
+    let mut session = HeaderMap::new();
+
+    session.insert(
+        COOKIE,
+        HeaderValue::from_static("theme=dark; session=secret"),
+    );
+
+    let output = tools
+        .call("schemes_session", json!({ "body": "hi" }), &session)
+        .await;
+
+    assert_eq!(output.text(), r#""ana: hi""#);
+
+    let output = tools.call("schemes_me", json!({}), &bearer("scoped")).await;
+
+    assert_eq!(output.text(), r#""reader""#);
+
+    // The scope the route needs, which `ana` does not have.
+    let output = tools.call("schemes_me", json!({}), &bearer("secret")).await;
+
+    assert_eq!(output.status(), Some(StatusCode::FORBIDDEN));
+}
+
+#[tokio::test]
+async fn a_cookie_call_from_another_site_gets_the_routes_403() {
+    let tools = tools().all();
+    let mut caller = HeaderMap::new();
+
+    caller.insert(COOKIE, HeaderValue::from_static("session=secret"));
+    caller.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+
+    let output = tools
+        .call("schemes_session", json!({ "body": "hi" }), &caller)
+        .await;
+
+    assert_eq!(output.status(), Some(StatusCode::FORBIDDEN));
+
+    // Without `Sec-Fetch-Site`, `Origin` is compared with `Host`, both passed on.
+    let mut caller = HeaderMap::new();
+
+    caller.insert(COOKIE, HeaderValue::from_static("session=secret"));
+    caller.insert(HOST, HeaderValue::from_static("books.example.com"));
+    caller.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
+
+    let output = tools
+        .call("schemes_session", json!({ "body": "hi" }), &caller)
+        .await;
+
+    assert_eq!(output.status(), Some(StatusCode::FORBIDDEN));
+
+    caller.insert(
+        ORIGIN,
+        HeaderValue::from_static("https://books.example.com"),
+    );
+
+    let output = tools
+        .call("schemes_session", json!({ "body": "hi" }), &caller)
+        .await;
+
+    assert_eq!(output.status(), Some(StatusCode::OK));
+}
+
+#[tokio::test]
+async fn a_header_argument_wins_over_the_callers_header() {
+    let tools = tools().all();
+    let mut caller = HeaderMap::new();
+
+    caller.insert("x-page", HeaderValue::from_static("9"));
+
+    let output = tools
+        .call("arguments_headers", json!({ "X-Page": 4 }), &caller)
+        .await;
+
+    assert_eq!(json_of(&output)["page"], 4);
+
+    // A header that no scheme reads is not passed on.
+    let output = tools.call("arguments_headers", json!({}), &caller).await;
+
+    assert_eq!(output.status(), Some(StatusCode::BAD_REQUEST));
+}
+
+#[tokio::test]
+async fn a_stream_gives_the_items_of_its_window() {
+    let tools = tools().all();
+    let none = HeaderMap::new();
+
+    let output = tools.call("feeds_feed", json!({ "count": 3 }), &none).await;
+
+    assert!(!output.is_error());
+    assert_eq!(
+        json_of(&output),
+        json!({
+            "items": [
+                { "id": 1, "title": "book 1" },
+                { "id": 2, "title": "book 2" },
+                { "id": 3, "title": "book 3" },
+            ],
+            "ended": true,
+        })
+    );
+
+    let output = tools
+        .call("feeds_lines", json!({ "count": 30, "max_items": 2 }), &none)
+        .await;
+
+    assert_eq!(json_of(&output)["items"].as_array().unwrap().len(), 2);
+    assert_eq!(json_of(&output)["ended"], false);
+
+    // The default, 20 items.
+    let output = tools
+        .call("feeds_feed", json!({ "count": 30 }), &none)
+        .await;
+
+    assert_eq!(json_of(&output)["items"].as_array().unwrap().len(), 20);
+}
+
+#[tokio::test]
+async fn a_larger_window_than_the_ceiling_is_cut_to_it() {
+    let tools = tools().all().stream_limits(5, Duration::from_secs(30));
+
+    let output = tools
+        .call(
+            "feeds_feed",
+            json!({ "count": 30, "max_items": 1000 }),
+            &HeaderMap::new(),
+        )
+        .await;
+
+    assert_eq!(json_of(&output)["items"].as_array().unwrap().len(), 5);
+    assert_eq!(json_of(&output)["ended"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_does_not_end_is_read_for_its_seconds() {
+    let tools = tools().all();
+
+    let output = tools
+        .call("feeds_held", json!({ "max_seconds": 3 }), &HeaderMap::new())
+        .await;
+
+    assert!(!output.is_error());
+    assert_eq!(json_of(&output)["items"].as_array().unwrap().len(), 2);
+    assert_eq!(json_of(&output)["ended"], false);
+}
+
+#[tokio::test]
+async fn a_stream_that_fails_gives_its_items_and_its_problem() {
+    let tools = tools().all();
+
+    let output = tools
+        .call("feeds_failing", json!({}), &HeaderMap::new())
+        .await;
+
+    assert!(output.is_error());
+    assert_eq!(output.status(), Some(StatusCode::NOT_FOUND));
+    assert_eq!(
+        json_of(&output)["items"],
+        json!([{ "id": 1, "title": "book 1" }])
+    );
+    assert_eq!(json_of(&output)["ended"], true);
+    assert_eq!(json_of(&output)["problem"]["detail"], "the shelf is gone");
+
+    let output = tools.call("feeds_cut", json!({}), &HeaderMap::new()).await;
+
+    assert!(output.is_error());
+    assert_eq!(
+        json_of(&output)["items"],
+        json!([{ "id": 1, "title": "book 1" }])
+    );
+    assert_eq!(json_of(&output)["error"], "the stream was cut");
+}
+
+#[tokio::test]
+async fn a_wrong_window_is_a_mistake_of_the_model() {
+    let tools = tools().all();
+
+    let output = tools
+        .call(
+            "feeds_feed",
+            json!({ "count": 1, "max_items": "all" }),
+            &HeaderMap::new(),
+        )
+        .await;
+
+    assert_eq!(output.status(), None);
+    assert_eq!(output.text(), "`max_items` is not a number from 0");
+}
+
+#[test]
+fn the_future_of_a_call_is_send_and_holds_nothing_it_is_given() {
+    fn is_send_static<F: std::future::Future + Send + 'static>(_: F) {}
+
+    let tools = tools().all();
+    let name = String::from("books_get");
+    let arguments = json!({ "id": 1 });
+    let caller = bearer("secret");
+    let call = tools.call(&name, &arguments, &caller);
+
+    drop((name, arguments, caller, tools));
+    is_send_static(call);
+}

@@ -17,6 +17,11 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.15.0" }
 
 ## [Unreleased]
 
+### Added
+
+- **Routes as tools for agents**: `quoll::tools::Tools` gives an LLM API's tool list and calls, and with the feature
+  `mcp`, `.mcp("/mcp")` serves them as MCP, with OAuth sign-in ([#160](https://github.com/4thlabs/quoll/issues/160)).
+
 ### Changed
 
 - **Breaking: a quoll-cache follower is told what a read gets**: `Changes::next()` gives `Ok` with the value served,

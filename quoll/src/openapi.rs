@@ -71,6 +71,12 @@ impl Document {
         Self { value }
     }
 
+    /// The document as JSON, which `tools` reads.
+    #[cfg(feature = "server")]
+    pub(crate) fn value(&self) -> &Value {
+        &self.value
+    }
+
     /// The document in JSON, on one line.
     pub fn to_json(&self) -> String {
         self.value.to_string()
