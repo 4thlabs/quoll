@@ -414,7 +414,12 @@ async fn a_query_key_the_scheme_refuses_reaches_the_route_as_written() {
     let call = tools_call("schemes_either", json!({}));
 
     // The route gives its own answer, as it does over HTTP, not the one of a request with no key.
-    for (query, refusal) in [("token=a&token=b", "more than once"), ("token=", "empty")] {
+    // A key given twice is refused even when both values are one: the gate and the route read every pair.
+    for (query, refusal) in [
+        ("token=a&token=b", "more than once"),
+        ("token=secret&token=secret", "more than once"),
+        ("token=", "empty"),
+    ] {
         let response = post_at(&format!("{url}/mcp?{query}"), &call, &[]).await;
         let result = answer(response).await;
         let text = result["result"]["content"][0]["text"]

@@ -60,6 +60,7 @@ quoll::api! {
             -> Vec<Item>;
         GET "/search" => search(query filter: Filter) -> Vec<Item>;
         GET "/loose" => loose(query filter: Loose) -> Vec<Item>;
+        GET "/cased?id={lower}&ID={upper}" => cased(lower: u32, upper: Option<String>) -> Item;
         GET "/paged" => paged(header("X-Page") page: u32, header("X-Note") note: Option<String>) -> Text;
         POST "/items" => add(item: Item) -> Created<Item>;
         #[body("kind" = "a")]
@@ -386,4 +387,29 @@ async fn a_number_or_a_boolean_is_the_text_of_a_text_body() {
 
     assert_eq!(output.status(), None);
     assert!(recorded.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn query_keys_that_differ_by_case_keep_their_own_schemas() {
+    let (router, recorded) = recorder();
+    let tools = Tools::new(Shop::openapi(), router)
+        .only(["items_cased"])
+        .unwrap();
+    let definitions =
+        serde_json::to_value(tools.definitions(quoll::tools::Format::Anthropic)).unwrap();
+    let schema = &definitions[0]["input_schema"];
+
+    assert_eq!(schema["properties"]["id"]["type"], "integer", "{schema}");
+    assert_eq!(schema["properties"]["ID"]["type"], "string", "{schema}");
+    assert_eq!(schema["required"], json!(["id"]), "{schema}");
+
+    tools
+        .call(
+            "items_cased",
+            json!({ "id": 1, "ID": "a" }),
+            &HeaderMap::new(),
+        )
+        .await;
+
+    assert_eq!(taken(&recorded, "items_cased").1, "/shop/cased?id=1&ID=a");
 }
