@@ -223,8 +223,8 @@ pub(crate) struct Finished<V> {
 }
 
 impl<V> Finished<V> {
-    /// The end of a load that is no longer the key's: it changes nothing.
-    pub(crate) fn orphan() -> Self {
+    /// The end of a load whose key, or whose cache, is gone: it changes nothing.
+    pub(crate) fn gone() -> Self {
         Self {
             replaced: (None, None, None),
             retry_in: None,
@@ -383,8 +383,9 @@ impl<V> Entry<V> {
 
     /// When a warm value, or one that a `Changes` follows, is reloaded: at 9/10 of `fresh` after the last load ended,
     /// so that a load that ends within the last tenth leaves no reader waiting, or at the end of its wait when it
-    /// failed, and never sooner than [`WARM_FLOOR`] after it, a wait of zero included. A followed key with no value is
-    /// loaded `now` when no load of its entry ended yet, else at the end of its wait, never sooner than the floor.
+    /// failed, and never sooner than [`WARM_FLOOR`] after it, a wait of zero included. A followed value fresh for no
+    /// time is reloaded only while it is failing. A followed key with no value is loaded `now` when no load of its
+    /// entry ended yet, else at the end of its wait, never sooner than the floor.
     fn warm_due(&self, now: Instant) -> Option<Instant> {
         // A follower is a standing demand for the value: a key with none loads until it keeps one.
         let Some(kept) = self.kept.as_ref() else {
@@ -401,12 +402,17 @@ impl<V> Entry<V> {
         };
         let fresh = kept.policy.fresh_for();
 
-        // A `fresh` of zero is never warm: such a value has no time to be reloaded ahead in.
-        if !kept.policy.is_warm() && (fresh.is_zero() || !self.is_followed()) {
+        if !kept.policy.is_warm() && !self.is_followed() {
             return None;
         }
 
-        let wait = self.failed.unwrap_or(fresh - fresh / 10);
+        let wait = match self.failed {
+            Some(wait) => wait,
+            // A `fresh` of zero is never warm: such a value has no time to be reloaded ahead in. A followed one that is
+            // failing still retries, as a follower is a standing demand for a value that loads.
+            None if fresh.is_zero() => return None,
+            None => fresh - fresh / 10,
+        };
 
         // Never sooner than the floor after the last load: a tiny `fresh` would load back to back with no reader.
         // A century or more, or past the end of the clock: never due.
@@ -603,13 +609,14 @@ impl<K, V> Table<K, V> {
     }
 
     /// Removes the entry at `at`, for an invalidation: its value, its window and its warm reloads go to `dropped`. Its
-    /// running load becomes an orphan, which answers its readers and keeps nothing. A load asked for still runs: it is
-    /// the first load of the key's new entry, which keeps it. What follows its changes stays with the new entry, told
-    /// the state with no value, and a followed key with no value reloads. The key keeps its failure, when its last load
-    /// ended and its wait: they are the key's, not its value's, so that its reload waits the floor after its last load,
-    /// or its wait when it is failing. While the
-    /// orphan runs, the key's new entry keeps its worker, so that a load asked for after the invalidation starts once
-    /// the orphan ends. The state told before goes to `told`, to be dropped out of the lock.
+    /// running load becomes an orphan, which answers its readers and keeps nothing, but whose end and failure are the
+    /// key's. A load asked for still runs: it is the first load of the key's new entry, which keeps it. What follows
+    /// its changes stays with the new entry, told the state with no value, and a followed key with no value reloads.
+    /// The key keeps its failure, when its last load ended and its wait: they are the key's, not its value's, so that
+    /// its reload waits the floor after its last load, or its wait when it is failing. While the orphan runs, the key's
+    /// new entry keeps its worker, so that a load asked for after the invalidation starts once the orphan ends, and so
+    /// that the orphan finds the entry whose history it writes. The state told before goes to `told`, to be dropped
+    /// out of the lock.
     pub(crate) fn remove(
         &mut self,
         at: At,
@@ -850,18 +857,19 @@ impl<K, V> Table<K, V> {
         }
     }
 
-    /// Keeps what the load `load` of `key` gave, when it is still the entry's load: invalidated or evicted while it
-    /// ran, it keeps nothing. Then the table past its bound evicts, this key among the others, and the state of the
-    /// key, when it stays, is told to what follows its changes. `cold` is the policy of no value, asked after a load
-    /// that failed for a key with none.
+    /// Keeps what the load `load` of `key`, run by `worker`, gave, when it is still the entry's load: invalidated while
+    /// it ran, it is an orphan, which keeps nothing but writes the key's history. Then the table past its bound evicts,
+    /// this key among the others, and the state of the key, when it stays, is told to what follows its changes. `cold`
+    /// is the policy of no value, asked after each failed load.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the load's key, its id and what it gave, each read once by its one caller"
+        reason = "the load's key, its worker, its id and what it gave, each read once by its one caller"
     )]
     pub(crate) fn finish(
         &mut self,
         hash: u64,
         key: &Arc<K>,
+        worker: u64,
         load: u64,
         outcome: Outcome<V>,
         cold: Option<Policy>,
@@ -876,7 +884,7 @@ impl<K, V> Table<K, V> {
                 .is_some_and(|loading| loading.id == load)
         });
         let Some(at) = found else {
-            return Finished::orphan();
+            return self.orphaned(hash, key, worker, outcome, cold, now);
         };
         let entry = self.entries.get_mut(at);
 
@@ -943,6 +951,54 @@ impl<K, V> Table<K, V> {
 
         Finished {
             replaced: (replaced.0, replaced.1, entry.publish()),
+            retry_in,
+        }
+    }
+
+    /// The end of an orphan, the load of a value invalidated while it ran, found by its worker: the key's entry keeps
+    /// that worker until the orphan ends. It keeps nothing, but its end and its failure are the key's, as any load's:
+    /// the floor after the last load and the wait hold however often the key is invalidated, and a success ends the
+    /// wait. Its worker evicts at its next step, as the orphan's end leaves the entry evictable.
+    fn orphaned(
+        &mut self,
+        hash: u64,
+        key: &Arc<K>,
+        worker: u64,
+        outcome: Outcome<V>,
+        cold: Option<Policy>,
+        now: Instant,
+    ) -> Finished<V> {
+        let Some(at) = self
+            .own(hash, key, worker)
+            .filter(|&at| self.entries.get(at).orphan_runs)
+        else {
+            return Finished::gone();
+        };
+        let entry = self.entries.get_mut(at);
+
+        entry.tried = Some(now);
+
+        let failed = outcome.is_err();
+        let (kept, failure) = match outcome {
+            // The load's own value, given back to be dropped out of the lock.
+            Ok(kept) => {
+                entry.failed = None;
+                (Some(kept), entry.failure.take())
+            }
+            Err(error) => {
+                let cold =
+                    cold.expect("the worker asks the policy of no value after each failed load");
+
+                (None, Self::failed(entry, error, cold))
+            }
+        };
+        let retry_in = failed
+            .then(|| entry.due(now))
+            .flatten()
+            .map(|due| due.saturating_duration_since(now));
+
+        Finished {
+            replaced: (kept, failure, entry.publish()),
             retry_in,
         }
     }

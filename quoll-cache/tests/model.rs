@@ -342,7 +342,9 @@ impl Model {
             return after(tried, entry.failed.unwrap_or_default().max(FLOOR));
         };
         let fresh = kept.policy.fresh;
-        let warm = kept.policy.warm || (self.followed(entry) && !fresh.is_zero());
+        // Warm: a followed value fresh for no time is warm while it is failing alone.
+        let warm = kept.policy.warm
+            || (self.followed(entry) && (!fresh.is_zero() || entry.failed.is_some()));
 
         if !warm {
             return None;
@@ -867,18 +869,38 @@ impl Model {
             .get(&k)
             .is_some_and(|entry| entry.loading == Some(id));
 
+        let now = self.now;
+
         if !current {
-            // Row 18: an orphan answers its readers and keeps nothing. The key's worker is free again, and the entry
-            // one the capacity may evict.
-            if let Some(entry) = self.entries.get_mut(&k) {
-                entry.orphan_runs = false;
-                self.evict(None);
+            // Row 18: an orphan answers its readers and keeps nothing, but its end and its failure are the key's, as
+            // any load's. The key's worker is free again, and the entry one the capacity may evict.
+            let Some(entry) = self.entries.get_mut(&k) else {
+                return;
+            };
+            let told = match end {
+                End::Ok { .. } => {
+                    entry.failed = None;
+                    entry.wait_by = None;
+                    entry.failure.take().is_some()
+                }
+                End::Err | End::ErrBadDisplay | End::Panic => Self::fail(entry, k, got),
+            };
+
+            entry.orphan_runs = false;
+            entry.tried = Some(now);
+            self.evict(None);
+
+            if told && let Some(entry) = self.entries.get(&k) {
+                let (kept, failure) = (entry.kept, entry.failure);
+
+                for f in self.alive_followers(entry) {
+                    self.tell(f, kept, failure);
+                }
             }
 
             return;
         }
 
-        let now = self.now;
         let entry = self.entries.get_mut(&k).expect("found");
 
         entry.loading = None;
@@ -904,16 +926,7 @@ impl Model {
                 });
                 true
             }
-            // The policy of the value kept, else the policy of no value, whatever follows the key.
-            End::Err | End::ErrBadDisplay | End::Panic => {
-                let policy = entry
-                    .kept
-                    .map_or(POLICIES[COLD[k as usize]], |kept| kept.policy);
-
-                entry.failed = Some(policy.retry_after(entry.failed));
-                entry.wait_by = Some(policy);
-                entry.failure.replace(got).is_none()
-            }
+            End::Err | End::ErrBadDisplay | End::Panic => Self::fail(entry, k, got),
         };
 
         // Row 19: the capacity, at the end of each load. A key evicted tells its followers nothing more.
@@ -930,6 +943,18 @@ impl Model {
                 self.tell(f, kept, failure);
             }
         }
+    }
+
+    /// A failed load of `k`: the key is failing, its wait from the policy of the value kept, else from the policy of
+    /// no value, whatever follows the key. Whether it is the first failure of a row, which the followers are told.
+    fn fail(entry: &mut Entry, k: u8, got: Got) -> bool {
+        let policy = entry
+            .kept
+            .map_or(POLICIES[COLD[k as usize]], |kept| kept.policy);
+
+        entry.failed = Some(policy.retry_after(entry.failed));
+        entry.wait_by = Some(policy);
+        entry.failure.replace(got).is_none()
     }
 
     fn running(&self, k: u8) -> usize {

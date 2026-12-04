@@ -171,7 +171,7 @@ async fn an_expiry_that_panics_with_no_value_is_logged_at_warn() {
         logs.text().contains("WARN")
             && logs
                 .text()
-                .contains("the expiry of a key with no value panicked"),
+                .contains("the expiry of a key with no value panicked: the key retries as with no expire_after"),
         "{}",
         logs.text()
     );

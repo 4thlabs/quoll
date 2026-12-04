@@ -983,8 +983,9 @@ async fn the_wait_of_a_followed_key_stops_growing_at_ten_minutes_with_no_expire_
 }
 
 // A warm key that nobody follows fails its warm reloads. During its second one, a refresh is asked, the key is
-// invalidated, then followed: the refresh's load fails at 15 s, and the key's wait doubles from the 2 s it had, to 4 s.
-// Model: Wait, rows 6, 12 and 17.
+// invalidated, then followed: the orphan fails at 14 s and doubles the key's wait from the 2 s it had, to 4 s, then the
+// refresh's load fails at 15 s, and doubles it to 8 s.
+// Model: Wait, rows 6, 12, 17 and 18.
 #[tokio::test(start_paused = true)]
 async fn the_wait_of_a_key_carries_on_across_an_invalidation_whatever_follows_it() {
     let source = Source::new();
@@ -1009,7 +1010,7 @@ async fn the_wait_of_a_key_carries_on_across_an_invalidation_whatever_follows_it
     timeout(60 * SECOND, source.started(5))
         .await
         .expect("retried within a minute");
-    assert_eq!(start.elapsed(), 19 * SECOND, "4 s after 15 s, not 2 s");
+    assert_eq!(start.elapsed(), 23 * SECOND, "8 s after 15 s, not 2 s");
     assert_eq!(next(&mut tab).await, "failed");
 }
 
@@ -1052,6 +1053,116 @@ async fn a_followed_key_invalidated_every_ten_milliseconds_reloads_at_most_ten_t
     assert!(
         gaps.iter().all(|&gap| gap >= Duration::from_millis(100)),
         "{gaps:?}"
+    );
+}
+
+/// Invalidates the cache every 10 ms until `until`, so that each load it starts, of 50 ms, becomes an orphan.
+async fn invalidated_until(value: &Cache<u32>, until: Instant) {
+    while Instant::now() < until {
+        value.invalidate();
+        yield_now().await;
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The gaps between the starts of the loads of `source`.
+fn gaps(source: &AtOnce) -> Vec<Duration> {
+    let starts = source.starts.lock().unwrap();
+
+    starts.windows(2).map(|pair| pair[1] - pair[0]).collect()
+}
+
+// A followed key invalidated every 10 ms with a load of 50 ms: each load is an orphan, whose end is the key's last
+// load, and the next starts 100 ms or more after it, not back to back.
+// Model: Reload time, rows 12 and 18.
+#[tokio::test(start_paused = true)]
+async fn a_followed_key_invalidated_during_each_load_waits_the_floor_after_its_orphan() {
+    let source = Arc::new(AtOnce::default());
+    let value: Cache<u32> =
+        Cache::builder()
+            .source(&source)
+            .build(|source: Arc<AtOnce>, _| async move {
+                source.starts.lock().unwrap().push(Instant::now());
+                sleep(Duration::from_millis(50)).await;
+                Ok::<_, Down>(1)
+            });
+    let mut tab = value.changes();
+
+    assert!(matches!(
+        timeout(30 * SECOND, tab.next()).await,
+        Ok(Some(Ok(1)))
+    ));
+
+    invalidated_until(&value, Instant::now() + SECOND).await;
+
+    let gaps = gaps(&source);
+
+    assert!(gaps.len() >= 5, "it still reloads: {gaps:?}");
+    assert!(
+        gaps.iter().all(|&gap| gap >= Duration::from_millis(150)),
+        "50 ms of load, then 100 ms: {gaps:?}"
+    );
+}
+
+// A followed key that keeps failing, invalidated every 10 ms with a load of 50 ms: each failure of an orphan is the
+// key's, and the wait doubles as without the invalidations.
+// Model: Wait, rows 12, 17 and 18.
+#[tokio::test(start_paused = true)]
+async fn the_failures_of_the_orphans_of_a_followed_key_double_its_wait() {
+    let source = Arc::new(AtOnce::default());
+    let value: Cache<u32> =
+        Cache::builder()
+            .source(&source)
+            .build(|source: Arc<AtOnce>, _| async move {
+                source.starts.lock().unwrap().push(Instant::now());
+                sleep(Duration::from_millis(50)).await;
+                Err::<u32, _>(Down { garbled: false })
+            });
+    let mut tab = value.changes();
+
+    assert!(matches!(
+        timeout(30 * SECOND, tab.next()).await,
+        Ok(Some(Err(_)))
+    ));
+
+    invalidated_until(&value, Instant::now() + 20 * SECOND).await;
+
+    let gaps = gaps(&source);
+    let millis: Vec<u128> = gaps.iter().map(Duration::as_millis).collect();
+
+    // 2 s, 4 s, then 8 s of wait, each after a load of 50 ms.
+    assert_eq!(millis, [2050, 4050, 8050], "{gaps:?}");
+}
+
+// A followed value kept for no time is never reloaded ahead, but its failed reload is retried at the end of its
+// wait, as any followed key that is failing.
+// Model: Warm, Reload time, row 16.
+#[tokio::test(start_paused = true)]
+async fn a_followed_value_kept_for_no_time_is_retried_after_a_failure() {
+    let source = Source::new();
+    let value = cached(LONG, &source);
+
+    source.zero.store(true, SeqCst);
+
+    let mut tab = value.changes();
+
+    assert_eq!(next(&mut tab).await, "ok(1)");
+    assert_eq!(next(&mut tab).await, "nothing");
+    assert_eq!(source.loads(), 1, "no time to reload ahead in");
+
+    source.fail.store(true, SeqCst);
+    assert!(value.refresh().await.is_err());
+    assert_eq!(next(&mut tab).await, "failed");
+
+    let failed = Instant::now();
+
+    source.fail.store(false, SeqCst);
+    source.version.store(2, SeqCst);
+    assert_eq!(next(&mut tab).await, "ok(2)");
+    assert_eq!(
+        failed.elapsed(),
+        3 * SECOND,
+        "2 s of wait, then 1 s of load"
     );
 }
 
