@@ -1,26 +1,30 @@
-//! The tools of an OpenAPI document of quoll's: one per operation, with where each argument goes in its request, and
-//! the security schemes whose credentials a call passes on.
+//! The tools of a contract: one per route, read from the `&'static Api` its OpenAPI document was built from, with
+//! where each argument goes in the route's request and the schemes whose credentials a call passes on. The document
+//! gives what the model reads: each tool's description and the schemas of its arguments.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use http::{HeaderName, HeaderValue, Method};
+use http::{HeaderName, Method};
 use serde_json::{Map, Value, json};
 
 use super::Limits;
 use super::error::{Error, unknown_names};
 use crate::__private::join::Join;
+use crate::__private::openapi::{
+    Api, Body as RouteBody, Group, Param, Place as RoutePlace, Reply, Route,
+};
+use crate::openapi::{Document, SecurityScheme};
 
-/// The longest key of a tool's argument: the Messages API refuses a property key of more characters.
-const KEY_LENGTH: usize = 64;
+/// The longest name of a tool and key of an argument: OpenAI's Chat Completions refuses a longer name, and the
+/// Messages API a longer property key.
+const NAME_LENGTH: usize = 64;
 
-/// What the document says, read once.
+/// What the contract says, read once.
 #[derive(Debug)]
 pub(super) struct Catalog {
-    /// Every operation, in the order of the document's paths and methods, the routes of bytes included.
+    /// Every route, in the order of the document's paths and methods, the routes of bytes included.
     pub(super) tools: Vec<Arc<Tool>>,
-    /// The security schemes, by name.
-    pub(super) schemes: BTreeMap<String, Scheme>,
     /// The document's `info`.
     #[cfg_attr(
         not(feature = "mcp"),
@@ -41,7 +45,7 @@ pub(super) struct Info {
     pub(super) description: Option<String>,
 }
 
-/// A security scheme, as `components/securitySchemes` describes it.
+/// A security scheme, as it describes itself: where a request carries its credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Scheme {
     /// `Authorization`, of the HTTP auth-scheme of this name: `bearer`, `basic` or an app's own.
@@ -56,26 +60,27 @@ pub(super) enum Scheme {
     OpenId(String),
 }
 
-/// One tool: an operation of the document.
+/// One tool: a route of the contract.
 #[derive(Debug)]
 pub(super) struct Tool {
-    /// The operation id.
+    /// The tool's name: the operation id, in the grammar of a tool's name.
     pub(super) name: String,
-    /// The group, the operation's first tag.
-    pub(super) group: Option<String>,
+    /// The route, as the macro describes it.
+    pub(super) route: &'static Route,
+    /// The api of the route, whose prefix and fixed headers its request carries.
+    pub(super) api: &'static Api,
+    /// The route's group.
+    pub(super) group: &'static str,
     pub(super) description: String,
     pub(super) method: Method,
-    /// The path, its parameters in braces: `/api/notes/{id}`.
-    pub(super) path: String,
     pub(super) arguments: Vec<Argument>,
-    /// The headers the client of the contract always sends, with their value.
-    pub(super) fixed: Vec<(HeaderName, HeaderValue)>,
     pub(super) body: Option<Body>,
     pub(super) stream: Option<Stream>,
     /// Why the route is never a tool: it reads or writes bytes.
     pub(super) binary: Option<&'static str>,
-    /// The route's security requirements, each the schemes it takes together with their scopes: an empty one when
-    /// its credential is optional, and none when it takes no credential.
+    /// The schemes the route takes, any of them, by name, in the order of its `#[auth(...)]`.
+    pub(super) schemes: Vec<(String, Scheme)>,
+    /// The scopes the route needs, on each of its schemes.
     #[cfg_attr(
         not(feature = "mcp"),
         expect(
@@ -83,8 +88,14 @@ pub(super) struct Tool {
             reason = "the MCP endpoint reads it for its 401 and its metadata"
         )
     )]
-    pub(super) security: Vec<Vec<(String, Vec<String>)>>,
-    /// The schema of each argument, by its name, and of the body, before the window of a stream.
+    pub(super) scopes: Vec<String>,
+    /// Whether a request with no credential passes the route's authentication.
+    #[cfg_attr(
+        not(feature = "mcp"),
+        expect(dead_code, reason = "the MCP endpoint reads it for its 401")
+    )]
+    pub(super) public: bool,
+    /// The schema of each argument, by its key, and of the body, before the window of a stream.
     properties: Map<String, Value>,
     required: Vec<String>,
     /// The schemas the properties refer to, by name.
@@ -94,7 +105,7 @@ pub(super) struct Tool {
 /// An argument of a tool: a parameter of its route.
 #[derive(Debug)]
 pub(super) struct Argument {
-    /// Its name in the tool's input.
+    /// Its key in the tool's input.
     pub(super) key: String,
     /// Its name in the request.
     pub(super) wire: String,
@@ -105,27 +116,39 @@ pub(super) struct Argument {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Place {
     Path,
-    /// A query parameter: an array as one pair per item.
+    /// A key of the query, with the route's other keys.
     Query,
-    /// A query parameter whose array is one pair, its items joined as this says.
+    /// A key of the query whose list is joined into its one value.
     Joined(Join),
-    /// A query struct that is not a plain object: one pair per field of its object.
-    Fields,
+    /// A field of the route's query struct, which is the whole query.
+    Field,
+    /// The route's query struct, whole, when its schema is not a plain object.
+    Struct,
     Header,
 }
 
 impl Place {
-    /// The suffix of an argument's name when its own is taken.
+    /// The suffix of an argument's key when its own is taken.
     fn suffix(self) -> &'static str {
         match self {
             Self::Path => "__path",
-            Self::Query | Self::Joined(_) | Self::Fields => "__query",
+            Self::Query | Self::Joined(_) | Self::Field | Self::Struct => "__query",
             Self::Header => "__header",
+        }
+    }
+
+    /// The rank of the place among the arguments: a path parameter keeps its key first, then the query, then the
+    /// headers.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Path => 0,
+            Self::Header => 2,
+            _ => 1,
         }
     }
 }
 
-/// The media type of a tool's body.
+/// The body of a tool's route, which the writer writes from its argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Body {
     Json,
@@ -147,51 +170,55 @@ const COMPONENTS: &str = "#/components/schemas/";
 const DEFS: &str = "#/$defs/";
 
 impl Catalog {
-    /// The tools of `document`, an OpenAPI document as `Api::openapi()` writes it.
-    pub(super) fn read(document: &Value) -> Self {
-        let schemas = document["components"]["schemas"]
+    /// The tools of `document`, `Api::openapi()`.
+    pub(super) fn read(document: &Document) -> Self {
+        let json = document.value();
+        let schemas = json["components"]["schemas"]
             .as_object()
             .cloned()
             .unwrap_or_default();
-        let tools = document["paths"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .flat_map(|(path, item)| {
-                item.as_object()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|(method, operation)| {
-                        let method =
-                            Method::from_bytes(method.to_ascii_uppercase().as_bytes()).ok()?;
+        let mut names = BTreeSet::new();
+        let mut tools = Vec::new();
 
-                        Some(Arc::new(Tool::read(path, method, operation, &schemas)))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let schemes = document["components"]["securitySchemes"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(name, scheme)| Some((name.clone(), Scheme::read(scheme)?)))
-            .collect();
-        let text = |key: &str| document["info"][key].as_str().map(str::to_owned);
+        for (path, item) in json["paths"].as_object().into_iter().flatten() {
+            for operation in item
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(_, operation)| operation)
+            {
+                let id = operation["operationId"].as_str().unwrap_or_default();
+                let Some((group, route)) = document.route(id) else {
+                    continue;
+                };
+                let tool = Tool::read(document.api(), group, route, path, operation, &schemas);
+                let name = free_name(
+                    id,
+                    &[],
+                    |count| match count {
+                        0 => String::new(),
+                        count => format!("_{}", count + 1),
+                    },
+                    &names,
+                );
+
+                names.insert(name.clone());
+                tools.push(Arc::new(Tool { name, ..tool }));
+            }
+        }
+
+        let text = |key: &str| json["info"][key].as_str().map(str::to_owned);
         let info = Info {
             title: text("title").unwrap_or_default(),
             version: text("version").unwrap_or_default(),
             description: text("description"),
         };
 
-        Self {
-            tools,
-            schemes,
-            info,
-        }
+        Self { tools, info }
     }
 
-    /// The indices of the tools `names` names, each an operation id or a group: a route of bytes named by its id is
-    /// an error when `for_only` is set, as it is never a tool.
+    /// The indices of the tools `names` names, each a tool's name, an operation id or a group: a route of bytes named
+    /// by its id is an error when `for_only` is set, as it is never a tool.
     pub(super) fn find(
         &self,
         names: impl IntoIterator<Item = impl AsRef<str>>,
@@ -206,7 +233,7 @@ impl Catalog {
             let mut named = false;
 
             for (index, tool) in self.tools.iter().enumerate() {
-                if tool.name == name {
+                if tool.name == name || tool.route.info.id == name {
                     named = true;
 
                     match tool.binary {
@@ -215,7 +242,7 @@ impl Catalog {
                             found.insert(index);
                         }
                     }
-                } else if tool.group.as_deref() == Some(name) {
+                } else if tool.group == name {
                     named = true;
                     found.insert(index);
                 }
@@ -233,8 +260,7 @@ impl Catalog {
         let known: BTreeSet<&str> = self
             .tools
             .iter()
-            .flat_map(|tool| [Some(tool.name.as_str()), tool.group.as_deref()])
-            .flatten()
+            .flat_map(|tool| [tool.name.as_str(), tool.group])
             .collect();
 
         Err(unknown_names(&unknown, &binary, &known))
@@ -242,8 +268,9 @@ impl Catalog {
 }
 
 impl Scheme {
-    /// The scheme `scheme` describes, when it is one a request carries in a header, a cookie or the query.
-    fn read(scheme: &Value) -> Option<Self> {
+    /// The scheme `scheme` describes, as the document writes it: none for a scheme it does not know.
+    fn of(scheme: &SecurityScheme) -> Option<Self> {
+        let scheme = serde_json::to_value(scheme).ok()?;
         let name = || scheme["name"].as_str().map(str::to_owned);
 
         match (scheme["type"].as_str()?, scheme["in"].as_str()) {
@@ -260,13 +287,17 @@ impl Scheme {
 }
 
 impl Tool {
-    /// The tool of the operation `operation`, of `method` on `path`, whose references point into `schemas`.
-    fn read(path: &str, method: Method, operation: &Value, schemas: &Map<String, Value>) -> Self {
-        let name = operation["operationId"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let group = operation["tags"][0].as_str().map(str::to_owned);
+    /// The tool of `route`, of `group` in `api`, which the document writes at `path` as `operation`, whose references
+    /// point into `schemas`. Its name is its operation id, which [`Catalog::read`] rewrites.
+    fn read(
+        api: &'static Api,
+        group: &'static Group,
+        route: &'static Route,
+        path: &str,
+        operation: &Value,
+        schemas: &Map<String, Value>,
+    ) -> Self {
+        let method = route.info.method.method();
         let text: Vec<&str> = ["summary", "description"]
             .iter()
             .filter_map(|key| operation[key].as_str())
@@ -275,32 +306,59 @@ impl Tool {
             true => format!("{method} {path}"),
             false => text.join("\n\n"),
         };
-        let (body, body_schema, takes_bytes) = read_body(&operation["requestBody"]);
-        let (stream, gives_bytes) = read_result(&operation["responses"]);
-        let binary = match (takes_bytes, gives_bytes) {
-            (true, _) => Some("takes bytes, which is never a tool"),
-            (_, true) => Some("returns bytes, which is never a tool"),
+        let (body, body_schema) = match &route.body {
+            Some(RouteBody::Json(_)) => (
+                Some(Body::Json),
+                Some(body_schema(route, operation, "application/json")),
+            ),
+            Some(RouteBody::Form(_)) => (
+                Some(Body::Form),
+                Some(body_schema(
+                    route,
+                    operation,
+                    "application/x-www-form-urlencoded",
+                )),
+            ),
+            Some(RouteBody::Text) => (Some(Body::Text), Some(json!({ "type": "string" }))),
+            Some(RouteBody::Bytes) | None => (None, None),
+        };
+        let stream = match route.reply {
+            Reply::Events(_) => Some(Stream::Events),
+            Reply::JsonLines(_) => Some(Stream::JsonLines),
             _ => None,
         };
-        let security = operation["security"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(read_requirement)
+        let binary = match (&route.body, &route.reply) {
+            (Some(RouteBody::Bytes), _) => Some("takes bytes, which is never a tool"),
+            (_, Reply::Bytes | Reply::ByteStream) => Some("returns bytes, which is never a tool"),
+            _ => None,
+        };
+        let schemes = route
+            .auth
+            .iter()
+            .flat_map(|auth| auth.schemes)
+            .filter_map(|scheme| Some((scheme.name.to_owned(), Scheme::of(&(scheme.openapi)())?)))
+            .collect();
+        let scopes = route
+            .auth
+            .iter()
+            .flat_map(|auth| auth.scopes)
+            .map(|&scope| scope.to_owned())
             .collect();
 
         let mut tool = Self {
-            name,
-            group,
+            name: route.info.id.to_owned(),
+            route,
+            api,
+            group: group.name,
             description,
             method,
-            path: path.to_owned(),
             arguments: Vec::new(),
-            fixed: Vec::new(),
             body,
             stream,
             binary,
-            security,
+            schemes,
+            scopes,
+            public: route.auth.as_ref().is_none_or(|auth| auth.optional),
             properties: Map::new(),
             required: Vec::new(),
             defs: Map::new(),
@@ -326,9 +384,10 @@ impl Tool {
         tool
     }
 
-    /// Reads the parameters of the operation, the path's first, then the query's and the headers', so that a path
-    /// parameter keeps its name when a query struct's field shares it.
-    fn read_parameters(&mut self, parameters: &[Value]) {
+    /// Reads the route's parameters, with the schema of each from `described`, the document's parameters of the
+    /// operation: the path's first, then the query's and the headers', so that a path parameter keeps its key when a
+    /// query struct's field shares it.
+    fn read_parameters(&mut self, described: &[Value]) {
         let mut taken: BTreeSet<String> = BTreeSet::new();
 
         if self.body.is_some() {
@@ -339,48 +398,17 @@ impl Tool {
             taken.extend(["max_items".to_owned(), "max_seconds".to_owned()]);
         }
 
-        let mut read: Vec<(Place, &Value)> = Vec::new();
+        let mut read: Vec<(Place, String, Value)> = self
+            .route
+            .params
+            .iter()
+            .flat_map(|param| parameters(param, described))
+            .collect();
 
-        for parameter in parameters {
-            let schema = &parameter["schema"];
+        read.sort_by_key(|(place, _, _)| place.rank());
 
-            let place = match parameter["in"].as_str() {
-                Some("path") => Place::Path,
-                Some("header") => {
-                    if let Some(fixed) = fixed_header(parameter) {
-                        self.fixed.push(fixed);
-                        continue;
-                    }
-
-                    Place::Header
-                }
-                Some("query") => {
-                    match (parameter["style"].as_str(), parameter["explode"].as_bool()) {
-                        (Some("form"), Some(false)) => Place::Joined(Join::Comma),
-                        (Some("spaceDelimited"), _) => Place::Joined(Join::Space),
-                        (Some("pipeDelimited"), _) => Place::Joined(Join::Pipe),
-                        (Some("form"), _) if schema.get("type") != Some(&json!("array")) => {
-                            Place::Fields
-                        }
-                        _ => Place::Query,
-                    }
-                }
-                _ => continue,
-            };
-
-            read.push((place, parameter));
-        }
-
-        read.sort_by_key(|(place, _)| match place {
-            Place::Path => 0,
-            Place::Header => 2,
-            _ => 1,
-        });
-
-        for (place, parameter) in read {
-            let wire = parameter["name"].as_str().unwrap_or_default().to_owned();
-            let key = free_key(&wire, place.suffix(), &taken);
-
+        for (place, wire, parameter) in read {
+            let key = free_name(&wire, &['.'], |count| place.suffix().repeat(count), &taken);
             let mut schema = parameter["schema"].clone();
 
             if let (Some(description), Some(object)) =
@@ -461,100 +489,93 @@ impl Limits {
     }
 }
 
-/// The key of the argument whose parameter is named `wire`: its characters out of the keys of a tool's schema,
-/// `[A-Za-z0-9_.-]`, written `_`, 64 at most, then `suffix` as often as the key is `taken` already. `filter[name]` is
-/// `filter_name_`; the request still names the parameter as the route does.
-fn free_key(wire: &str, suffix: &str, taken: &BTreeSet<String>) -> String {
+/// `wire` in the grammar of a tool's name, `[A-Za-z0-9_-]`, with the characters of `extra`: each other character
+/// written `_`, 64 at most, then `suffix(count)` for the `count`th time the result is `taken` already. The key of an
+/// argument takes `.` too, as the Messages API's keys do: `filter[name]` is `filter_name_`, and the request still names
+/// the parameter as the route does.
+fn free_name(
+    wire: &str,
+    extra: &[char],
+    suffix: impl Fn(usize) -> String,
+    taken: &BTreeSet<String>,
+) -> String {
     let base: String = wire
         .chars()
         .map(|char| match char {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '.' | '-' => char,
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '-' => char,
+            char if extra.contains(&char) => char,
             _ => '_',
         })
         .collect();
 
     (0..)
         .map(|count| {
-            let suffixes = suffix.repeat(count);
-            let kept = KEY_LENGTH.saturating_sub(suffixes.len()).min(base.len());
+            let suffix = suffix(count);
+            let kept = NAME_LENGTH.saturating_sub(suffix.len()).min(base.len());
 
-            format!("{}{suffixes}", &base[..kept])
+            format!("{}{suffix}", &base[..kept])
         })
-        .find(|key| !taken.contains(key))
-        .expect("a key with more suffixes than any taken key")
+        .find(|name| !taken.contains(name))
+        .expect("a name with more suffixes than any taken name")
 }
 
-/// A fixed header of the contract, which the document describes as a header parameter that holds one value.
-fn fixed_header(parameter: &Value) -> Option<(HeaderName, HeaderValue)> {
-    let value = parameter["schema"]["const"].as_str()?;
-    let name = parameter["name"].as_str()?;
-
-    Some((name.parse().ok()?, value.parse().ok()?))
-}
-
-/// The body of `body`, a `requestBody`: its media type, its schema, and whether it is bytes.
-fn read_body(body: &Value) -> (Option<Body>, Option<Value>, bool) {
-    let Some(content) = body["content"].as_object() else {
-        return (None, None, false);
+/// The arguments of `param`, with where each goes, its name in the request and the document's parameter that
+/// describes it, among `described`: one, or one per field of a query struct the document unfolds.
+fn parameters(param: &Param, described: &[Value]) -> Vec<(Place, String, Value)> {
+    let of = |place: &str, name: &str| {
+        described
+            .iter()
+            .find(|parameter| {
+                parameter["in"] == place
+                    && parameter["name"]
+                        .as_str()
+                        .is_some_and(|described| described.eq_ignore_ascii_case(name))
+            })
+            .cloned()
+            .unwrap_or_default()
     };
+    let one = |place: Place, in_: &str| vec![(place, param.name.to_owned(), of(in_, param.name))];
 
-    for (media, read) in [
-        ("application/json", Body::Json),
-        ("application/x-www-form-urlencoded", Body::Form),
-        ("text/plain", Body::Text),
-    ] {
-        if let Some(described) = content.get(media) {
-            return (Some(read), Some(described["schema"].clone()), false);
+    match param.place {
+        RoutePlace::Path => one(Place::Path, "path"),
+        RoutePlace::Query { .. } => one(Place::Query, "query"),
+        RoutePlace::Joined(join) => one(Place::Joined(join), "query"),
+        RoutePlace::Header { .. } => one(Place::Header, "header"),
+        // The query struct is the whole query: the document's query parameters are its fields, or itself, written as a
+        // form, when its schema is not a plain object.
+        RoutePlace::QueryStruct => {
+            let query = described
+                .iter()
+                .filter(|parameter| parameter["in"] == "query");
+            let whole = |parameter: &&Value| {
+                parameter["name"] == param.name && parameter["style"] == "form"
+            };
+
+            query
+                .map(|parameter| {
+                    let place = if whole(&parameter) {
+                        Place::Struct
+                    } else {
+                        Place::Field
+                    };
+                    let name = parameter["name"].as_str().unwrap_or_default().to_owned();
+
+                    (place, name, parameter.clone())
+                })
+                .collect()
         }
     }
-
-    (None, None, true)
 }
 
-/// The stream of `responses`, and whether its success is bytes.
-fn read_result(responses: &Value) -> (Option<Stream>, bool) {
-    let successes = responses
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter(|(status, _)| status.starts_with('2'))
-        .filter_map(|(_, response)| response["content"].as_object());
+/// The schema of `route`'s body of `media_type`, as `operation` describes it, without the fixed fields of the route:
+/// the writer adds them, as the client does, and the model never writes them.
+fn body_schema(route: &Route, operation: &Value, media_type: &str) -> Value {
+    let schema = &operation["requestBody"]["content"][media_type]["schema"];
 
-    for content in successes {
-        if content.contains_key("*/*") {
-            return (None, true);
-        }
-
-        if content.contains_key("text/event-stream") {
-            return (Some(Stream::Events), false);
-        }
-
-        if content.contains_key("application/jsonl") {
-            return (Some(Stream::JsonLines), false);
-        }
+    match (route.info.fields.is_empty(), &schema["allOf"]) {
+        (false, Value::Array(parts)) => parts.first().cloned().unwrap_or_default(),
+        _ => schema.clone(),
     }
-
-    (None, false)
-}
-
-/// A security requirement: each scheme it names, with its scopes.
-fn read_requirement(requirement: &Value) -> Vec<(String, Vec<String>)> {
-    requirement
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(name, scopes)| {
-            let scopes = scopes
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-
-            (name.clone(), scopes)
-        })
-        .collect()
 }
 
 /// The schemas of `schemas` that `node` refers to, and those they refer to in turn, by name.
@@ -613,125 +634,65 @@ fn to_defs(node: &mut Value) {
 mod tests {
     use super::*;
 
-    fn tool(operation: Value) -> Tool {
-        Tool::read("/api/notes/{id}", Method::GET, &operation, &Map::new())
+    fn key(wire: &str, place: Place, taken: &[&str]) -> String {
+        let taken = taken.iter().map(|&key| key.to_owned()).collect();
+
+        free_name(wire, &['.'], |count| place.suffix().repeat(count), &taken)
     }
 
-    fn keys(tool: &Tool) -> Vec<(&str, &str, Place)> {
-        tool.arguments
-            .iter()
-            .map(|argument| {
-                (
-                    argument.key.as_str(),
-                    argument.wire.as_str(),
-                    argument.place,
-                )
-            })
-            .collect()
-    }
+    fn name(id: &str, taken: &[&str]) -> String {
+        let taken = taken.iter().map(|&name| name.to_owned()).collect();
 
-    #[test]
-    fn a_taken_name_gets_its_place_as_a_suffix() {
-        let tool = tool(json!({
-            "operationId": "notes_get",
-            "parameters": [
-                { "name": "id", "in": "query", "schema": { "type": "string" } },
-                { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } },
-                { "name": "body", "in": "header", "schema": { "type": "string" } },
-                { "name": "body", "in": "query", "schema": { "type": "string" } },
-            ],
-            "requestBody": { "content": { "application/json": { "schema": { "type": "object" } } } },
-        }));
-
-        assert_eq!(
-            keys(&tool),
-            [
-                ("id", "id", Place::Path),
-                ("id__query", "id", Place::Query),
-                ("body__query", "body", Place::Query),
-                ("body__header", "body", Place::Header),
-            ]
-        );
-        assert_eq!(tool.required, ["id", "body"]);
+        free_name(
+            id,
+            &[],
+            |count| match count {
+                0 => String::new(),
+                count => format!("_{}", count + 1),
+            },
+            &taken,
+        )
     }
 
     #[test]
-    fn the_window_of_a_stream_keeps_its_names() {
-        let tool = tool(json!({
-            "operationId": "notes_events",
-            "parameters": [{ "name": "max_items", "in": "query", "schema": { "type": "integer" } }],
-            "responses": { "200": { "content": { "text/event-stream": {} } } },
-        }));
-
+    fn a_taken_key_gets_its_place_as_a_suffix() {
+        assert_eq!(key("id", Place::Path, &[]), "id");
+        assert_eq!(key("id", Place::Query, &["id"]), "id__query");
+        assert_eq!(key("body", Place::Header, &["body"]), "body__header");
         assert_eq!(
-            keys(&tool),
-            [("max_items__query", "max_items", Place::Query)]
+            key("id", Place::Field, &["id", "id__query"]),
+            "id__query__query"
         );
     }
 
     #[test]
     fn a_key_is_written_in_the_grammar_of_a_tools_schema() {
-        let tool = tool(json!({
-            "parameters": [
-                { "name": "filter[name]", "in": "query", "schema": {} },
-                { "name": "filter(name)", "in": "query", "schema": {} },
-                { "name": "x".repeat(70), "in": "query", "schema": {} },
-                { "name": "x".repeat(70), "in": "header", "schema": {} },
-            ],
-        }));
-        let long = "x".repeat(64);
-        let suffixed = format!("{}__header", "x".repeat(56));
+        let long = "x".repeat(70);
 
+        assert_eq!(key("filter[name]", Place::Query, &[]), "filter_name_");
         assert_eq!(
-            keys(&tool),
-            [
-                ("filter_name_", "filter[name]", Place::Query),
-                ("filter_name___query", "filter(name)", Place::Query),
-                (long.as_str(), "x".repeat(70).as_str(), Place::Query),
-                (suffixed.as_str(), "x".repeat(70).as_str(), Place::Header),
-            ]
+            key("filter(name)", Place::Query, &["filter_name_"]),
+            "filter_name___query"
+        );
+        assert_eq!(key("v1.2", Place::Query, &[]), "v1.2");
+        assert_eq!(key(&long, Place::Query, &[]), "x".repeat(64));
+        assert_eq!(
+            key(&long, Place::Header, &[&"x".repeat(64)]),
+            format!("{}__header", "x".repeat(56))
         );
     }
 
     #[test]
-    fn a_query_parameter_is_read_by_its_style() {
-        let tool = tool(json!({
-            "parameters": [
-                { "name": "tags", "in": "query", "style": "form", "explode": false, "schema": { "type": "array" } },
-                { "name": "ids", "in": "query", "style": "pipeDelimited", "explode": false, "schema": {} },
-                { "name": "filter", "in": "query", "style": "form", "explode": true, "schema": { "oneOf": [] } },
-                { "name": "pages", "in": "query", "schema": { "type": "array" } },
-            ],
-        }));
+    fn a_name_is_written_in_the_grammar_of_a_tools_name() {
+        let long = format!("notes_{}", "x".repeat(70));
 
-        let places: Vec<Place> = tool
-            .arguments
-            .iter()
-            .map(|argument| argument.place)
-            .collect();
-
-        assert_eq!(
-            places,
-            [
-                Place::Joined(Join::Comma),
-                Place::Joined(Join::Pipe),
-                Place::Fields,
-                Place::Query
-            ]
-        );
-    }
-
-    #[test]
-    fn a_fixed_header_is_sent_and_is_no_argument() {
-        let tool = tool(json!({
-            "parameters": [
-                { "name": "Accept", "in": "header", "schema": { "type": "string", "const": "application/vnd.x+json" } },
-            ],
-        }));
-
-        assert!(tool.arguments.is_empty());
-        assert_eq!(tool.fixed[0].0, "accept");
-        assert_eq!(tool.fixed[0].1, "application/vnd.x+json");
+        assert_eq!(name("notes_get", &[]), "notes_get");
+        assert_eq!(name("notes_créer", &[]), "notes_cr_er");
+        assert_eq!(name("v1.2_get", &[]), "v1_2_get");
+        assert_eq!(name("v1.2_get", &["v1_2_get"]), "v1_2_get_2");
+        assert_eq!(name("v1.2_get", &["v1_2_get", "v1_2_get_2"]), "v1_2_get_3");
+        assert_eq!(name(&long, &[]).len(), 64);
+        assert_eq!(name(&long, &[&long[..64]]), format!("{}_2", &long[..62]));
     }
 
     #[test]
@@ -741,51 +702,19 @@ mod tests {
             "Tag": { "type": "string", "description": "Not a #/components/schemas/ reference." },
             "Other": { "type": "string" },
         });
-        let operation = json!({
-            "requestBody": {
-                "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Note" } } },
-            },
-        });
-        let tool = Tool::read(
-            "/notes",
-            Method::POST,
-            &operation,
-            schemas.as_object().unwrap(),
-        );
+        let mut node = json!({ "body": { "$ref": "#/components/schemas/Note" } });
+        let mut defs = bundled(&node, schemas.as_object().unwrap());
 
+        to_defs(&mut node);
+        defs.values_mut().for_each(to_defs);
+
+        assert_eq!(node, json!({ "body": { "$ref": "#/$defs/Note" } }));
         assert_eq!(
-            tool.input_schema(Limits {
-                max_items: 100,
-                max_wait: std::time::Duration::from_secs(30),
-            }),
+            Value::Object(defs),
             json!({
-                "type": "object",
-                "properties": { "body": { "$ref": "#/$defs/Note" } },
-                "required": ["body"],
-                "$defs": {
-                    "Note": { "properties": { "tag": { "$ref": "#/$defs/Tag" } } },
-                    "Tag": { "type": "string", "description": "Not a #/components/schemas/ reference." },
-                },
+                "Note": { "properties": { "tag": { "$ref": "#/$defs/Tag" } } },
+                "Tag": { "type": "string", "description": "Not a #/components/schemas/ reference." },
             })
         );
-    }
-
-    #[test]
-    fn a_route_with_no_doc_is_described_by_its_method_and_path() {
-        assert_eq!(tool(json!({})).description, "GET /api/notes/{id}");
-        assert_eq!(
-            tool(json!({ "summary": "A note.", "description": "Its text." })).description,
-            "A note.\n\nIts text."
-        );
-    }
-
-    #[test]
-    fn a_route_of_bytes_says_why_it_is_no_tool() {
-        let takes =
-            tool(json!({ "requestBody": { "content": { "application/octet-stream": {} } } }));
-        let gives = tool(json!({ "responses": { "200": { "content": { "*/*": {} } } } }));
-
-        assert_eq!(takes.binary, Some("takes bytes, which is never a tool"));
-        assert_eq!(gives.binary, Some("returns bytes, which is never a tool"));
     }
 }

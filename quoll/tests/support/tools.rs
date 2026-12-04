@@ -32,6 +32,13 @@ pub struct Filter {
     pub tag: Option<String>,
 }
 
+/// A query struct that refuses a key it does not name, as a credential sent to a route that takes none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Strict {
+    pub a: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Account {
     pub user: String,
@@ -79,6 +86,8 @@ quoll::api! {
             => tagged(#[join(",")] tags: Vec<String>, ids: Vec<u32>) -> Seen;
         POST "/token"              => token(account: Form<Account>) -> String;
         PATCH "/tidy"              => tidy(order: Option<NewBook>) -> Seen;
+        GET  "/strict"             => strict(query strict: Strict) -> String;
+        GET  "/peek"               => peek(header("X-Api-Key") key: Option<String>) -> String;
         GET  "/articles?filter[name]={name}&page[size]={size}"
             => articles(name: Option<String>, size: Option<u32>) -> Seen;
     }
@@ -266,6 +275,14 @@ impl ArgumentsServer for App {
             body: Some(order.map_or_else(|| "none".to_owned(), |order| order.title)),
             ..Seen::default()
         }))
+    }
+
+    async fn strict(&self, strict: Strict) -> Result<Response<String>> {
+        Ok(Response::new(strict.a.unwrap_or_else(|| "none".to_owned())))
+    }
+
+    async fn peek(&self, key: Option<String>) -> Result<Response<String>> {
+        Ok(Response::new(key.unwrap_or_else(|| "none".to_owned())))
     }
 
     async fn articles(&self, name: Option<String>, size: Option<u32>) -> Result<Response<Seen>> {

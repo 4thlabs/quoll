@@ -25,8 +25,6 @@ pub mod headers;
 pub mod join;
 pub mod known;
 pub mod openapi;
-#[cfg(any(feature = "server", feature = "client"))]
-pub(crate) mod percent;
 pub(crate) mod refusing;
 pub(crate) mod text;
 

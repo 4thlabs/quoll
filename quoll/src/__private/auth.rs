@@ -250,7 +250,7 @@ fn same_origin(origin: &Uri, host: &Authority) -> bool {
 pub fn query(request: &Parts, key: &str) -> Result<Option<String>> {
     let mut found: Option<String> = None;
 
-    for pair in query_pairs(request, key) {
+    for pair in query_pairs(request.uri.query().unwrap_or_default(), key) {
         let value = pair.split_once('=').map_or("", |(_, value)| value);
 
         if found.is_some() {
@@ -272,10 +272,9 @@ pub fn query(request: &Parts, key: &str) -> Result<Option<String>> {
     }
 }
 
-/// The pairs of `request`'s query whose key, decoded as a form's, is `key`, as they are written: those [`query`] reads.
-pub(crate) fn query_pairs<'a>(request: &'a Parts, key: &'a str) -> impl Iterator<Item = &'a str> {
-    let query = request.uri.query().unwrap_or_default();
-
+/// The pairs of `query`, a request's, whose key, decoded as a form's, is `key`, as they are written: those [`query`]
+/// reads.
+pub(crate) fn query_pairs<'a>(query: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {
     query.split('&').filter(move |pair| {
         let name = pair.split_once('=').map_or(*pair, |(name, _)| name);
 

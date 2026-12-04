@@ -346,7 +346,7 @@ pub fn document(api: &'static Api) -> Document {
     let mut document = Value::Object(document);
     refs::rewrite(&mut document);
 
-    Document::new(document)
+    Document::new(document, api)
 }
 
 /// The schemes of `api`, each once by its name: the declared ones, in the order the contract writes them, then the

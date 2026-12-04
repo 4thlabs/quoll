@@ -135,12 +135,15 @@ naming it is the same error, with the reason.
 
 ## What a tool is
 
-- **Its name** is the route's operation id, `notes_get`.
+- **Its name** is the route's operation id, `notes_get`. An id with a character outside `A-Z`, `a-z`, `0-9`, `_` and
+  `-`, or longer than 64 characters, is written in that grammar, which OpenAI's Chat Completions takes, and a name
+  taken twice gets `_2`.
 - **Its description** is the route's `///` doc, as the OpenAPI document holds it: its first paragraph, then the rest.
   A route with no doc is described as `GET /api/notes/{id}`, which tells a model little. Write a doc on each route you
   expose.
 - **Its arguments** are one JSON object. The path, query and header parameters keep their names, and each field of a
-  query struct is an argument of its own. The body is the argument `body`.
+  query struct is an argument of its own. The body is the argument `body`. The fixed fields of a body,
+  `#[body("kind" = "a")]`, are no part of it: the call writes them, as the client does.
 - **A name the tool's schema cannot hold** is written in its grammar, as the Messages API takes a key: each character
   outside `A-Z`, `a-z`, `0-9`, `_`, `.` and `-` is `_`, and 64 characters at most. `filter[name]` is the argument
   `filter_name_`, and the request still sends `filter[name]`.
@@ -163,22 +166,34 @@ as the object it holds.
 
 The OpenAI formats write `"strict": false`, as the schemas of a contract do not follow strict mode's rules.
 
-`call(name, arguments, caller)` sends the route's request to the router and gives an `Output`:
+`call(name, arguments, caller)` sends the route's request to the router and gives an `Output`.
+
+The request is the one the contract's client sends for the same values: the client's own writer writes it from the
+arguments.
+
+- A `null` or a missing argument is a `None`. A query key or a header is left out, and a JSON body is `null`. The
+  route answers for it, as it answers the client: an `Option<T>` body takes it, and another type refuses it with its
+  400.
+- An integral number is the integer it stands for: `3.0` is written `3`, as JSON Schema counts it an integer.
+- What the client refuses to write is the model's mistake, with the client's reason. That is a path argument that is
+  missing, empty, `.` or `..`, a header with a line break or a blank at either end, a query value that nests an
+  object, or a joined value that holds its separator.
+
+The `Output` holds the answer:
 
 - `text()` is the answer's body, the route's JSON or its problem;
 - `is_error()` is whether the call failed, an error status included;
-- `status()` is the route's status, or `None` when the model erred and no route was called. That is an unknown tool,
-  arguments that are not an object, a missing path argument or body, a text or form body of `null`, a header
-  argument that is not a header's value, a window that is not a number, a body that is not a form's fields, or a
-  joined value that holds its separator. A JSON body of `null` goes to the route, which takes it as an `Option<T>`
-  does. Give the text back to the model either way: it says what to fix.
+- `status()` is the route's status, or `None` when the model erred and no route was called: an unknown tool,
+  arguments that are not an object, a window that is not a number, a text body that is not a string, or what the
+  client refuses to write. Give the text back to the model either way: it says what to fix.
 
 A tool that is not exposed answers word for word like one that does not exist, `Unknown tool: notes_remove`.
 
 `caller` holds the headers of the user the agent acts for. The route reads its credentials there, as it would from
 the user's own request:
 
-- the credentials of the document's schemes: `Authorization`, each header scheme's header and `Cookie`;
+- the credentials of the route's own schemes, each once: `Authorization`, a header scheme's header, and the whole
+  `Cookie` as the caller sent it. A route gets none of a scheme it does not take, and a public route none at all;
 - `Host`, `Origin` and `Sec-Fetch-Site`, so that a cookie route's origin check holds.
 
 No other header is passed on. A header argument of the route wins over the caller's header of its name. A query
@@ -279,8 +294,10 @@ transport at `path`:
 - **Stateless**: no session, so any instance of the server answers any message.
 - **In server-sent events**: a stream sends one progress notification per item it reads, when the client asks for
   progress.
-- **The route sees the MCP request**: its credentials, as above, and a clone of each of its extensions, the
-  `RequestId` included. The layers of the server run once, on the MCP request.
+- **The route sees the MCP request**: its credentials for the route's schemes, as above, the key of a query scheme
+  from the endpoint's URL included, and a clone of each of its extensions, the `RequestId` included. Its `Host` is the
+  MCP request's, or the authority of its URI over HTTP/2, which sends no `Host`. The layers of the server run once, on
+  the MCP request.
 - **The deadline holds**: a call that is not a stream is bounded by the server's `server::timeout`, and its 503 is an
   error of the tool. The head of a stream is bounded by it too, and its items by the window.
 - **Paths**: the paths axum matched for the MCP request are left out, so that a layer of the api sees the route's

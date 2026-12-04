@@ -38,7 +38,7 @@ pub(crate) use kind::{kind_of, passed_on_status};
 
 pub(crate) use redact::redacted;
 
-pub use crate::__private::content_type::{ANY, ANY_JSON_LINES, EVENT_STREAM, JSON, TEXT};
+use crate::__private::content_type::{EVENT_STREAM, JSON, TEXT};
 pub use http::HeaderName;
 
 /// The content types of JSON Lines the client reads: its own, the two names some APIs send it with, and JSON, which
@@ -309,10 +309,13 @@ impl<'a> Request<'a> {
         self
     }
 
-    /// Asks for an answer of `media_type`, as [`Writer::accept`] does.
+    /// Asks for an answer of `media_type`, the route's, as [`Writer::accept`] does: nothing for a route with no
+    /// result.
     #[must_use]
-    pub fn accept(mut self, media_type: &'static str) -> Self {
-        self.writer.accept(media_type);
+    pub fn accept(mut self, media_type: Option<&'static str>) -> Self {
+        if let Some(media_type) = media_type {
+            self.writer.accept(media_type);
+        }
         self
     }
 
@@ -1197,7 +1200,7 @@ mod tests {
             .and_then(body)
             .expect("a request")
             .fixed(API, &route)
-            .accept(JSON);
+            .accept(Some(JSON));
 
         written(request)
     }

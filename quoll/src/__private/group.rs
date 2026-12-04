@@ -10,6 +10,7 @@ use http::Method;
 
 use crate::__private::auth::{Declared, Place};
 use crate::__private::const_eq::same;
+pub use crate::__private::content_type::{ANY, ANY_JSON_LINES, EVENT_STREAM, JSON, TEXT};
 use crate::__private::fields::{Field, tell_apart};
 use crate::__private::headers::{Fixed, RouteHeaders, keeps_media_type};
 use crate::{Problem, Route};
@@ -72,6 +73,9 @@ pub struct RouteInfo {
     /// The fixed fields of its body, `#[body("name" = value)]`, which tell it apart from a route of its method and
     /// path.
     pub fields: &'static [Field],
+    /// What its call asks for in `Accept`, its result's media type, one of this module's: none for a route with no
+    /// result.
+    pub accept: Option<&'static str>,
 }
 
 /// The body of a route, as a fixed `Content-Type` sees it.
@@ -143,7 +147,7 @@ pub enum Verb {
 
 impl Verb {
     /// The method, as `http` has it.
-    const fn method(self) -> Method {
+    pub(crate) const fn method(self) -> Method {
         match self {
             Self::Get => Method::GET,
             Self::Post => Method::POST,
@@ -1047,6 +1051,7 @@ mod tests {
             body: BodyInfo::None,
             fixed: NO_HEADERS,
             fields: &[],
+            accept: None,
         },
         RouteInfo {
             id: "notes_home",
@@ -1065,6 +1070,7 @@ mod tests {
             body: BodyInfo::None,
             fixed: NO_HEADERS,
             fields: &[],
+            accept: None,
         },
     ];
 

@@ -1,23 +1,28 @@
 //! The routes of a contract as tools for LLM agents: [`Tools`], read from the OpenAPI document `Api::openapi()` gives,
 //! each call sent to the api's own router, in the same process.
 //!
-//! One tool per route of the document, which the server's own authentication and authorization guard as they guard
+//! One tool per route of the contract, which the server's own authentication and authorization guard as they guard
 //! the page:
 //!
 //! - **Its name** is the route's operation id, `notes_get`, and its description the route's `///`, or `GET
-//!   /api/notes/{id}` when it has none.
+//!   /api/notes/{id}` when it has none. An id's characters outside `[A-Za-z0-9_-]` are written `_`, 64 at most, as
+//!   OpenAI's Chat Completions takes a name, and a name taken twice gets `_2`.
 //! - **Its input** is one JSON object: each path, query and header parameter by its name, and `body` for the route's
-//!   body, each with the schema of the document, the schemas it refers to under `$defs`. A name's characters outside
-//!   `[A-Za-z0-9_.-]` are written `_`, 64 at most, as the Messages API takes a key: `filter[name]` is `filter_name_`.
-//!   A parameter whose name is taken, as `body` on a route with a body, or by another parameter, is named with its
-//!   place after two underscores: `id__query`.
+//!   body, each with the schema of the document, the schemas it refers to under `$defs`. A body's fixed fields,
+//!   `#[body("kind" = "a")]`, are no part of it: the call writes them. A name's characters outside `[A-Za-z0-9_.-]`
+//!   are written `_`, 64 at most, as the Messages API takes a key: `filter[name]` is `filter_name_`. A parameter whose
+//!   name is taken, as `body` on a route with a body, or by another parameter, is named with its place after two
+//!   underscores: `id__query`.
 //! - **Its hints**, over MCP, come from the method: `GET` and `HEAD` read only, `DELETE` destructive, and `GET`,
 //!   `HEAD`, `PUT` and `DELETE` idempotent. A `POST`, a `PUT` or a `PATCH` says nothing of what it destroys, which MCP
 //!   reads as destructive.
-//! - **A call** is the route's HTTP request, sent to the router with the caller's credentials: `Authorization`, the
-//!   header and the cookie of each scheme of the document, with `Host`, `Origin` and `Sec-Fetch-Site`, and over MCP
-//!   the key of a query scheme in the endpoint's URL. An answer of the route is the call's [`Output`], its body as
-//!   text, an error from 400 on. A call never fails: an unknown tool, or arguments the route cannot take, are an
+//! - **A call** is the route's HTTP request, written by the contract's own client from the arguments, as it writes
+//!   the same values: a `null` or a missing argument is a `None`, which the route answers for, and an integral number,
+//!   `3.0`, is the integer `3`. It is sent to the router with the caller's credentials of the route's own schemes,
+//!   each once: `Authorization`, a header scheme's header, the whole `Cookie`, and over MCP a query scheme's key from
+//!   the endpoint's URL; with `Host`, or the authority of an HTTP/2 request, `Origin` and `Sec-Fetch-Site`. An answer
+//!   of the route is the call's [`Output`], its body as text, an error from 400 on. A call never fails: an unknown
+//!   tool, arguments that are not an object, or a value the client refuses to write, as a path segment `..`, are an
 //!   [`Output`] too, which tells the model what it did wrong.
 //! - **A stream**, `Events<T>` or `JsonLines<T>`, gives the items sent within a window, `{"items": [...], "ended":
 //!   false}`, `ended` being whether the stream reached its end, as far as the call saw: a window its last item fills
@@ -97,6 +102,7 @@ mod call;
 mod catalog;
 mod definitions;
 mod error;
+mod json;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod output;
@@ -167,7 +173,7 @@ impl Tools {
     /// the MCP endpoint goes through those, and each tool call then goes to the route.
     pub fn new(document: Document, router: Router) -> Self {
         Self {
-            catalog: Arc::new(Catalog::read(document.value())),
+            catalog: Arc::new(Catalog::read(&document)),
             router,
             chosen: Chosen::default(),
             limits: Limits {
@@ -281,9 +287,9 @@ impl Tools {
     /// `arguments` is an object, `{"id": 3}`, or its JSON text, as OpenAI gives a call's `arguments`. The future it
     /// gives holds none of what it is given, and is `Send`.
     ///
-    /// The call never fails: a tool that is not exposed answers as one that does not exist, and arguments the route
-    /// cannot take answer with what the model must write, each an [`Output`] that [`is_error`](Output::is_error) and
-    /// with no [`status`](Output::status).
+    /// The call never fails: a tool that is not exposed answers as one that does not exist, and arguments the
+    /// contract's client would refuse to write answer with what the model must write, each an [`Output`] that
+    /// [`is_error`](Output::is_error) and with no [`status`](Output::status).
     ///
     /// `caller` gives headers alone: a query scheme's key is passed on over MCP only, from the endpoint's URL. The
     /// route's request carries no extension of a request of the app's, so no `RequestId` and no deadline: a call
@@ -298,7 +304,7 @@ impl Tools {
     ) -> impl Future<Output = Output> + Send + 'static {
         let tool = self.exposed_tool(name);
         let arguments = serde_json::to_value(arguments);
-        let caller = Caller::of_headers(&self.catalog, caller);
+        let caller = Caller::of_headers(caller);
         let router = self.router.clone();
         let limits = self.limits;
         let name = name.to_owned();

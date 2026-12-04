@@ -1381,6 +1381,7 @@ mod tests {
             leaves: &[],
         },
         fields: &[],
+        accept: None,
     };
 
     #[derive(Debug, PartialEq, serde::Deserialize)]

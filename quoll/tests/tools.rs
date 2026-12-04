@@ -74,7 +74,7 @@ fn all_exposes_every_route_but_the_routes_of_bytes() {
     assert!(names.contains(&"feeds_feed".to_owned()));
     assert!(!names.contains(&"covers_upload".to_owned()));
     assert!(!names.contains(&"covers_cover".to_owned()));
-    assert_eq!(names.len(), 26);
+    assert_eq!(names.len(), 28);
 }
 
 #[test]
@@ -106,7 +106,9 @@ fn without_and_read_only_narrow_what_is_exposed() {
             "arguments_articles",
             "arguments_headers",
             "arguments_note",
+            "arguments_peek",
             "arguments_shelf",
+            "arguments_strict",
             "arguments_tagged",
             "arguments_tidy",
             "books_add",
@@ -120,7 +122,9 @@ fn without_and_read_only_narrow_what_is_exposed() {
         [
             "arguments_articles",
             "arguments_headers",
+            "arguments_peek",
             "arguments_shelf",
+            "arguments_strict",
             "arguments_tagged",
             "books_get"
         ]
@@ -455,7 +459,7 @@ async fn a_joined_value_that_holds_its_separator_is_a_mistake_of_the_model() {
     assert_eq!(output.status(), None);
     assert_eq!(
         output.text(),
-        "the value `b,c` of the argument `tags` holds the separator `,`: the server would read it as two values"
+        "the value `b,c` of the query key `tags` of `arguments_tagged` holds the separator `,`: the server would read it as two values"
     );
 }
 
@@ -512,21 +516,48 @@ async fn a_mistake_of_the_model_reaches_no_route() {
         );
     }
 
-    let output = tools.call("books_get", json!({}), &caller).await;
+    // What the client refuses to write, as it refuses it: the path's segment is the model's mistake.
+    for (arguments, refusal) in [
+        (
+            json!({}),
+            "the path parameter `id` of `books_get` is `None`, which no segment of a path stands for",
+        ),
+        (
+            json!({ "id": ".." }),
+            "the path parameter `id` of `books_get` is `..`, which is not a segment of a path: it would call another route",
+        ),
+    ] {
+        let output = tools.call("books_get", arguments, &caller).await;
 
-    assert_eq!(output.status(), None);
-    assert_eq!(
-        output.text(),
-        "the argument `id` is missing: it is a parameter of the route's path"
+        assert_eq!(output.status(), None);
+        assert_eq!(output.text(), refusal);
+    }
+}
+
+#[tokio::test]
+async fn a_route_gets_the_credentials_of_its_own_schemes_alone() {
+    let tools = tools().all();
+    let mut caller = bearer("secret");
+
+    caller.insert("x-api-key", HeaderValue::from_static("secret"));
+    caller.insert(
+        COOKIE,
+        HeaderValue::from_static("theme=dark; session=secret"),
     );
 
-    let output = tools.call("books_add", json!({}), &caller).await;
+    // A public route reads no credential of the caller's, a header named as a scheme's included.
+    let peek = tools.call("arguments_peek", json!({}), &caller).await;
 
-    assert_eq!(output.status(), None);
-    assert_eq!(
-        output.text(),
-        "the argument `body` is missing: it is the route's body"
-    );
+    assert_eq!(peek.text(), r#""none""#);
+
+    // A route of a header scheme gets its header, and one of a cookie scheme the caller's whole `Cookie`.
+    let key = tools.call("schemes_key", json!({}), &caller).await;
+    let session = tools
+        .call("schemes_session", json!({ "body": "hi" }), &caller)
+        .await;
+
+    assert_eq!(key.text(), r#""ana""#);
+    assert_eq!(session.text(), r#""ana: hi""#);
 }
 
 #[tokio::test]
@@ -542,16 +573,16 @@ async fn a_json_body_of_null_is_the_routes_to_take() {
     assert_eq!(output.status(), Some(StatusCode::OK));
     assert_eq!(json_of(&output)["body"], "none");
 
-    // A body that is no `Option<T>` refuses it itself.
-    let output = tools
-        .call("books_add", json!({ "body": null }), &bearer("secret"))
-        .await;
+    // A body that is no `Option<T>` refuses it itself, missing as `null`.
+    for arguments in [json!({ "body": null }), json!({})] {
+        let output = tools.call("books_add", arguments, &bearer("secret")).await;
 
-    assert!(
-        output
-            .status()
-            .is_some_and(|status| status.is_client_error())
-    );
+        assert!(
+            output
+                .status()
+                .is_some_and(|status| status.is_client_error())
+        );
+    }
 
     // A text has no `null`: the model forgot its body.
     let output = tools
@@ -561,7 +592,7 @@ async fn a_json_body_of_null_is_the_routes_to_take() {
     assert_eq!(output.status(), None);
     assert_eq!(
         output.text(),
-        "the argument `body` is missing: it is the route's body"
+        "the argument `body` is the route's text: write it as a string"
     );
 }
 
