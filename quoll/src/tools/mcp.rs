@@ -50,14 +50,16 @@ impl Tools {
     /// other answers a 403 problem. With no call of it, the endpoint checks no `Origin`.
     ///
     /// An origin is written as [`server::cors`](crate::server::cors) reads it, `https://claude.ai` or
-    /// `http://localhost:5173`. An empty list refuses every browser. The list is the endpoint's own: a page of another
+    /// `http://localhost:5173`, and `https://*.example.com` stands for the subdomains of `example.com`, at any depth,
+    /// the domain itself not included. An empty list refuses every browser. The list is the endpoint's own: a page of another
     /// origin that calls the endpoint also needs it in `server::cors`, which answers the preflight of its JSON.
     ///
     /// `definitions()` and `call()` read no `Origin`.
     ///
     /// # Errors
     ///
-    /// [`InvalidOrigin`] for the first of `origins` that is not an origin, as `*`, `null` or `https://example.com/app`.
+    /// [`InvalidOrigin`] for the first of `origins` that is not an origin, as `*`, `null`, `https://example.com/app` or
+    /// `https://app-*.example.com`, or that is too wide, as `https://*.com`.
     pub fn allowed_origins(
         mut self,
         origins: impl IntoIterator<Item = impl AsRef<str>>,
