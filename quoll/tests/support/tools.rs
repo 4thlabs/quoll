@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use futures_util::stream;
+use http::StatusCode;
 use http::header::LOCATION;
 use quoll::server::RequestId;
 use quoll::{
@@ -77,6 +78,8 @@ quoll::api! {
         GET  "/tagged?tags={tags}&ids={ids}"
             => tagged(#[join(",")] tags: Vec<String>, ids: Vec<u32>) -> Seen;
         POST "/token"              => token(account: Form<Account>) -> String;
+        GET  "/articles?filter[name]={name}&page[size]={size}"
+            => articles(name: Option<String>, size: Option<u32>) -> Seen;
     }
 
     pub group Covers {
@@ -90,6 +93,8 @@ quoll::api! {
         GET "/held"                => held() -> Events<Book>;
         GET "/failing"             => failing() -> Events<Book>;
         GET "/cut"                 => cut() -> JsonLines<Book>;
+        #[auth(Bearer)]
+        GET "/private"             => private() -> Events<Book>;
     }
 
     pub group Schemes {
@@ -103,8 +108,11 @@ quoll::api! {
         GET  "/me"          => me() -> String;
         #[auth(Login, optional)]
         GET  "/maybe"       => maybe() -> String;
+        #[auth(Login | Session | Token)]
+        GET  "/either"      => either() -> String;
         GET  "/slow"        => slow() -> String;
         GET  "/request-id"  => request_id() -> String;
+        GET  "/upstream"    => upstream() -> String;
     }
 }
 
@@ -142,7 +150,12 @@ impl quoll::Scoped for User {
 impl Authenticate<Bearer> for App {
     type Caller = User;
 
+    /// `slow` is refused after 50 ms, as by a provider that takes its time.
     async fn authenticate(&self, token: String) -> Result<User> {
+        if token == "slow" {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
         known(&token)
     }
 }
@@ -247,6 +260,14 @@ impl ArgumentsServer for App {
         }))
     }
 
+    async fn articles(&self, name: Option<String>, size: Option<u32>) -> Result<Response<Seen>> {
+        Ok(Response::new(Seen {
+            body: name,
+            page: size,
+            ..Seen::default()
+        }))
+    }
+
     async fn token(&self, account: Form<Account>) -> Result<Response<String>> {
         match (account.user.as_str(), account.password.as_str()) {
             ("ana", "pw") => Ok(Response::new("secret".into())),
@@ -292,6 +313,10 @@ impl FeedsServer for App {
         Ok(Response::new(Events::try_new(stream::iter(books))))
     }
 
+    async fn private(&self, _user: &User) -> Result<Response<Events<Book>>> {
+        Ok(Response::new(Events::new(stream::iter([book(1)]))))
+    }
+
     async fn cut(&self) -> Result<Response<JsonLines<Book>>> {
         let books = [Ok(book(1)), Err(Error::internal("the store went away"))];
 
@@ -323,9 +348,17 @@ impl SchemesServer for App {
         )))
     }
 
+    async fn either(&self, user: &User) -> Result<Response<String>> {
+        Ok(Response::new(user.name.clone()))
+    }
+
     async fn slow(&self) -> Result<Response<String>> {
         tokio::time::sleep(Duration::from_secs(2)).await;
         Ok(Response::new("late".into()))
+    }
+
+    async fn upstream(&self) -> Result<Response<String>> {
+        Err(Error::new(StatusCode::BAD_GATEWAY, "the upstream is down"))
     }
 
     async fn request_id(&self) -> Result<Response<String>> {

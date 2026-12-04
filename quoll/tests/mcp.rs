@@ -9,6 +9,7 @@ mod support {
 }
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, WWW_AUTHENTICATE};
@@ -136,8 +137,17 @@ fn tools_call(name: &str, arguments: Value) -> Value {
 
 /// Posts `body` to the endpoint of `url` with `headers`, as a client of MCP writes it.
 async fn post(url: &str, body: &Value, headers: &[(HeaderName, &str)]) -> reqwest::Response {
+    post_at(&format!("{url}/mcp"), body, headers).await
+}
+
+/// Posts `body` to `endpoint`, the endpoint's URL with its query, with `headers`.
+async fn post_at(
+    endpoint: &str,
+    body: &Value,
+    headers: &[(HeaderName, &str)],
+) -> reqwest::Response {
     let mut request = reqwest::Client::new()
-        .post(format!("{url}/mcp"))
+        .post(endpoint)
         .header(ACCEPT, "application/json, text/event-stream")
         .header(CONTENT_TYPE, "application/json")
         .body(body.to_string());
@@ -177,7 +187,7 @@ async fn tools_list_gives_the_exposed_tools_with_their_hints() {
             .clone()
     };
 
-    assert_eq!(listed.as_array().unwrap().len(), 11);
+    assert_eq!(listed.as_array().unwrap().len(), 13);
     assert_eq!(
         tool("books_get")["annotations"],
         json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true })
@@ -186,9 +196,14 @@ async fn tools_list_gives_the_exposed_tools_with_their_hints() {
         tool("books_remove")["annotations"],
         json!({ "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true })
     );
+    // A write that is no `DELETE` says nothing of what it destroys, which MCP reads as destructive.
     assert_eq!(
         tool("books_add")["annotations"],
-        json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false })
+        json!({ "readOnlyHint": false, "idempotentHint": false })
+    );
+    assert_eq!(
+        tool("books_replace")["annotations"],
+        json!({ "readOnlyHint": false, "idempotentHint": true })
     );
     assert_eq!(
         tool("books_get")["description"],
@@ -362,6 +377,96 @@ async fn a_protected_call_with_no_credential_answers_401_with_its_challenge() {
 
         assert_eq!(response.status(), StatusCode::OK, "{body}");
     }
+}
+
+#[tokio::test]
+async fn a_credential_the_routes_scheme_reads_as_none_gets_the_401() {
+    let url = serve(tools().all()).await;
+    let call = tools_call("schemes_either", json!({}));
+
+    // `Basic` is no token of the openid scheme, and an empty cookie is none, as the route reads them.
+    for (name, value) in [
+        (http::header::AUTHORIZATION, "Basic YW5hOnB3"),
+        (COOKIE, "session="),
+    ] {
+        let response = post(&url, &call, &[(name.clone(), value)]).await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{name}: {value}"
+        );
+    }
+
+    // A query key read decoded, as the route reads it.
+    let response = post_at(&format!("{url}/mcp?%74oken=secret"), &call, &[]).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        answer(response).await["result"]["content"][0]["text"],
+        r#""ana""#
+    );
+}
+
+#[tokio::test]
+async fn only_a_request_of_tools_call_gets_the_401() {
+    let url = serve(tools().all()).await;
+    let mut notification = tools_call("schemes_me", json!({}));
+
+    notification.as_object_mut().unwrap().remove("id");
+
+    for body in [json!([tools_call("schemes_me", json!({}))]), notification] {
+        let response = post(&url, &body, &[]).await;
+
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_past_its_limit_is_413() {
+    let url = serve(tools().all()).await;
+    let text = "x".repeat(5 * 1024 * 1024);
+
+    let response = post(
+        &url,
+        &tools_call("schemes_me", json!({ "padding": text })),
+        &[],
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn the_route_sees_its_own_matched_path() {
+    let matched = Arc::new(Mutex::new(Vec::new()));
+    let probe = {
+        let matched = matched.clone();
+
+        axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let matched = matched.clone();
+
+                async move {
+                    if let Some(path) = request.extensions().get::<axum::extract::MatchedPath>() {
+                        matched.lock().unwrap().push(path.as_str().to_owned());
+                    }
+
+                    next.run(request).await
+                }
+            },
+        )
+    };
+    let api = router().layer(probe);
+    let tools = Tools::new(Api::openapi(), api.clone()).all();
+    let url = quoll::test::spawn(api.merge(tools.mcp("/mcp").unwrap())).await;
+    let (client, _) = client(&format!("{url}/mcp"), None, &[]).await;
+
+    call(&client, "schemes_request_id", json!({}))
+        .await
+        .unwrap();
+
+    assert_eq!(matched.lock().unwrap().as_slice(), ["/api/request-id"]);
 }
 
 #[tokio::test]

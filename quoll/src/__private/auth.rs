@@ -108,7 +108,7 @@ pub const fn is_client_scheme<S: ClientScheme>() {}
 /// # Errors
 ///
 /// A 401, whose detail never shows the value, when the header is given twice, is empty or is not UTF-8.
-pub fn header(request: &Parts, name: &'static str) -> Result<Option<String>> {
+pub fn header(request: &Parts, name: &str) -> Result<Option<String>> {
     let mut values = request.headers.get_all(name).iter();
     let Some(value) = values.next() else {
         return Ok(None);
@@ -142,7 +142,7 @@ pub fn header(request: &Parts, name: &'static str) -> Result<Option<String>> {
 ///
 /// A 403 for a request with the cookie from another origin. A 401, whose detail never shows the value, when the
 /// cookie is not UTF-8.
-pub fn cookie(request: &Parts, name: &'static str) -> Result<Option<String>> {
+pub fn cookie(request: &Parts, name: &str) -> Result<Option<String>> {
     let found = request
         .headers
         .get_all(header::COOKIE)
@@ -194,13 +194,7 @@ pub fn cross_origin(request: &Parts) -> Result<()> {
     let Some(origin) = request.headers.get(header::ORIGIN) else {
         return Ok(());
     };
-    let host = match request.headers.get(header::HOST) {
-        Some(host) => host
-            .to_str()
-            .ok()
-            .and_then(|host| host.parse::<Authority>().ok()),
-        None => request.uri.authority().cloned(),
-    };
+    let host = authority(request);
     let origin = origin
         .to_str()
         .ok()
@@ -209,6 +203,14 @@ pub fn cross_origin(request: &Parts) -> Result<()> {
     match (origin, host) {
         (Some(origin), Some(host)) if same_origin(&origin, &host) => Ok(()),
         _ => Err(refused()),
+    }
+}
+
+/// The host and the port `request` is sent to: its `Host`, or the authority of its URI, as HTTP/2 sends it.
+pub(crate) fn authority(request: &Parts) -> Option<Authority> {
+    match request.headers.get(header::HOST) {
+        Some(host) => host.to_str().ok()?.parse().ok(),
+        None => request.uri.authority().cloned(),
     }
 }
 
@@ -245,7 +247,7 @@ fn same_origin(origin: &Uri, host: &Authority) -> bool {
 /// # Errors
 ///
 /// A 401, whose detail never shows the value, when the key is given twice, is empty or is not UTF-8 once decoded.
-pub fn query(request: &Parts, key: &'static str) -> Result<Option<String>> {
+pub fn query(request: &Parts, key: &str) -> Result<Option<String>> {
     let query = request.uri.query().unwrap_or_default();
     let mut found: Option<String> = None;
 

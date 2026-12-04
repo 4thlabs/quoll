@@ -9,6 +9,10 @@ use serde_json::{Map, Value, json};
 
 use super::Limits;
 use super::error::{Error, unknown_names};
+use crate::__private::join::Join;
+
+/// The longest key of a tool's argument: the Messages API refuses a property key of more characters.
+const KEY_LENGTH: usize = 64;
 
 /// What the document says, read once.
 #[derive(Debug)]
@@ -40,8 +44,8 @@ pub(super) struct Info {
 /// A security scheme, as `components/securitySchemes` describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Scheme {
-    /// `Authorization`, of any HTTP scheme.
-    Http,
+    /// `Authorization`, of the HTTP auth-scheme of this name: `bearer`, `basic` or an app's own.
+    Http(String),
     /// A key in the header of this name.
     Header(HeaderName),
     /// A key in the cookie of this name.
@@ -103,8 +107,8 @@ pub(super) enum Place {
     Path,
     /// A query parameter: an array as one pair per item.
     Query,
-    /// A query parameter whose array is one pair, its items joined by this.
-    Joined(&'static str),
+    /// A query parameter whose array is one pair, its items joined as this says.
+    Joined(Join),
     /// A query struct that is not a plain object: one pair per field of its object.
     Fields,
     Header,
@@ -243,7 +247,7 @@ impl Scheme {
         let name = || scheme["name"].as_str().map(str::to_owned);
 
         match (scheme["type"].as_str()?, scheme["in"].as_str()) {
-            ("http", _) => Some(Self::Http),
+            ("http", _) => Some(Self::Http(scheme["scheme"].as_str()?.to_owned())),
             ("apiKey", Some("header")) => Some(Self::Header(name()?.parse().ok()?)),
             ("apiKey", Some("cookie")) => Some(Self::Cookie(name()?)),
             ("apiKey", Some("query")) => Some(Self::Query(name()?)),
@@ -352,9 +356,9 @@ impl Tool {
                 }
                 Some("query") => {
                     match (parameter["style"].as_str(), parameter["explode"].as_bool()) {
-                        (Some("form"), Some(false)) => Place::Joined(","),
-                        (Some("spaceDelimited"), _) => Place::Joined(" "),
-                        (Some("pipeDelimited"), _) => Place::Joined("|"),
+                        (Some("form"), Some(false)) => Place::Joined(Join::Comma),
+                        (Some("spaceDelimited"), _) => Place::Joined(Join::Space),
+                        (Some("pipeDelimited"), _) => Place::Joined(Join::Pipe),
                         (Some("form"), _) if schema.get("type") != Some(&json!("array")) => {
                             Place::Fields
                         }
@@ -375,11 +379,7 @@ impl Tool {
 
         for (place, parameter) in read {
             let wire = parameter["name"].as_str().unwrap_or_default().to_owned();
-            let mut key = wire.clone();
-
-            while taken.contains(&key) {
-                key.push_str(place.suffix());
-            }
+            let key = free_key(&wire, place.suffix(), &taken);
 
             let mut schema = parameter["schema"].clone();
 
@@ -459,6 +459,29 @@ impl Limits {
     pub(super) fn defaults(self) -> (usize, f64) {
         (self.max_items.min(20), self.max_wait.as_secs_f64().min(5.0))
     }
+}
+
+/// The key of the argument whose parameter is named `wire`: its characters out of the keys of a tool's schema,
+/// `[A-Za-z0-9_.-]`, written `_`, 64 at most, then `suffix` as often as the key is `taken` already. `filter[name]` is
+/// `filter_name_`; the request still names the parameter as the route does.
+fn free_key(wire: &str, suffix: &str, taken: &BTreeSet<String>) -> String {
+    let base: String = wire
+        .chars()
+        .map(|char| match char {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '.' | '-' => char,
+            _ => '_',
+        })
+        .collect();
+
+    (0..)
+        .map(|count| {
+            let suffixes = suffix.repeat(count);
+            let kept = KEY_LENGTH.saturating_sub(suffixes.len()).min(base.len());
+
+            format!("{}{suffixes}", &base[..kept])
+        })
+        .find(|key| !taken.contains(key))
+        .expect("a key with more suffixes than any taken key")
 }
 
 /// A fixed header of the contract, which the document describes as a header parameter that holds one value.
@@ -647,6 +670,30 @@ mod tests {
     }
 
     #[test]
+    fn a_key_is_written_in_the_grammar_of_a_tools_schema() {
+        let tool = tool(json!({
+            "parameters": [
+                { "name": "filter[name]", "in": "query", "schema": {} },
+                { "name": "filter(name)", "in": "query", "schema": {} },
+                { "name": "x".repeat(70), "in": "query", "schema": {} },
+                { "name": "x".repeat(70), "in": "header", "schema": {} },
+            ],
+        }));
+        let long = "x".repeat(64);
+        let suffixed = format!("{}__header", "x".repeat(56));
+
+        assert_eq!(
+            keys(&tool),
+            [
+                ("filter_name_", "filter[name]", Place::Query),
+                ("filter_name___query", "filter(name)", Place::Query),
+                (long.as_str(), "x".repeat(70).as_str(), Place::Query),
+                (suffixed.as_str(), "x".repeat(70).as_str(), Place::Header),
+            ]
+        );
+    }
+
+    #[test]
     fn a_query_parameter_is_read_by_its_style() {
         let tool = tool(json!({
             "parameters": [
@@ -666,8 +713,8 @@ mod tests {
         assert_eq!(
             places,
             [
-                Place::Joined(","),
-                Place::Joined("|"),
+                Place::Joined(Join::Comma),
+                Place::Joined(Join::Pipe),
                 Place::Fields,
                 Place::Query
             ]

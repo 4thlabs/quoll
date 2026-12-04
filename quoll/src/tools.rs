@@ -7,19 +7,23 @@
 //! - **Its name** is the route's operation id, `notes_get`, and its description the route's `///`, or `GET
 //!   /api/notes/{id}` when it has none.
 //! - **Its input** is one JSON object: each path, query and header parameter by its name, and `body` for the route's
-//!   body, each with the schema of the document, the schemas it refers to under `$defs`. A parameter whose name is
-//!   taken, as `body` on a route with a body, or by another parameter, is named with its place after two
-//!   underscores: `id__query`.
-//! - **Its hints** come from the method: `GET` and `HEAD` read only, `DELETE` destroys, and `GET`, `HEAD`, `PUT` and
-//!   `DELETE` are idempotent.
+//!   body, each with the schema of the document, the schemas it refers to under `$defs`. A name's characters outside
+//!   `[A-Za-z0-9_.-]` are written `_`, 64 at most, as the Messages API takes a key: `filter[name]` is `filter_name_`.
+//!   A parameter whose name is taken, as `body` on a route with a body, or by another parameter, is named with its
+//!   place after two underscores: `id__query`.
+//! - **Its hints**, over MCP, come from the method: `GET` and `HEAD` read only, `DELETE` destructive, and `GET`,
+//!   `HEAD`, `PUT` and `DELETE` idempotent. A `POST`, a `PUT` or a `PATCH` says nothing of what it destroys, which MCP
+//!   reads as destructive.
 //! - **A call** is the route's HTTP request, sent to the router with the caller's credentials: `Authorization`, the
-//!   header, the cookie or the query key of each scheme of the document, with `Host`, `Origin` and `Sec-Fetch-Site`.
-//!   An answer of the route is the call's [`Output`], its body as text, an error from 400 on. A call never fails:
-//!   an unknown tool, or arguments that are not an object, are an [`Output`] too, which tells the model what it did
-//!   wrong.
+//!   header and the cookie of each scheme of the document, with `Host`, `Origin` and `Sec-Fetch-Site`, and over MCP
+//!   the key of a query scheme in the endpoint's URL. An answer of the route is the call's [`Output`], its body as
+//!   text, an error from 400 on. A call never fails: an unknown tool, or arguments the route cannot take, are an
+//!   [`Output`] too, which tells the model what it did wrong.
 //! - **A stream**, `Events<T>` or `JsonLines<T>`, gives the items sent within a window, `{"items": [...], "ended":
-//!   false}`, `ended` being whether the stream reached its end. The tool takes `max_items`, 20 by default, and
-//!   `max_seconds`, 5 by default, under a ceiling that [`Tools::stream_limits`] sets.
+//!   false}`, `ended` being whether the stream reached its end, as far as the call saw: a window its last item fills
+//!   before the end comes says `false`. The tool takes `max_items`, 20 by default, and `max_seconds`, 5 by default,
+//!   under a ceiling that [`Tools::stream_limits`] sets. The window bounds the items alone: the route's own answer to
+//!   the request, a 401 or a 403, is the call's.
 //! - **A route of bytes**, whose body is `Bytes` or whose result is `Bytes` or a `ByteStream`, is never a tool.
 //!
 //! Nothing is exposed until the app says so: [`Tools::only`] names the routes or the groups to expose, and
@@ -277,9 +281,14 @@ impl Tools {
     /// `arguments` is an object, `{"id": 3}`, or its JSON text, as OpenAI gives a call's `arguments`. The future it
     /// gives holds none of what it is given, and is `Send`.
     ///
-    /// The call never fails: a tool that is not exposed answers as one that does not exist, and arguments that are not
-    /// an object answer with what the model must write, each an [`Output`] that [`is_error`](Output::is_error) and
+    /// The call never fails: a tool that is not exposed answers as one that does not exist, and arguments the route
+    /// cannot take answer with what the model must write, each an [`Output`] that [`is_error`](Output::is_error) and
     /// with no [`status`](Output::status).
+    ///
+    /// `caller` gives headers alone: a query scheme's key is passed on over MCP only, from the endpoint's URL. The
+    /// route's request carries no extension of a request of the app's, so no `RequestId` and no deadline: a call
+    /// made while serving a request runs under that request's own `server::timeout`, and one made elsewhere is
+    /// bounded by what awaits it.
     pub fn call(
         &self,
         name: &str,

@@ -4,6 +4,7 @@
 #![cfg(feature = "server")]
 
 mod support {
+    pub(crate) mod log;
     pub(crate) mod tools;
 }
 
@@ -73,7 +74,7 @@ fn all_exposes_every_route_but_the_routes_of_bytes() {
     assert!(names.contains(&"feeds_feed".to_owned()));
     assert!(!names.contains(&"covers_upload".to_owned()));
     assert!(!names.contains(&"covers_cover".to_owned()));
-    assert_eq!(names.len(), 21);
+    assert_eq!(names.len(), 25);
 }
 
 #[test]
@@ -102,6 +103,7 @@ fn without_and_read_only_narrow_what_is_exposed() {
     assert_eq!(
         names(&tools),
         [
+            "arguments_articles",
             "arguments_headers",
             "arguments_note",
             "arguments_shelf",
@@ -115,6 +117,7 @@ fn without_and_read_only_narrow_what_is_exposed() {
     assert_eq!(
         names(&tools.read_only()),
         [
+            "arguments_articles",
             "arguments_headers",
             "arguments_shelf",
             "arguments_tagged",
@@ -402,13 +405,57 @@ async fn path_query_header_and_suffixed_arguments_reach_their_places() {
     let tagged = tools
         .call(
             "arguments_tagged",
-            json!({ "tags": ["a", "b,c"], "ids": [1, 2] }),
+            json!({ "tags": ["a", "b"], "ids": [1, 2] }),
             &none,
         )
         .await;
 
     assert_eq!(json_of(&tagged)["ids"], json!([1, 2]));
-    assert_eq!(json_of(&tagged)["tags"], json!(["a", "b", "c"]));
+    assert_eq!(json_of(&tagged)["tags"], json!(["a", "b"]));
+}
+
+#[tokio::test]
+async fn a_key_of_brackets_is_an_argument_of_the_tool_schemas_grammar() {
+    let tools = tools().all();
+    let articles = definition(&tools, "arguments_articles");
+    let keys: Vec<&String> = articles["input_schema"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+
+    assert_eq!(keys, ["filter_name_", "page_size_"]);
+
+    // The request names the parameters as the route does.
+    let output = tools
+        .call(
+            "arguments_articles",
+            json!({ "filter_name_": "dune", "page_size_": 5 }),
+            &HeaderMap::new(),
+        )
+        .await;
+
+    assert_eq!(json_of(&output)["body"], "dune");
+    assert_eq!(json_of(&output)["page"], 5);
+}
+
+#[tokio::test]
+async fn a_joined_value_that_holds_its_separator_is_a_mistake_of_the_model() {
+    let tools = tools().all();
+
+    let output = tools
+        .call(
+            "arguments_tagged",
+            json!({ "tags": ["a", "b,c"], "ids": [1] }),
+            &HeaderMap::new(),
+        )
+        .await;
+
+    assert_eq!(output.status(), None);
+    assert_eq!(
+        output.text(),
+        "the value `b,c` of the argument `tags` holds the separator `,`: the server would read it as two values"
+    );
 }
 
 #[tokio::test]
@@ -470,6 +517,51 @@ async fn a_mistake_of_the_model_reaches_no_route() {
     assert_eq!(
         output.text(),
         "the argument `id` is missing: it is a parameter of the route's path"
+    );
+
+    for arguments in [json!({}), json!({ "body": null })] {
+        let output = tools.call("books_add", arguments, &caller).await;
+
+        assert_eq!(output.status(), None);
+        assert_eq!(
+            output.text(),
+            "the argument `body` is missing: it is the route's body"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_streams_head_is_its_answer_whatever_the_window() {
+    let tools = tools().all();
+
+    // A head that comes after the window's seconds: the route's 401, not an empty window.
+    let output = tools
+        .call(
+            "feeds_private",
+            json!({ "max_seconds": 0 }),
+            &bearer("slow"),
+        )
+        .await;
+
+    assert!(output.is_error());
+    assert_eq!(output.status(), Some(StatusCode::UNAUTHORIZED));
+}
+
+#[tokio::test]
+async fn a_server_error_of_the_route_is_logged() {
+    let tools = tools().all();
+    let (log, _capture) = support::log::capture(false);
+
+    let output = tools
+        .call("schemes_upstream", json!({}), &HeaderMap::new())
+        .await;
+
+    assert_eq!(output.status(), Some(StatusCode::BAD_GATEWAY));
+    assert!(
+        log.text()
+            .contains("a tool's route answered a server error status=502"),
+        "{}",
+        log.text()
     );
 }
 
