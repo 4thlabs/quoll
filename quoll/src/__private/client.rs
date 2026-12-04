@@ -38,11 +38,8 @@ pub(crate) use kind::{kind_of, passed_on_status};
 
 pub(crate) use redact::redacted;
 
-pub use crate::__private::content_type::{EVENT_STREAM, JSON, TEXT};
+pub use crate::__private::content_type::{ANY, ANY_JSON_LINES, EVENT_STREAM, JSON, TEXT};
 pub use http::HeaderName;
-
-/// Any content type, which a route returning `Bytes` asks for.
-pub const ANY: &str = "*/*";
 
 /// The content types of JSON Lines the client reads: its own, the two names some APIs send it with, and JSON, which
 /// others send it as, the Docker Engine API among them.
@@ -52,9 +49,6 @@ const JSON_LINES_READ: &[&str] = &[
     "application/x-jsonlines",
     JSON,
 ];
-
-/// What a route returning `JsonLines` asks for: JSON Lines by its own name first, and JSON last.
-pub const ANY_JSON_LINES: &str = "application/jsonl, application/x-ndjson;q=0.9, application/x-jsonlines;q=0.9, application/json;q=0.5";
 
 /// A protocol a route switches its connection to, by a `101 Switching Protocols` its request asks for: the token of
 /// its `Upgrade` header, and what the protocol gives, which the errors of its handshake name.

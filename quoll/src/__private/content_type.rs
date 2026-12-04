@@ -49,6 +49,20 @@ pub const JSON_LINES: &str = "application/jsonl";
 /// Bytes of no known type, what a `Bytes` is unless it says otherwise.
 pub const OCTET_STREAM: &str = "application/octet-stream";
 
+/// Any content type, which a route returning `Bytes` asks for.
+#[cfg_attr(
+    not(feature = "client"),
+    expect(dead_code, reason = "only the client asks for an answer")
+)]
+pub const ANY: &str = "*/*";
+
+/// What a route returning `JsonLines` asks for: JSON Lines by its own name first, and JSON last.
+#[cfg_attr(
+    not(feature = "client"),
+    expect(dead_code, reason = "only the client asks for an answer")
+)]
+pub const ANY_JSON_LINES: &str = "application/jsonl, application/x-ndjson;q=0.9, application/x-jsonlines;q=0.9, application/json;q=0.5";
+
 /// The one `Content-Type` of `headers`, as text: none when it is missing, given more than once, or not text.
 fn single(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::CONTENT_TYPE).iter();
