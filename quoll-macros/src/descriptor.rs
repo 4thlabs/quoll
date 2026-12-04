@@ -162,6 +162,14 @@ fn route_info(group: &Group, route: &Route) -> TokenStream {
     };
     let fixed = route_headers(group, route);
     let fields = route_fields(route);
+    let accept = match route.reply.as_deref() {
+        Some(returned) => {
+            let media_type = Ident::new(returned.kind().accept, Span::call_site());
+
+            quote! { ::core::option::Option::Some(::quoll::__private::group::#media_type) }
+        }
+        None => quote! { ::core::option::Option::None },
+    };
 
     quote! {
         ::quoll::__private::group::RouteInfo {
@@ -178,6 +186,7 @@ fn route_info(group: &Group, route: &Route) -> TokenStream {
             body: #body,
             fixed: #fixed,
             fields: #fields,
+            accept: #accept,
         }
     }
 }

@@ -280,11 +280,6 @@ fn method(cx: &Cx, index: usize, route: &Route, shape: &Ident) -> TokenStream {
 
         quote_spanned! {ty.span()=> .#write(#name #fields) #fallible }
     });
-    let accept = route.reply.as_deref().map(|returned| {
-        let media_type = Ident::new(returned.kind().accept, returned.served.span());
-
-        quote! { .accept(::quoll::__private::client::#media_type) }
-    });
     // After the fixed headers, which HTTP's own `Connection` and `Upgrade` are never among.
     let upgrade = route
         .reply
@@ -335,7 +330,7 @@ fn method(cx: &Cx, index: usize, route: &Route, shape: &Ident) -> TokenStream {
                         #(#headers)*
                         #body
                         .fixed(self.headers, const { &#info.fixed })
-                        #accept
+                        .accept(const { #info.accept })
                         #upgrade
                 ),
             );

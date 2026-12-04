@@ -9,85 +9,105 @@ use axum::Router;
 use axum::body::Body;
 use axum::response::Response;
 use futures_util::StreamExt;
-use http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, ORIGIN};
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
-use percent_encoding::utf8_percent_encode;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 use tower_service::Service;
 
 use super::Limits;
-use super::catalog::{Body as BodyKind, Catalog, Place, Scheme, Stream, Tool};
+use super::catalog::{Body as BodyKind, Place, Scheme, Stream, Tool};
+use super::json::{Fields, Json};
 use super::output::Output;
+use crate::__private::auth::query_pairs;
 use crate::__private::framing::{EventStream, Framing, JsonLineStream, Piece, TooLong};
-use crate::__private::join::write::each_text;
-use crate::__private::percent::SEGMENT;
 use crate::__private::server::Logged;
+use crate::__private::write::{Parts, Writer};
 use crate::server::RequestId;
 use crate::server::timeout::{Timeout, past_deadline};
 
-/// The headers passed on to every route, whatever its schemes: those the cookie scheme's origin check reads.
-const ORIGIN_HEADERS: [HeaderName; 3] = [HOST, ORIGIN, HeaderName::from_static("sec-fetch-site")];
+/// What a call passes on of its caller's request to the route's, whatever the route: those the cookie scheme's origin
+/// check reads, beside `Host`.
+const ORIGIN_HEADERS: [HeaderName; 2] = [ORIGIN, HeaderName::from_static("sec-fetch-site")];
 
-/// What a call passes on of its caller's request to the route's.
+/// The caller of a tool: what its request holds, of which a call passes on what the route reads.
 #[derive(Debug)]
 pub(super) struct Caller {
-    /// The headers of the document's schemes, and those the origin check reads.
+    /// The headers of the caller's request.
     headers: HeaderMap,
-    /// The pairs of the caller's query that the document's query schemes read, as they are written.
-    credentials: Vec<String>,
+    /// The query of the caller's request, as it is written: an MCP request's.
+    query: String,
     /// The extensions of the caller's request, its `RequestId` and its `Timeout` among them.
     extensions: Extensions,
+    /// The host the caller's request is sent to: its `Host`, or the authority of its URI, as HTTP/2 sends it.
+    host: Option<HeaderValue>,
 }
 
 impl Caller {
-    /// What a call passes on: the headers of `headers` that `catalog`'s schemes and the origin check read, the pairs
-    /// of the caller's query that its query schemes read, `credentials`, as written, and `extensions`.
+    /// The caller of a request of `headers`, `query`, `extensions` and `host`.
     pub(super) fn new(
-        catalog: &Catalog,
-        headers: &HeaderMap,
-        credentials: Vec<String>,
+        headers: HeaderMap,
+        query: String,
         extensions: Extensions,
+        host: Option<HeaderValue>,
     ) -> Self {
-        let mut passed = HeaderMap::new();
-
-        for name in passed_headers(catalog) {
-            for value in headers.get_all(&name) {
-                passed.append(name.clone(), value.clone());
-            }
-        }
-
         Self {
-            headers: passed,
-            credentials,
+            headers,
+            query,
             extensions,
+            host,
         }
     }
 
-    /// What `catalog`'s schemes read of `headers`, a caller's: a call of [`Tools::call`](super::Tools::call).
-    pub(super) fn of_headers(catalog: &Catalog, headers: &HeaderMap) -> Self {
-        Self::new(catalog, headers, Vec::new(), Extensions::new())
+    /// The caller whose headers are `headers`: a call of [`Tools::call`](super::Tools::call).
+    pub(super) fn of_headers(headers: &HeaderMap) -> Self {
+        let host = headers.get(HOST).cloned();
+
+        Self::new(headers.clone(), String::new(), Extensions::new(), host)
     }
 }
 
-/// The names of the headers `catalog`'s schemes read, and those of the origin check.
-fn passed_headers(catalog: &Catalog) -> Vec<HeaderName> {
-    let mut names: Vec<HeaderName> = ORIGIN_HEADERS.to_vec();
+/// The credentials of a caller that a route takes.
+#[derive(Debug, Default)]
+pub(super) struct Passed {
+    /// The headers of the route's schemes, as the caller sent them.
+    pub(super) headers: HeaderMap,
+    /// The pairs of the caller's query that the route's query schemes read, as they are written.
+    pub(super) query: Vec<String>,
+}
 
-    for scheme in catalog.schemes.values() {
+/// The credentials of `caller` that `tool`'s route takes, for each of its schemes, each once: `Authorization`, a
+/// header scheme's header, the whole `Cookie` as written, and the pairs of the query a query scheme reads. A route
+/// gets no credential of a scheme it does not take.
+pub(super) fn passed(tool: &Tool, caller: &Caller) -> Passed {
+    let mut passed = Passed::default();
+
+    for (_, scheme) in &tool.schemes {
         let name = match scheme {
-            Scheme::Http(_) | Scheme::OpenId(_) => http::header::AUTHORIZATION,
+            Scheme::Http(_) | Scheme::OpenId(_) => AUTHORIZATION,
             Scheme::Header(name) => name.clone(),
             Scheme::Cookie(_) => COOKIE,
-            Scheme::Query(_) => continue,
+            Scheme::Query(key) => {
+                for pair in query_pairs(&caller.query, key) {
+                    if !passed.query.iter().any(|passed| passed == pair) {
+                        passed.query.push(pair.to_owned());
+                    }
+                }
+
+                continue;
+            }
         };
 
-        if !names.contains(&name) {
-            names.push(name);
+        if passed.headers.contains_key(&name) {
+            continue;
+        }
+
+        for value in caller.headers.get_all(&name) {
+            passed.headers.append(name.clone(), value.clone());
         }
     }
 
-    names
+    passed
 }
 
 /// The object `arguments` holds: itself, or the object its JSON text holds, as OpenAI writes a call's arguments.
@@ -227,109 +247,67 @@ fn window(arguments: &Map<String, Value>, limits: Limits) -> Result<(usize, Dura
     Ok((most, Duration::from_secs_f64(wait)))
 }
 
-/// The request of `tool` that `arguments` make, with `caller`'s credentials and extensions; a mistake of the model's
-/// as an error, which says what to write instead.
+/// The request of `tool` that `arguments` make, with `caller`'s credentials for the route, its host and its
+/// extensions; a mistake of the model's as an error, which says what to write instead.
 fn request(
     tool: &Tool,
     arguments: &Map<String, Value>,
     caller: Caller,
 ) -> Result<Request<Body>, String> {
-    let Caller {
+    let Parts {
+        method,
+        path,
+        query,
         mut headers,
-        credentials,
+        body,
+    } = written(tool, arguments).map_err(|error| mistake(&error))?;
+    let Passed {
+        headers: credentials,
+        query: keys,
+    } = passed(tool, &caller);
+    let Caller {
+        headers: outer,
         extensions,
+        host,
+        ..
     } = caller;
-    let mut query: Vec<(String, String)> = Vec::new();
-    let mut path_values: Vec<(&str, String)> = Vec::new();
 
-    for (name, value) in &tool.fixed {
-        headers.insert(name.clone(), value.clone());
-    }
-
-    for argument in &tool.arguments {
-        let key = &argument.key;
-        let wire = argument.wire.clone();
-        let Some(value) = arguments.get(key).filter(|value| !value.is_null()) else {
-            if argument.place == Place::Path {
-                return Err(format!(
-                    "the argument `{key}` is missing: it is a parameter of the route's path"
-                ));
-            }
-
-            continue;
-        };
-
-        match argument.place {
-            Place::Path => path_values.push((argument.wire.as_str(), text(value))),
-            Place::Query => match value {
-                Value::Array(items) => {
-                    query.extend(items.iter().map(|item| (wire.clone(), text(item))))
-                }
-                _ => query.push((wire, text(value))),
-            },
-            Place::Joined(join) => {
-                let items = match value {
-                    Value::Array(items) => items.as_slice(),
-                    one => std::slice::from_ref(one),
-                };
-                let mut joined = String::new();
-                let written = each_text(join, items, |first, text| {
-                    if !first {
-                        joined.push(join.separator());
-                    }
-
-                    joined.push_str(text);
-                })
-                .map_err(|refused| refused.message(join, &format!("the argument `{key}`")))?;
-
-                if written {
-                    query.push((wire, joined));
-                }
-            }
-            Place::Fields => match value {
-                Value::Object(fields) => {
-                    for (field, value) in fields {
-                        match value {
-                            Value::Null => {}
-                            Value::Array(items) => {
-                                query.extend(items.iter().map(|item| (field.clone(), text(item))));
-                            }
-                            _ => query.push((field.clone(), text(value))),
-                        }
-                    }
-                }
-                _ => query.push((wire, text(value))),
-            },
-            Place::Header => {
-                let not_a_header = || format!("the argument `{key}` is not a header's value");
-                let name: HeaderName = wire.parse().map_err(|_| not_a_header())?;
-                let value: HeaderValue = text(value).parse().map_err(|_| not_a_header())?;
-
-                // An argument of the route wins over the caller's header of its name.
-                headers.insert(name, value);
+    // An argument of the route wins over the caller's header of its name.
+    for name in credentials.keys() {
+        if !headers.contains_key(name) {
+            for value in credentials.get_all(name) {
+                headers.append(name.clone(), value.clone());
             }
         }
     }
 
-    // A JSON body of `null` is the route's to take, as an `Option<T>` does; a text or a form has no `null`.
-    let body = match (tool.body, arguments.get("body")) {
-        (None, _) => None,
-        (Some(BodyKind::Text | BodyKind::Form), Some(Value::Null)) | (Some(_), None) => {
-            return Err("the argument `body` is missing: it is the route's body".to_owned());
+    for name in ORIGIN_HEADERS {
+        if let Some(value) = outer.get(&name)
+            && !headers.contains_key(&name)
+        {
+            headers.insert(name, value.clone());
         }
-        (Some(kind), Some(body)) => Some(written_body(kind, body)?),
+    }
+
+    if let Some(host) = host {
+        headers.insert(HOST, host);
+    }
+
+    let pairs: Vec<String> = query.into_iter().chain(keys).collect();
+    let uri = match pairs.is_empty() {
+        true => path,
+        false => format!("{path}?{}", pairs.join("&")),
     };
-    let uri = uri(&tool.path, &path_values, &query, &credentials);
-    let mut request = Request::new(match &body {
-        Some((_, text)) => Body::from(text.clone()),
+    let body = match body {
+        Some(body) => {
+            headers.insert(CONTENT_TYPE, body.content_type);
+            Body::from(body.bytes)
+        }
         None => Body::empty(),
-    });
+    };
+    let mut request = Request::new(body);
 
-    if let Some((content_type, _)) = body {
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    }
-
-    *request.method_mut() = tool.method.clone();
+    *request.method_mut() = method;
     *request.uri_mut() = uri
         .parse()
         .map_err(|_| "the arguments do not make a URL of the route".to_owned())?;
@@ -339,68 +317,117 @@ fn request(
     Ok(request)
 }
 
-/// The content type and the text of the body `body`, as `kind` writes it.
-fn written_body(kind: BodyKind, body: &Value) -> Result<(&'static str, String), String> {
-    match kind {
-        BodyKind::Json => Ok(("application/json", body.to_string())),
-        BodyKind::Text => Ok(("text/plain; charset=utf-8", text(body))),
-        BodyKind::Form => serde_html_form::to_string(body)
-            .map(|form| ("application/x-www-form-urlencoded", form))
-            .map_err(|error| format!("the argument `body` is not a form's fields: {error}")),
-    }
-}
+/// The request of `tool`'s route that `arguments` make, written by the client's own writer, in the order the client
+/// writes it: the path, the query, the headers, the body, the fixed headers and `Accept`.
+///
+/// # Errors
+///
+/// What the client refuses to write, as a segment of a path that is `..` or a header with a line break.
+fn written(tool: &Tool, arguments: &Map<String, Value>) -> crate::Result<Parts> {
+    let info = tool.route.info;
+    let argument = |place: Place, wire: &str| {
+        let argument = tool
+            .arguments
+            .iter()
+            .find(|argument| argument.place == place && argument.wire == wire)?;
 
-/// The path `template` with its parameters replaced by `values`, each encoded, then `query`, encoded, and `written`,
-/// pairs of a query as they are written.
-fn uri(
-    template: &str,
-    values: &[(&str, String)],
-    query: &[(String, String)],
-    written: &[String],
-) -> String {
-    let mut uri = String::with_capacity(template.len());
-    let mut rest = template;
+        arguments.get(&argument.key)
+    };
+    let all = |matches: fn(Place) -> bool| {
+        tool.arguments
+            .iter()
+            .filter(move |argument| matches(argument.place))
+            .map(|argument| (argument.wire.as_str(), Json(arguments.get(&argument.key))))
+            .collect::<Vec<_>>()
+    };
+    let mut writer = Writer::new(info.id, tool.method.clone());
 
-    while let Some(open) = rest.find('{') {
-        let Some(close) = rest[open..].find('}') else {
+    writer.path(tool.api.prefix);
+
+    // `/notes/{id}/tags` is the text `/notes`, the segment `id`, then the text `/tags`.
+    let mut rest = info.path;
+
+    while let Some(open) = rest.find("/{") {
+        let Some(close) = rest[open..].find('}').map(|close| open + close) else {
             break;
         };
-        let name = &rest[open + 1..open + close];
-        let value = values
-            .iter()
-            .find(|(wire, _)| *wire == name)
-            .map(|(_, value)| value.as_str())
-            .unwrap_or_default();
+        let name = &rest[open + 2..close];
 
-        uri.push_str(&rest[..open]);
-        uri.extend(utf8_percent_encode(value, SEGMENT));
-        rest = &rest[open + close + 1..];
+        writer.path(&rest[..open]);
+        writer.segment(name, &Json(argument(Place::Path, name)))?;
+        rest = &rest[close + 1..];
     }
 
-    uri.push_str(rest);
+    writer.path(rest);
 
-    let encoded = query.iter().map(|(key, value)| {
-        format!(
-            "{}={}",
-            utf8_percent_encode(key, SEGMENT),
-            utf8_percent_encode(value, SEGMENT)
-        )
-    });
-    let pairs: Vec<String> = encoded.chain(written.iter().cloned()).collect();
+    let query = all(|place| place == Place::Query);
 
-    if !pairs.is_empty() {
-        uri.push('?');
-        uri.push_str(&pairs.join("&"));
+    if !query.is_empty() {
+        writer.query(&Fields(query))?;
     }
 
-    uri
+    for joined in &tool.arguments {
+        let Place::Joined(join) = joined.place else {
+            continue;
+        };
+        let values: Vec<Json<'_>> = match arguments.get(&joined.key) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items.iter().map(|item| Json(Some(item))).collect(),
+            Some(one) => vec![Json(Some(one))],
+        };
+
+        writer.join(&joined.wire, join, &values)?;
+    }
+
+    let fields = all(|place| place == Place::Field);
+
+    if !fields.is_empty() {
+        writer.query(&Fields(fields))?;
+    }
+
+    if let Some(whole) = tool
+        .arguments
+        .iter()
+        .find(|argument| argument.place == Place::Struct)
+    {
+        writer.query(&Json(arguments.get(&whole.key)))?;
+    }
+
+    for (wire, value) in all(|place| place == Place::Header) {
+        let name = HeaderName::from_bytes(wire.as_bytes()).map_err(|_| {
+            crate::Error::misuse(format!("the header `{wire}` has no name HTTP takes"), None)
+        })?;
+
+        writer.header(name, &value)?;
+    }
+
+    match (tool.body, arguments.get("body")) {
+        (Some(BodyKind::Json), body) => writer.json(&Json(body), info.fields)?,
+        (Some(BodyKind::Form), body) => writer.form(&Json(body), info.fields)?,
+        (Some(BodyKind::Text), Some(Value::String(text))) => writer.text(text.clone()),
+        (Some(BodyKind::Text), _) => {
+            return Err(crate::Error::misuse(
+                "the argument `body` is the route's text: write it as a string",
+                None,
+            ));
+        }
+        (None, _) => {}
+    }
+
+    writer.fixed(tool.api.headers, &info.fixed);
+
+    if let Some(media_type) = info.accept {
+        writer.accept(media_type);
+    }
+
+    Ok(writer.into_parts())
 }
 
-/// `value` as the text of a parameter: a string as it is, any other value as its JSON.
-fn text(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+/// The text of `error`, what the writer refused, which tells the model what to write instead.
+fn mistake(error: &crate::Error) -> String {
+    match std::error::Error::source(error) {
+        Some(source) => format!("{error}: {source}"),
+        None => error.to_string(),
     }
 }
 
@@ -543,21 +570,6 @@ fn failed(items: &[Value], error: &str) -> Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_path_and_a_query_are_encoded() {
-        let uri = uri(
-            "/api/notes/{id}/tags/{tag}",
-            &[("id", "3".into()), ("tag", "a b/c".into())],
-            &[("q".into(), "x+y&z".into()), ("q".into(), "é".into())],
-            &["token=a%20b".into()],
-        );
-
-        assert_eq!(
-            uri,
-            "/api/notes/3/tags/a%20b%2Fc?q=x%2By%26z&q=%C3%A9&token=a%20b"
-        );
-    }
 
     #[test]
     fn the_arguments_are_an_object_or_its_text() {

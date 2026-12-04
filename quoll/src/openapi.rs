@@ -38,8 +38,14 @@
 //!   [`Document::with_version`] say others; for a crate built without Cargo, which gives neither, the api's name and
 //!   `0.0.0`.
 
+use std::fmt;
+
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::Value;
+
+use crate::__private::openapi::Api;
+#[cfg(feature = "server")]
+use crate::__private::openapi::{Group, Route};
 
 /// The OpenAPI 3.1 document of a contract, from `Api::openapi()`.
 ///
@@ -60,21 +66,71 @@ use serde_json::Value;
 ///     println!("{}", Api::openapi().to_json_pretty());
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Document {
     value: Value,
+    api: Source,
+}
+
+/// The api a document describes, which `tools` reads each route's request from. It is no part of what the document
+/// says: two documents of one JSON are equal, and the debug form shows the JSON alone.
+#[derive(Clone, Copy)]
+struct Source(
+    #[cfg_attr(
+        not(feature = "server"),
+        expect(dead_code, reason = "only `tools`, under `server`, reads the routes")
+    )]
+    &'static Api,
+);
+
+impl PartialEq for Source {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Source {}
+
+impl fmt::Debug for Document {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Document")
+            .field("value", &self.value)
+            .finish()
+    }
 }
 
 impl Document {
-    /// The document of `value`, which the crate builds.
-    pub(crate) fn new(value: Value) -> Self {
-        Self { value }
+    /// The document of `value`, which the crate builds from `api`.
+    pub(crate) fn new(value: Value, api: &'static Api) -> Self {
+        Self {
+            value,
+            api: Source(api),
+        }
     }
 
     /// The document as JSON, which `tools` reads.
     #[cfg(feature = "server")]
     pub(crate) fn value(&self) -> &Value {
         &self.value
+    }
+
+    /// The api the document describes, whose prefix and fixed headers `tools` writes.
+    #[cfg(feature = "server")]
+    pub(crate) fn api(&self) -> &'static Api {
+        self.api.0
+    }
+
+    /// The route of `operation_id`, `notes_get`, with its group: what `tools` writes its request from.
+    #[cfg(feature = "server")]
+    pub(crate) fn route(&self, operation_id: &str) -> Option<(&'static Group, &'static Route)> {
+        self.api.0.groups.iter().find_map(|&group| {
+            let route = group
+                .routes
+                .iter()
+                .find(|route| route.info.id == operation_id)?;
+
+            Some((group, route))
+        })
     }
 
     /// The document in JSON, on one line.
@@ -311,10 +367,22 @@ mod tests {
 
     #[test]
     fn the_title_and_the_version_are_replaced() {
-        let document =
-            Document::new(json!({ "info": { "title": "notes-api", "version": "0.1.0" } }))
-                .with_title("Notes")
-                .with_version("2.0.0");
+        static API: Api = Api {
+            name: "Api",
+            docs: &[],
+            title: "notes-api",
+            version: "0.1.0",
+            prefix: "",
+            headers: &[],
+            schemes: &[],
+            groups: &[],
+        };
+        let document = Document::new(
+            json!({ "info": { "title": "notes-api", "version": "0.1.0" } }),
+            &API,
+        )
+        .with_title("Notes")
+        .with_version("2.0.0");
 
         assert_eq!(
             document.to_json(),

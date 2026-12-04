@@ -428,6 +428,53 @@ async fn a_query_key_the_scheme_refuses_reaches_the_route_as_written() {
 }
 
 #[tokio::test]
+async fn a_query_key_goes_to_the_routes_of_its_scheme_alone() {
+    let url = serve(tools().all()).await;
+
+    // A public route whose query struct refuses a key it does not name never sees the credential.
+    let strict = post_at(
+        &format!("{url}/mcp?token=secret"),
+        &tools_call("arguments_strict", json!({ "a": "x" })),
+        &[],
+    )
+    .await;
+    let strict = answer(strict).await;
+
+    assert_eq!(strict["result"]["isError"], false, "{strict}");
+    assert_eq!(strict["result"]["content"][0]["text"], r#""x""#);
+}
+
+#[tokio::test]
+async fn the_route_of_a_request_with_no_host_gets_its_authority() {
+    let url = serve(tools().all()).await;
+    let authority = url.trim_start_matches("http://");
+    let body = tools_call("schemes_session", json!({ "body": "hi" })).to_string();
+    // An absolute URI and no `Host`, as hyper gives a request of HTTP/2: the cookie route's origin check reads the
+    // authority as the host the page called.
+    let request = format!(
+        "POST {url}/mcp HTTP/1.1\r\n\
+         accept: application/json, text/event-stream\r\n\
+         content-type: application/json\r\n\
+         cookie: session=secret\r\n\
+         origin: {url}\r\n\
+         content-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
+    let mut response = String::new();
+
+    tokio::io::AsyncWriteExt::write_all(&mut stream, request.as_bytes())
+        .await
+        .unwrap();
+    tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut response)
+        .await
+        .unwrap();
+
+    assert!(response.contains(r#"\"ana: hi\""#), "{response}");
+}
+
+#[tokio::test]
 async fn only_a_request_of_tools_call_gets_the_401() {
     let url = serve(tools().all()).await;
     let mut notification = tools_call("schemes_me", json!({}));
@@ -435,13 +482,16 @@ async fn only_a_request_of_tools_call_gets_the_401() {
     notification.as_object_mut().unwrap().remove("id");
 
     let mut null_id = tools_call("schemes_me", json!({}));
+    let mut float_id = tools_call("schemes_me", json!({}));
 
     null_id["id"] = Value::Null;
+    float_id["id"] = json!(1.5);
 
     for body in [
         json!([tools_call("schemes_me", json!({}))]),
         notification,
         null_id,
+        float_id,
     ] {
         let response = post(&url, &body, &[]).await;
 

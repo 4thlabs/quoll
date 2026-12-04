@@ -37,10 +37,6 @@ pub const TEXT: &str = "text/plain";
 pub const TEXT_UTF8: &str = "text/plain; charset=utf-8";
 
 /// Server-sent events.
-#[cfg_attr(
-    not(feature = "client"),
-    expect(dead_code, reason = "on the server, axum's `Sse` writes it")
-)]
 pub const EVENT_STREAM: &str = "text/event-stream";
 
 /// JSON Lines, a JSON value per line.
@@ -50,17 +46,9 @@ pub const JSON_LINES: &str = "application/jsonl";
 pub const OCTET_STREAM: &str = "application/octet-stream";
 
 /// Any content type, which a route returning `Bytes` asks for.
-#[cfg_attr(
-    not(feature = "client"),
-    expect(dead_code, reason = "only the client asks for an answer")
-)]
 pub const ANY: &str = "*/*";
 
 /// What a route returning `JsonLines` asks for: JSON Lines by its own name first, and JSON last.
-#[cfg_attr(
-    not(feature = "client"),
-    expect(dead_code, reason = "only the client asks for an answer")
-)]
 pub const ANY_JSON_LINES: &str = "application/jsonl, application/x-ndjson;q=0.9, application/x-jsonlines;q=0.9, application/json;q=0.5";
 
 /// The one `Content-Type` of `headers`, as text: none when it is missing, given more than once, or not text.
