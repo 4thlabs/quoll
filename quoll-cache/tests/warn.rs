@@ -86,6 +86,48 @@ async fn a_failure_no_reader_waits_for_is_logged_at_warn() {
     );
 }
 
+// A failure while a value is served is no change for a follower: the `WARN` alone shows it.
+// Model: rows 9 and 16, rule F.
+#[tokio::test(start_paused = true)]
+async fn a_failure_while_a_value_is_served_is_logged_at_warn_and_tells_a_follower_nothing() {
+    let logs = Logs::default();
+    let _logged = logging(&logs);
+    let ended = Arc::new(watch::Sender::new(0));
+    // The first load gives a value, and each one after fails.
+    let value: Cache<u32> = Cache::builder()
+        .source(&ended)
+        .expire_after(Policy::fresh(10 * SECOND).stale(Duration::MAX))
+        .build(|ended: Arc<watch::Sender<u32>>, _| async move {
+            sleep(SECOND).await;
+            ended.send_modify(|count| *count += 1);
+            match *ended.borrow() {
+                1 => Ok(1),
+                _ => Err("the source is down".to_owned()),
+            }
+        });
+    let mut changes = value.changes();
+
+    assert_eq!(changes.next().await.map(Result::ok), Some(Some(1)));
+    // The reload of a followed value, 9 s after its load, fails a second later.
+    ended
+        .subscribe()
+        .wait_for(|count| *count >= 2)
+        .await
+        .unwrap();
+    assert!(
+        logs.text().contains("WARN") && logs.text().contains("the source is down"),
+        "{}",
+        logs.text()
+    );
+    assert!(
+        tokio::time::timeout(600 * SECOND, changes.next())
+            .await
+            .is_err(),
+        "the value is still served"
+    );
+    assert_eq!(value.get().await.ok(), Some(1));
+}
+
 /// Logs to `logs` in this thread, until the guard is dropped.
 fn logging(logs: &Logs) -> tracing::subscriber::DefaultGuard {
     let writer = logs.clone();

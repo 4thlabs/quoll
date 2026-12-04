@@ -1,23 +1,29 @@
-//! The values that the loads of one key keep, and their failures, for what follows them.
+//! The values that the reads of one key are served, and their failures, for what follows them.
 //!
 //! The table tells each follower the key's state, under its lock, as it changes (see [`crate::table::Told`]). Each
 //! follower decides on its side what that state tells it, from what it gave last: the user's `PartialEq` and `Clone`
-//! run there, in the follower's task, out of every lock.
+//! run there, in the follower's task, out of every lock. The value served expires on its own while the key fails: the
+//! follower wakes for it, in its own task, and the table knows nothing of it.
 
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
+use tokio::runtime::Handle;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::Error;
 use crate::table::{Kept, Told};
 
-/// The values that the loads of one key keep, from [`Cache::changes`](crate::Cache::changes), and their failures.
+/// The values that the reads of one key are served, from [`Cache::changes`](crate::Cache::changes), and their
+/// failures.
 ///
-/// The first [`next`](Changes::next) gives the state as it is: the value kept, or the error of the last load when it
-/// failed, with or without a value. Then come each value that differs from the one before it, by `PartialEq`, the
-/// first failure of a row of failures, and the first success after it, even with the same value.
+/// A follower is told what a read gets. The first [`next`](Changes::next) gives the value a read is served, or the
+/// error of the last load when a read would get it: the key fails with no value, or with a value that expired. Then
+/// come each value served that differs from the one before it, by `PartialEq`, the failure once no value is served,
+/// and the first value after it, even an equal one. A failure while a value is served is no change: the cache logs
+/// it at `WARN`. A failing key's value that expires is told as the failure, at its expiry.
 ///
 /// A `Changes` is a standing demand for its key's value. While one lives, the key is reloaded as a
 /// [warm](crate::Policy::warm) one is, at 9/10 of its `fresh`, and a value fresh for no time only while it is failing.
@@ -43,7 +49,7 @@ use crate::table::{Kept, Told};
 ///         while let Some(change) = changes.next().await {
 ///             match change {
 ///                 Ok(names) => println!("the containers: {names:?}"),
-///                 Err(error) => println!("the containers failed to load: {error}"),
+///                 Err(error) => println!("no containers to serve: {error}"),
 ///             }
 ///         }
 ///     });
@@ -89,14 +95,15 @@ impl<V> Changes<V> {
 }
 
 impl<V: Clone> Changes<V> {
-    /// The state as it is at the first call, then the next change: a value that differs from the one before it, the
-    /// first failure of a row, or the first success after it. `None` once the cache is dropped.
+    /// What a read gets, as it is at the first call, then at its next change: the value a read is served, which
+    /// differs from the one before it or comes after a failure, or the failure once no value is served. `None` once
+    /// the cache is dropped.
     ///
     /// # Errors
     ///
-    /// `Some(Err(error))` with the error of the last load, at the first call when that load failed, and then at the
-    /// first failure of each row of failures. The value kept stays, and the next success is told even when its value
-    /// is equal.
+    /// `Some(Err(error))` with the error of the last load, when a read would get it: the key fails with no value, or
+    /// with a value that expired. It comes once per row of failures, and at the expiry of the value while the key
+    /// fails. A failure while a value is served gives nothing.
     pub async fn next(&mut self) -> Option<Result<V, Error>> {
         loop {
             // Its cache dropped: the key's entry, which held what this follower is told, is gone.
@@ -109,40 +116,61 @@ impl<V: Clone> Changes<V> {
             self.key.call();
 
             // The `Arc`s taken out of the channel's lock, then the user's `PartialEq` and `Clone` run out of it.
-            let state = self.told.borrow_and_update().clone();
+            let Told { kept, failure } = self.told.borrow_and_update().clone();
+            let failing = failure.is_some();
+            // The value kept, unless it expired while the key fails: a read then gets the failure.
+            let served = kept.filter(|kept| !failing || kept.usable(Instant::now()));
+            // Off a runtime there is no timer to wake at the expiry, which the next pass then tells.
+            let expires = served
+                .as_ref()
+                .filter(|_| failing && Handle::try_current().is_ok())
+                .and_then(|kept| kept.usable_until());
 
-            if let Some(told) = self.tell(state) {
+            if let Some(told) = self.tell(served, failure) {
                 return Some(told);
             }
 
-            self.told.changed().await.ok()?;
+            // The next change, or the expiry of a failing key's value, which no change of the table tells.
+            match expires {
+                Some(expires) => {
+                    if let Ok(changed) = tokio::time::timeout_at(expires, self.told.changed()).await
+                    {
+                        changed.ok()?;
+                    }
+                }
+                None => self.told.changed().await.ok()?,
+            }
         }
     }
 
-    /// What `state` tells this follower, from what it gave last: nothing when it gave that state already.
-    fn tell(&mut self, state: Told<V>) -> Option<Result<V, Error>> {
-        let Told { kept, failure } = state;
+    /// What the value served, or the failure with none, tells this follower, from what it gave last: nothing when it
+    /// gave that already.
+    fn tell(
+        &mut self,
+        served: Option<Arc<Kept<V>>>,
+        failure: Option<Error>,
+    ) -> Option<Result<V, Error>> {
+        // No value served and no failure: a read waits for a load, and the follower for its end.
+        let Some(served) = served else {
+            let error = failure?;
 
-        if let Some(error) = failure {
             if matches!(self.seen, Seen::Failure) {
                 return None;
             }
 
             self.seen = Seen::Failure;
             return Some(Err(error));
-        }
-
-        let kept = kept?;
+        };
         let told = match &self.seen {
             Seen::Value(last) => {
-                !Arc::ptr_eq(last, &kept) && differ(self.same, &last.value, &kept.value)
+                !Arc::ptr_eq(last, &served) && differ(self.same, &last.value, &served.value)
             }
-            // The first state, or the first success after a failure, even with the same value.
+            // The first state, or the first value served after a failure, even an equal one.
             Seen::Nothing | Seen::Failure => true,
         };
-        let value = told.then(|| kept.value.clone());
+        let value = told.then(|| served.value.clone());
 
-        self.seen = Seen::Value(kept);
+        self.seen = Seen::Value(served);
         value.map(Ok)
     }
 }
