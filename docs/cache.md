@@ -519,8 +519,8 @@ fn main() {
   key's: the 100 ms after the last load and the wait hold, however often the key is invalidated, and its success ends
   the wait. The orphan's failure is not a demand: a warm key nobody follows is not loaded again after it. A refresh
   asked before the invalidation still loads once the orphan ends, and its value is kept: a key has one load at a time.
-  That load is the key's own, as a read or a refresh asked after the invalidation is: when it fails, a warm key is
-  tried again at the end of its wait.
+  That load is a load of the key's new entry, not an orphan, as a read or a refresh asked after the invalidation is: it
+  is a demand again when it fails, and a warm key is tried again at the end of its wait.
 - `invalidate_entries_if(predicate)` invalidates each key for which `predicate` is true. `invalidate_all()`
   invalidates every key. Both go over the shards one after the other, not all at one moment: a key made by a read
   while they run may be invalidated or kept.
