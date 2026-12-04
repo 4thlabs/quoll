@@ -140,9 +140,14 @@ where
                 // Woken early by a change that is due sooner, or by its entry dropped.
                 let _ = tokio::time::timeout_at(until, wake.notified()).await;
             }
-            Step::Load { id, ends, own } => {
+            Step::Load {
+                id,
+                ends,
+                own,
+                expires,
+            } => {
                 drop(inner);
-                load(guard, id, ends, own).await;
+                load(guard, id, ends, own, expires).await;
             }
         }
     }
@@ -150,8 +155,13 @@ where
 
 /// One load: the loader awaited and the policy chosen, a panic of either caught, then the value kept and told, and
 /// given to the readers.
-async fn load<K, V>(guard: &Guard<K, V>, id: u64, ends: Ends<V>, own: Option<Own<V>>)
-where
+async fn load<K, V>(
+    guard: &Guard<K, V>,
+    id: u64,
+    ends: Ends<V>,
+    own: Option<Own<V>>,
+    expires: Option<Instant>,
+) where
     K: Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
@@ -177,10 +187,24 @@ where
         Ok((value, policy))
     });
     // The payload is dropped the plain way: a payload whose `Drop` panics is the app's bug, as any `Drop` that panics.
-    let loaded = attempt
-        .catch_unwind()
-        .await
-        .unwrap_or_else(|_| Err(Error::panicked()));
+    let mut attempt = std::pin::pin!(attempt.catch_unwind());
+    // The value served while the key fails expires during the load: its followers are told then, not at its end.
+    let caught = match expires {
+        Some(expires) => match tokio::time::timeout_at(expires, attempt.as_mut()).await {
+            Ok(caught) => caught,
+            Err(_) => {
+                if let Some(inner) = guard.inner.upgrade() {
+                    inner
+                        .lock(guard.hash)
+                        .expired(guard.hash, &guard.key, guard.id);
+                }
+
+                attempt.await
+            }
+        },
+        None => attempt.await,
+    };
+    let loaded = caught.unwrap_or_else(|_| Err(Error::panicked()));
     // A key with no value that fails waits as its policy with no value says, which the `Expiry` gives out of the lock
     // after each failed load: the table knows, as the load ends, whether the key keeps a value, and a key that does
     // waits by its value's policy. An `Expiry` that panics there is logged, its readers keep the load's own error, and a

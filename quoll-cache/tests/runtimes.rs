@@ -3,9 +3,13 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
+
+use futures_util::FutureExt;
 
 use quoll_cache::{Cache, Policy};
 use tokio::runtime::{Builder, Runtime};
@@ -537,4 +541,121 @@ async fn an_idle_key_has_no_task_and_a_warm_key_one() {
         "one sleeping worker per warm key: {} tasks",
         metrics.num_alive_tasks()
     );
+}
+
+/// Wakes the thread that waits in `block_on`.
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// Runs `future` on this thread with no runtime: the thread parks until it is woken.
+fn block_on<F: Future>(future: F) -> F::Output {
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+
+        thread::park();
+    }
+}
+
+/// One value: the first load gives 1, and every load after it fails.
+fn down_after_one(policy: Policy) -> (Arc<AtomicU32>, Cache<u32>) {
+    let count = Arc::new(AtomicU32::new(0));
+    let value = Cache::builder().source(&count).expire_after(policy).build(
+        |count: Arc<AtomicU32>, _| async move {
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(1),
+                _ => Err("down".to_owned()),
+            }
+        },
+    );
+
+    (count, value)
+}
+
+// A follower that waits in `next()` on a thread with no runtime, on real time: its key fails while its value is
+// usable, and the value expires at 600 ms while every reload fails. The key's worker tells the expiry.
+// Model: rows 16 and 22, rule F.
+#[test]
+fn a_follower_waiting_with_no_runtime_is_told_the_expiry_of_its_failing_keys_value() {
+    let runtime = threads(1);
+    let (_count, value) = down_after_one(
+        Policy::fresh(300 * MILLISECOND)
+            .stale(300 * MILLISECOND)
+            .warm(),
+    );
+
+    runtime.block_on(async {
+        assert_eq!(value.get().await.ok(), Some(1));
+    });
+
+    let start = Instant::now();
+    let mut changes = value.changes();
+    let (send, told) = mpsc::channel();
+
+    thread::spawn(move || {
+        while let Some(item) = block_on(changes.next()) {
+            let item = item.map_err(|error| error.to_string());
+
+            if send.send((start.elapsed(), item)).is_err() {
+                return;
+            }
+        }
+    });
+
+    let first = told.recv_timeout(6 * SECOND).expect("the value");
+
+    assert_eq!(first.1, Ok(1));
+
+    let (at, second) = told.recv_timeout(6 * SECOND).expect("the expiry is told");
+
+    assert_eq!(second, Err("down".to_owned()));
+    assert!(at >= 600 * MILLISECOND, "not before the expiry: {at:?}");
+    assert_eq!(
+        runtime
+            .block_on(value.get())
+            .map_err(|error| error.to_string()),
+        Err("down".to_owned()),
+        "what a read gets then"
+    );
+}
+
+// A follower polled on a runtime built without timers, while its failing key serves a value that expires: `next()`
+// sets no timer, and waits. The key's worker, which sleeps, panics in tokio as documented.
+// Model: rows 10 and 16, rule F.
+#[test]
+fn a_follower_on_a_runtime_without_timers_does_not_panic() {
+    let runtime = Builder::new_current_thread().build().unwrap();
+    let (_count, value) = down_after_one(Policy::fresh(60 * SECOND));
+
+    runtime.block_on(async {
+        assert_eq!(value.get().await.ok(), Some(1));
+        assert!(value.refresh().await.is_err());
+
+        let mut changes = value.changes();
+
+        assert_eq!(
+            changes
+                .next()
+                .now_or_never()
+                .map(|told| told.map(Result::ok)),
+            Some(Some(Some(1))),
+            "the value served"
+        );
+
+        let second = std::panic::AssertUnwindSafe(changes.next())
+            .catch_unwind()
+            .now_or_never();
+
+        assert!(second.is_none(), "waits, with no panic");
+    });
 }

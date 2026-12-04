@@ -251,7 +251,7 @@ async fn a_value_and_a_failure_merged_tell_the_value() {
 }
 
 // Case 4: a value kept while the key fails, then expired, as the containers 180 s after their last success.
-// Model: Age, rows 4, 9 and 16, rule F.
+// Model: Age, rows 4, 9, 16 and 22, rule F.
 #[tokio::test(start_paused = true)]
 async fn a_failing_keys_value_that_expires_tells_the_failure_as_it_expires() {
     let source = Arc::new(Source::default());
@@ -285,6 +285,35 @@ async fn a_failing_keys_value_that_expires_tells_the_failure_as_it_expires() {
         Moment::new(Some("Err(down)"), None, 1, "Err(down)"),
         "a read at 200 s waits for a load"
     );
+}
+
+// Case 4, with a reload that runs across the expiry: the key's worker tells the expiry on time, not at the load's end.
+// Model: Age, rows 16 and 22, rule F.
+#[tokio::test(start_paused = true)]
+async fn a_failing_keys_value_that_expires_during_a_load_tells_the_failure_as_it_expires() {
+    let source = Arc::new(Source::default());
+    let cache = make(&source, CONTAINERS, 100);
+
+    source.set(Some("Y"));
+    cache.get(0).await.unwrap();
+
+    let loaded = Instant::now();
+    let long = Logged::new(cache.changes(0), loaded);
+
+    settle().await;
+    source.set(None);
+    source.slow(100 * SECOND);
+    // Fails at 100 s; its retry starts 2 s later and runs until 202 s, past the expiry at 180 s.
+    assert!(cache.refresh(0).await.is_err());
+    sleep(81 * SECOND).await;
+    assert_eq!(source.loads(), 3, "the retry runs");
+    assert_eq!(
+        long.told(),
+        [(0, "Ok(Y)".to_owned()), (180, "Err(down)".to_owned())],
+        "told at the expiry, during the retry"
+    );
+    sleep(30 * SECOND).await;
+    assert_eq!(long.told().len(), 2, "the retry's failure is no change");
 }
 
 // Case 5: nothing kept, the first load failed.
@@ -486,7 +515,7 @@ async fn a_card_down_for_two_hours_tells_nothing() {
 }
 
 // Case 12, the containers: their value expires 180 s after its last load.
-// Model: Age, Wait, rows 15 and 16, rule F.
+// Model: Age, Wait, rows 15, 16 and 22, rule F.
 #[tokio::test(start_paused = true)]
 async fn the_containers_down_for_two_hours_tell_the_failure_as_their_value_expires_then_their_return()
  {

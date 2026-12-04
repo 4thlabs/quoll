@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::task::Poll;
 use std::time::Duration;
 
-use futures_util::FutureExt;
 use quoll_cache::{Cache, Changes, Expiry, One, Policy};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -254,34 +253,6 @@ fn a_follower_made_with_no_runtime_keeps_its_value_warm() {
             "reloaded as a warm value"
         );
     });
-}
-
-// A follower polled on a thread with no runtime, while its key fails and serves a value that expires: it has no timer
-// to wait for the expiry with, and waits for the next change.
-// Model: a call of the key, rows 10 and 16, rule F.
-#[test]
-fn a_follower_polled_with_no_runtime_while_its_value_is_served_and_failing_does_not_panic() {
-    let source = Source::new();
-    let value = cached(Policy::fresh(60 * SECOND), &source);
-
-    paused().block_on(async {
-        value.get().await.unwrap();
-        source.fail.store(true, SeqCst);
-        assert!(value.refresh().await.is_err());
-    });
-
-    let mut tab = value.changes();
-    let told = std::thread::spawn(move || {
-        let first = tab.next().now_or_never();
-        let first = first.map(|told| told.map(|told| told.map(|value| value.version).ok()));
-        let second = tab.next().now_or_never().is_none();
-
-        (first, second)
-    })
-    .join()
-    .expect("no panic with no runtime");
-
-    assert_eq!(told, (Some(Some(Some(1))), true), "the value, then a wait");
 }
 
 // The worker of a key no longer followed.
