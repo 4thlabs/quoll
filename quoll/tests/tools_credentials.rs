@@ -1,15 +1,20 @@
 //! A route's credentials come from its caller alone: no argument of the model's, whatever its shape, carries one. A
-//! query struct written whole, through its flattened map, and a plain query struct each try to carry the key of the
-//! route's scheme, and the route reads the caller's credential or none. A header argument cannot try: the macro
-//! refuses one that a scheme of its route reads.
+//! query struct written whole, through its flattened map, a plain query struct and a header argument each try to
+//! carry the credential of the route's scheme, and the route reads the caller's credential or none. The macro refuses
+//! a header argument that the crate's schemes or the contract's read, but not one that an app's own scheme reads: it
+//! cannot know its header. The `Origin` and `Sec-Fetch-Site` that a cookie scheme's origin check reads are the
+//! caller's too.
 
 #![cfg(feature = "server")]
 
 use std::collections::BTreeMap;
 
+use http::header::{COOKIE, HOST};
+use http::request::Parts;
 use http::{HeaderMap, StatusCode};
+use quoll::openapi::SecurityScheme;
 use quoll::tools::Tools;
-use quoll::{Authenticate, Error, Response, Result};
+use quoll::{Authenticate, Error, Response, Result, Scheme, ServerScheme};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,16 +38,49 @@ pub struct Loose {
     pub extra: BTreeMap<String, String>,
 }
 
+/// An app's own scheme, a key in `X-Signature`, whose header the macro does not know.
+pub struct Signature;
+
+impl Scheme for Signature {
+    const NAME: &'static str = "Signature";
+}
+
+impl ServerScheme for Signature {
+    type Credential = String;
+
+    fn read(request: &Parts) -> Result<Option<String>> {
+        let Some(value) = request.headers.get("x-signature") else {
+            return Ok(None);
+        };
+
+        value
+            .to_str()
+            .map(|value| Some(value.to_owned()))
+            .map_err(|_| Error::unauthorized("the signature is not text"))
+    }
+
+    fn openapi() -> SecurityScheme {
+        SecurityScheme::header("X-Signature")
+    }
+}
+
 quoll::api! {
+    #[client(none)]
     pub api Vault = "/vault";
 
     pub scheme Token = query "token";
+    pub scheme Session = cookie "session";
 
     pub group Things {
         #[auth(Token)]
         GET "/plain" => plain(query filter: Plain) -> String;
         #[auth(Token)]
         GET "/loose" => loose(query filter: Loose) -> String;
+        #[auth(Signature)]
+        POST "/signed" => signed(header("X-Signature") signature: Option<String>) -> String;
+        #[auth(Session)]
+        POST "/site" => site(header("Origin") origin: Option<String>, header("Sec-Fetch-Site") site: Option<String>)
+            -> String;
     }
 }
 
@@ -68,6 +106,22 @@ impl Authenticate<Token> for App {
     }
 }
 
+impl Authenticate<Signature> for App {
+    type Caller = User;
+
+    async fn authenticate(&self, signature: String) -> Result<User> {
+        known(&signature)
+    }
+}
+
+impl Authenticate<Session> for App {
+    type Caller = User;
+
+    async fn authenticate(&self, session: String) -> Result<User> {
+        known(&session)
+    }
+}
+
 impl ThingsServer for App {
     async fn plain(&self, user: &User, _filter: Plain) -> Result<Response<String>> {
         Ok(Response::new(user.0.clone()))
@@ -83,6 +137,19 @@ impl ThingsServer for App {
 
         Ok(Response::new(format!("{} {}", user.0, keys.join("&"))))
     }
+
+    async fn signed(&self, user: &User, _signature: Option<String>) -> Result<Response<String>> {
+        Ok(Response::new(user.0.clone()))
+    }
+
+    async fn site(
+        &self,
+        user: &User,
+        _origin: Option<String>,
+        _site: Option<String>,
+    ) -> Result<Response<String>> {
+        Ok(Response::new(user.0.clone()))
+    }
 }
 
 fn tools() -> Tools {
@@ -94,13 +161,14 @@ fn tools() -> Tools {
 }
 
 /// The arguments of each tool that write the scheme's key, `secret`, where the model can write one.
-fn written_keys() -> [(&'static str, Value); 2] {
+fn written_keys() -> [(&'static str, Value); 3] {
     [
         ("things_plain", json!({ "a": "x", "token": "secret" })),
         (
             "things_loose",
             json!({ "filter": { "a": "x", "token": "secret" } }),
         ),
+        ("things_signed", json!({ "X-Signature": "secret" })),
     ]
 }
 
@@ -118,6 +186,74 @@ async fn a_key_the_model_writes_is_no_credential() {
             output.text()
         );
     }
+}
+
+#[tokio::test]
+async fn the_callers_header_wins_over_the_models_of_its_name() {
+    let tools = tools();
+    let mut caller = HeaderMap::new();
+
+    caller.insert("x-signature", "other".parse().unwrap());
+
+    let output = tools
+        .call("things_signed", json!({ "X-Signature": "secret" }), &caller)
+        .await;
+
+    assert_eq!(output.status(), Some(StatusCode::OK), "{}", output.text());
+    assert_eq!(output.text(), r#""bob""#);
+}
+
+/// The status of a call of the cookie route `things_site` with `arguments`, for a caller with the cookie and `headers`.
+async fn site(arguments: Value, headers: &[(&'static str, &'static str)]) -> Option<StatusCode> {
+    let mut caller = HeaderMap::new();
+
+    caller.insert(COOKIE, "session=secret".parse().unwrap());
+    caller.insert(HOST, "app.example.com".parse().unwrap());
+
+    for (name, value) in headers {
+        caller.insert(*name, value.parse().unwrap());
+    }
+
+    tools()
+        .call("things_site", arguments, &caller)
+        .await
+        .status()
+}
+
+#[tokio::test]
+async fn the_origin_check_of_a_cookie_route_reads_the_callers_headers() {
+    let forbidden = Some(StatusCode::FORBIDDEN);
+    let ok = Some(StatusCode::OK);
+
+    // A caller from another site is refused, as over HTTP, whatever the model writes.
+    let cross_site = [("sec-fetch-site", "cross-site")];
+
+    assert_eq!(site(json!({}), &cross_site).await, forbidden);
+    assert_eq!(
+        site(json!({ "Sec-Fetch-Site": "same-origin" }), &cross_site).await,
+        forbidden
+    );
+    assert_eq!(
+        site(json!({ "Sec-Fetch-Site": "none" }), &cross_site).await,
+        forbidden
+    );
+
+    let other_origin = [("origin", "https://evil.example.com")];
+
+    assert_eq!(
+        site(json!({ "Origin": "http://app.example.com" }), &other_origin).await,
+        forbidden
+    );
+
+    // A caller from no browser passes, whatever the model writes.
+    assert_eq!(
+        site(json!({ "Sec-Fetch-Site": "cross-site" }), &[]).await,
+        ok
+    );
+    assert_eq!(
+        site(json!({ "Origin": "https://evil.example.com" }), &[]).await,
+        ok
+    );
 }
 
 #[cfg(feature = "mcp")]

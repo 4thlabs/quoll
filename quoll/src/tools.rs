@@ -22,7 +22,8 @@
 //!   each once: `Authorization`, a header scheme's header, the whole `Cookie`, and over MCP a query scheme's key from
 //!   the endpoint's URL; with `Host`, or the authority of an HTTP/2 request, `Origin` and `Sec-Fetch-Site`. Those
 //!   credentials are the caller's alone: a scheme's key that the arguments write, as a flattened map can, is taken
-//!   out of the request first. An answer of the route is the call's [`Output`], its body as text, an error from 400
+//!   out of the request first, and so are a cookie route's `Origin` and `Sec-Fetch-Site`, which its origin check
+//!   reads. An answer of the route is the call's [`Output`], its body as text, an error from 400
 //!   on. A call never fails: an unknown tool, arguments that are not an object, or a value the client refuses to
 //!   write, as a path segment `..`, are an [`Output`] too, which tells the model what it did wrong.
 //! - **A stream**, `Events<T>` or `JsonLines<T>`, gives the items sent within a window, `{"items": [...], "ended":
