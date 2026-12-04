@@ -3,7 +3,7 @@
 
 mod read;
 
-#[cfg(feature = "client")]
+#[cfg(any(feature = "server", feature = "client"))]
 pub(crate) mod write;
 
 pub(crate) use read::{TextError, from_text};

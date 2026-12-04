@@ -11,24 +11,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::{HeaderMap, HeaderValue, StatusCode, Version, header};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::Url;
 use reqwest_middleware::ClientWithMiddleware;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::__private::content_type::{
-    self, FORM, JSON_LINES, OCTET_STREAM, PROBLEM, TEXT_UTF8, media_type_value,
-};
-use crate::__private::fields::{Field, With};
+use crate::__private::content_type::{self, JSON_LINES, OCTET_STREAM, PROBLEM};
+use crate::__private::fields::Field;
 use crate::__private::headers::{Fixed, RouteHeaders};
-use crate::__private::join::{self, Join};
+use crate::__private::join::Join;
 use crate::__private::known::{
     IsByteStream, IsBytes, IsEvents, IsForm, IsJsonLines, IsTcpTunnel, IsText,
 };
 use crate::__private::read::{Deserialized, Read};
-use crate::__private::text;
+use crate::__private::write::{Body, Parts, Writer};
 use crate::client::{CallTimeout, KeepsDeadline};
 use crate::error::BODY_LIMIT;
 use crate::{Error, ErrorKind, Problem, Result, Route};
@@ -74,14 +71,6 @@ pub const TCP: Upgrade = Upgrade {
     token: "tcp",
     gives: "TCP tunnel",
 };
-
-/// What a path parameter keeps as it is: the unreserved characters of RFC 3986. Every other byte is escaped, `/`, `?`
-/// and `%` included, so that a value is one segment and reads back as it was written.
-const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
 
 /// The origin of the api a request of a contract calls, which the client puts in its extensions beside its [`Route`]:
 /// the middleware that send a credential send it to that origin only, and so not on a redirect to another.
@@ -163,24 +152,14 @@ impl fmt::Debug for Client {
 }
 
 /// The request of one call of a route: its path, its query, its headers and its body, written from the route's
-/// arguments, then sent.
+/// arguments by a [`Writer`], then sent.
 #[derive(Debug)]
 pub struct Request<'a> {
     client: &'a Client,
     route: &'static Route,
-    path: String,
-    query: Option<String>,
-    headers: HeaderMap,
-    body: Option<Body>,
+    writer: Writer,
     timeout: Option<Duration>,
     upgrade: Option<Upgrade>,
-}
-
-/// A body, with its content type.
-#[derive(Debug)]
-struct Body {
-    content_type: HeaderValue,
-    bytes: Vec<u8>,
 }
 
 impl<'a> Request<'a> {
@@ -189,10 +168,7 @@ impl<'a> Request<'a> {
         Self {
             client,
             route,
-            path: String::new(),
-            query: None,
-            headers: HeaderMap::new(),
-            body: None,
+            writer: Writer::new(route.operation_id, route.method.clone()),
             timeout: None,
             upgrade: None,
         }
@@ -210,147 +186,58 @@ impl<'a> Request<'a> {
         write(Self::new(client, route))
     }
 
-    /// Adds `text` to the path as it is: the api's prefix, `/api`, and what the contract writes between its parameters,
-    /// `/notes`. A path left empty is `/`.
+    /// Adds `text` to the path as it is, as [`Writer::path`] does.
     #[must_use]
     pub fn path(mut self, text: &'static str) -> Self {
-        self.path.push_str(text);
+        self.writer.path(text);
         self
     }
 
-    /// Adds a `/` and `value` to the path, as one segment: the text serde writes for it, escaped.
+    /// Adds `value` to the path as one segment, as [`Writer::segment`] does.
     ///
     /// # Errors
     ///
-    /// When `value` is not written as one piece of text, as a number, a string or a unit variant are; when it is a
-    /// `None`; or when it is a segment a URL cannot hold: empty, `.` or `..`, which would call another route.
+    /// As [`Writer::segment`].
     pub fn segment<T: Serialize + ?Sized>(mut self, name: &str, value: &T) -> Result<Self> {
-        let operation_id = self.route.operation_id;
-        let text = match text::write::to_text(value) {
-            Some(Some(text)) => text,
-            Some(None) => {
-                return Err(Error::misuse(
-                    format!(
-                        "the path parameter `{name}` of `{operation_id}` is `None`, which no segment of a path stands for"
-                    ),
-                    None,
-                ));
-            }
-            None => {
-                return Err(Error::misuse(
-                    format!(
-                        "the path parameter `{name}` of `{operation_id}` is not written as text"
-                    ),
-                    None,
-                ));
-            }
-        };
-
-        if matches!(text.as_str(), "" | "." | "..") {
-            return Err(Error::misuse(
-                format!(
-                    "the path parameter `{name}` of `{operation_id}` is `{text}`, which is not a segment of a path: it would call another route"
-                ),
-                None,
-            ));
-        }
-
-        self.path.push('/');
-        self.path.extend(utf8_percent_encode(&text, SEGMENT));
+        self.writer.segment(name, value)?;
         Ok(self)
     }
 
-    /// Sets the query to `query`, written as serde_html_form writes a form: a `None` leaves its key out, a `Vec`
-    /// repeats it.
+    /// Sets the query to `query`, as [`Writer::query`] does.
     ///
     /// # Errors
     ///
-    /// When serde_html_form cannot write `query`.
+    /// As [`Writer::query`].
     pub fn query<T: Serialize>(mut self, query: &T) -> Result<Self> {
-        let query = serde_html_form::to_string(query).map_err(|error| {
-            Error::misuse(
-                format!(
-                    "the query of `{}` cannot be written",
-                    self.route.operation_id
-                ),
-                Some(Box::new(error)),
-            )
-        })?;
-
-        self.query = Some(query).filter(|query| !query.is_empty());
+        self.writer.query(query)?;
         Ok(self)
     }
 
-    /// Adds the key `key` to the query, after what [`query`](Self::query) wrote, with `values` joined into its one
-    /// value: each value's text escaped, as a path parameter's is, and the separator between them as it is,
-    /// `labels=bug,docs`. An empty list leaves the key out, as the server reads it.
+    /// Adds the key `key` to the query with `values` joined into its one value, as [`Writer::join`] does.
     ///
     /// # Errors
     ///
-    /// When a value is not written as one piece of text, is a `None`, or holds the separator, which the server would
-    /// read as two values; or when the list is one empty value, which the server would read as an empty list.
+    /// As [`Writer::join`].
     pub fn join<T: Serialize>(mut self, key: &str, join: Join, values: &[T]) -> Result<Self> {
-        let mut written = String::new();
-        let any = join::write::each_text(join, values, |first, text| {
-            // The separator as it is, which the URL escapes when it is a space, `%20`.
-            if !first {
-                written.push(join.separator());
-            }
-            written.extend(utf8_percent_encode(text, SEGMENT));
-        })
-        .map_err(|refused| {
-            let what = format!("the query key `{key}` of `{}`", self.route.operation_id);
-
-            Error::misuse(refused.message(join, &what), None)
-        })?;
-        if !any {
-            return Ok(self);
-        }
-
-        let query = self.query.get_or_insert_default();
-        if !query.is_empty() {
-            query.push('&');
-        }
-        query.extend(utf8_percent_encode(key, SEGMENT));
-        query.push('=');
-        query.push_str(&written);
+        self.writer.join(key, join, values)?;
         Ok(self)
     }
 
-    /// Sets the body to the JSON of `body`, with the route's fixed `fields` added at its top.
+    /// Sets the body to the JSON of `body`, with the route's fixed `fields`, as [`Writer::json`] does.
     ///
     /// # Errors
     ///
-    /// When `body` cannot be written as JSON, or, with fields, is not a struct or a map.
+    /// As [`Writer::json`].
     pub fn json<T: Serialize>(mut self, body: T, fields: &'static [Field]) -> Result<Self> {
-        let written = if fields.is_empty() {
-            serde_json::to_vec(&body)
-        } else {
-            serde_json::to_vec(&With::new(&body, fields))
-        };
-        let body = written.map_err(|error| {
-            Error::misuse(
-                format!(
-                    "the body of `{}` cannot be written as JSON",
-                    self.route.operation_id
-                ),
-                Some(Box::new(error)),
-            )
-        })?;
-
-        self.body = Some(Body {
-            content_type: HeaderValue::from_static(JSON),
-            bytes: body,
-        });
+        self.writer.json(&body, fields)?;
         Ok(self)
     }
 
-    /// Sets the body to the `T` of `Form<T>`, written as a form, `application/x-www-form-urlencoded`, as the query
-    /// is, with the route's fixed `fields` added to it.
+    /// Sets the body to the `T` of `Form<T>`, with the route's fixed `fields`, as [`Writer::form`] does.
     ///
     /// # Errors
     ///
-    /// When serde_html_form cannot write the form, or, with fields, the `T` is not a struct or a map.
+    /// As [`Writer::form`].
     pub fn form<F>(self, body: F, fields: &'static [Field]) -> Result<Self>
     where
         F: IsForm,
@@ -369,182 +256,77 @@ impl<'a> Request<'a> {
         F: IsForm,
         F::Value: Serialize,
     {
-        let written = if fields.is_empty() {
-            serde_html_form::to_string(body.value())
-        } else {
-            serde_html_form::to_string(With::new(body.value(), fields))
-        };
-        let body = written.map_err(|error| {
-            Error::misuse(
-                format!(
-                    "the body of `{}` cannot be written as a form",
-                    self.route.operation_id
-                ),
-                Some(Box::new(error)),
-            )
-        })?;
-
-        self.body = Some(Body {
-            content_type: HeaderValue::from_static(FORM),
-            bytes: body.into_bytes(),
-        });
+        self.writer.form(body.value(), fields)?;
         Ok(self)
     }
 
-    /// Sets the body to `body`, `text/plain` in UTF-8.
+    /// Sets the body to `body`, as [`Writer::text`] does.
     #[must_use]
     pub fn text<T: IsText>(mut self, body: T) -> Self {
-        self.body = Some(Body {
-            content_type: HeaderValue::from_static(TEXT_UTF8),
-            bytes: body.into_string().into_bytes(),
-        });
+        self.writer.text(body.into_string());
         self
     }
 
-    /// Sets the body to a copy of the borrowed `body`, `text/plain` in UTF-8.
+    /// Sets the body to a copy of the borrowed `body`, as [`Writer::text`] does.
     #[must_use]
     pub fn text_ref<T: IsText>(mut self, body: &T) -> Self {
-        self.body = Some(Body {
-            content_type: HeaderValue::from_static(TEXT_UTF8),
-            bytes: body.as_str().as_bytes().to_vec(),
-        });
+        self.writer.text(body.as_str().to_owned());
         self
     }
 
-    /// Sets the body to a copy of the borrowed `body`, of its content type.
+    /// Sets the body to a copy of the borrowed `body`, of its content type, as [`Writer::bytes`] does.
     ///
     /// # Errors
     ///
-    /// When its content type is not a media type.
-    pub fn bytes_ref<B: IsBytes>(self, body: &B) -> Result<Self> {
+    /// As [`Writer::bytes`].
+    pub fn bytes_ref<B: IsBytes>(mut self, body: &B) -> Result<Self> {
         let (bytes, content_type) = body.parts();
 
-        self.bytes_parts(bytes.to_vec(), content_type.clone())
+        self.writer.bytes(bytes.to_vec(), content_type.clone())?;
+        Ok(self)
     }
 
-    /// Sets the body to `body`, of its content type.
+    /// Sets the body to `body`, of its content type, as [`Writer::bytes`] does.
     ///
     /// # Errors
     ///
-    /// When its content type is not a media type.
-    pub fn bytes<B: IsBytes>(self, body: B) -> Result<Self> {
+    /// As [`Writer::bytes`].
+    pub fn bytes<B: IsBytes>(mut self, body: B) -> Result<Self> {
         let (bytes, content_type) = body.into_parts();
 
-        self.bytes_parts(bytes, content_type)
-    }
-
-    /// Sets the body to `bytes`, of `content_type`, which is checked to be a media type.
-    fn bytes_parts(mut self, bytes: Vec<u8>, content_type: Cow<'static, str>) -> Result<Self> {
-        let content_type = media_type_value(content_type).map_err(|content_type| {
-            Error::misuse(
-                format!(
-                    "the body of `{}` has a content type that is not a media type: {content_type:?}",
-                    self.route.operation_id
-                ),
-                None,
-            )
-        })?;
-
-        self.body = Some(Body {
-            content_type,
-            bytes,
-        });
+        self.writer.bytes(bytes, content_type)?;
         Ok(self)
     }
 
-    /// Adds the header `name` with the text serde writes for `value`, as a path parameter's; a `None` leaves it out.
+    /// Adds the header `name` with the text of `value`, as [`Writer::header`] does.
     ///
     /// # Errors
     ///
-    /// When `value` is not written as one piece of text, or its text cannot be a header's value as it is: a control
-    /// character, a line break, or a space or a tab at either end, which HTTP drops. The message does not show the
-    /// value.
+    /// As [`Writer::header`].
     pub fn header<T: Serialize + ?Sized>(mut self, name: HeaderName, value: &T) -> Result<Self> {
-        let operation_id = self.route.operation_id;
-        let Some(text) = text::write::to_text(value) else {
-            return Err(Error::misuse(
-                format!("the header `{name}` of `{operation_id}` is not written as text"),
-                None,
-            ));
-        };
-        let Some(text) = text else {
-            return Ok(self);
-        };
-
-        let blank = |c: char| c == ' ' || c == '\t';
-        if text.starts_with(blank) || text.ends_with(blank) {
-            return Err(Error::misuse(
-                format!(
-                    "the header `{name}` of `{operation_id}` starts or ends with a space or a tab, which HTTP drops: it would not read back as it was written"
-                ),
-                None,
-            ));
-        }
-
-        let value = HeaderValue::try_from(text).map_err(|_| {
-            Error::misuse(
-                format!(
-                    "the header `{name}` of `{operation_id}` holds a character a header cannot, a control character or a line break"
-                ),
-                None,
-            )
-        })?;
-
-        self.headers.append(name, value);
+        self.writer.header(name, value)?;
         Ok(self)
     }
 
-    /// Adds the fixed headers of the route, its own and its group's, then the ones it takes of `api`'s, each unless an
-    /// argument of the route already sent it: the caller's wins. A fixed `Content-Type` is the body's, whose media
-    /// type the macro has checked it keeps, and is left out of a request with no body.
+    /// Adds the fixed headers of the route and of `api`, as [`Writer::fixed`] does.
     #[must_use]
     pub fn fixed(mut self, api: &[Fixed], route: &RouteHeaders) -> Self {
-        let mut content_type = false;
-
-        for fixed in route.sent(api) {
-            let name = HeaderName::from_bytes(fixed.name.as_bytes())
-                .expect("the macro checks that a fixed header's name is a token");
-            // Checked at compile time with `headers::is_value`, which takes what `from_static` takes.
-            let value = HeaderValue::from_static(fixed.value);
-
-            if name == header::CONTENT_TYPE {
-                if let Some(body) = &mut self.body
-                    && !content_type
-                {
-                    body.content_type = value;
-                    content_type = true;
-                }
-                continue;
-            }
-
-            if !self.headers.contains_key(&name) {
-                self.headers.insert(name, value);
-            }
-        }
-
+        self.writer.fixed(api, route);
         self
     }
 
-    /// Asks for an answer of `media_type`, the route's result: what the `Accept` header says, unless the route sends
-    /// one of its own.
+    /// Asks for an answer of `media_type`, as [`Writer::accept`] does.
     #[must_use]
     pub fn accept(mut self, media_type: &'static str) -> Self {
-        if !self.headers.contains_key(header::ACCEPT) {
-            self.headers
-                .insert(header::ACCEPT, HeaderValue::from_static(media_type));
-        }
+        self.writer.accept(media_type);
         self
     }
 
-    /// Asks for `upgrade`, the protocol a route's result switches its connection to: `Connection: Upgrade`, and its
-    /// token in `Upgrade`, which no argument and no fixed header write, as HTTP's own. The answer read is then its
-    /// `101`, which [`Answer::tcp_tunnel`] checks.
+    /// Asks for `upgrade`, the protocol a route's result switches its connection to, as [`Writer::upgrade`] writes it.
+    /// The answer read is then its `101`, which [`Answer::tcp_tunnel`] checks.
     #[must_use]
     pub fn upgrade(mut self, upgrade: Upgrade) -> Self {
-        self.headers
-            .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
-        self.headers
-            .insert(header::UPGRADE, HeaderValue::from_static(upgrade.token));
+        self.writer.upgrade(upgrade.token);
         self.upgrade = Some(upgrade);
         self
     }
@@ -586,22 +368,24 @@ impl<'a> Request<'a> {
         let Self {
             client,
             route,
+            writer,
+            timeout,
+            upgrade: _,
+        } = self;
+        let Parts {
+            method,
             path,
             query,
             headers,
             body,
-            timeout,
-            upgrade: _,
-        } = self;
+        } = writer.into_parts();
         let Inner { http, base, origin } = &*client.0;
         let mut url = base.clone();
-        // The route `"/"` of an api with no prefix.
-        let path = if path.is_empty() { "/" } else { path.as_str() };
         url.set_path(&format!("{}{path}", base.path().trim_end_matches('/')));
         url.set_query(query.as_deref());
 
         let mut request = http
-            .request(route.method.clone(), url)
+            .request(method, url)
             .headers(headers)
             .with_extension(route.clone())
             .with_extension(origin.clone());
@@ -1324,6 +1108,7 @@ fn read_problem(body: &[u8]) -> Option<Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::__private::content_type::{FORM, TEXT_UTF8};
     use http::Method;
     use reqwest::ResponseBuilderExt;
 
@@ -1341,114 +1126,6 @@ mod tests {
         Client::new(url)
     }
 
-    fn segment<T: Serialize + ?Sized>(value: &T) -> Result<String> {
-        let client = client("http://localhost").expect("a valid url");
-
-        Request::new(&client, &ROUTE)
-            .segment("id", value)
-            .map(|call| call.path)
-    }
-
-    #[test]
-    fn a_segment_escapes_all_but_the_unreserved_characters() {
-        let cases = [
-            ("a/b", "/a%2Fb"),
-            ("what?", "/what%3F"),
-            ("50%", "/50%25"),
-            ("milk jar", "/milk%20jar"),
-            ("a+b&c=d#e", "/a%2Bb%26c%3Dd%23e"),
-            ("é", "/%C3%A9"),
-            ("v1.2-beta_3~", "/v1.2-beta_3~"),
-            (".hidden", "/.hidden"),
-        ];
-
-        for (value, path) in cases {
-            assert_eq!(segment(value).expect("a segment").as_str(), path, "{value}");
-        }
-    }
-
-    #[test]
-    fn a_segment_is_the_text_serde_writes() {
-        #[derive(Serialize)]
-        #[serde(rename_all = "snake_case")]
-        enum Shelf {
-            KitchenTop,
-        }
-
-        assert_eq!(segment(&-3_i64).expect("a number"), "/-3");
-        assert_eq!(
-            segment(&u128::MAX).expect("a u128"),
-            format!("/{}", u128::MAX)
-        );
-        assert_eq!(
-            segment(&i128::MIN).expect("an i128"),
-            format!("/{}", i128::MIN)
-        );
-        assert_eq!(segment(&1.5_f64).expect("a float"), "/1.5");
-        assert_eq!(segment(&'é').expect("a char"), "/%C3%A9");
-        assert_eq!(segment(&true).expect("a bool"), "/true");
-        assert_eq!(
-            segment(&Shelf::KitchenTop).expect("a unit variant"),
-            "/kitchen_top"
-        );
-    }
-
-    #[test]
-    fn a_value_that_would_call_another_route_is_refused() {
-        for value in ["", ".", ".."] {
-            let error = segment(value).expect_err("not a segment");
-
-            assert_eq!(error.status(), None);
-            assert!(error.to_string().contains("not a segment"), "{error}");
-        }
-        assert!(
-            segment(&[1, 2])
-                .expect_err("not text")
-                .to_string()
-                .contains("not written as text")
-        );
-        assert!(
-            segment(&None::<i64>)
-                .expect_err("no segment")
-                .to_string()
-                .contains("`id` of `notes_get` is `None`")
-        );
-    }
-
-    #[test]
-    fn a_query_leaves_none_out_and_repeats_a_vec() {
-        #[derive(Serialize)]
-        struct Query {
-            contains: Option<String>,
-            page: Option<u32>,
-            tag: Vec<String>,
-        }
-        let client = client("http://localhost").expect("a valid url");
-        let query = |query: &Query| {
-            Request::new(&client, &ROUTE)
-                .query(query)
-                .expect("a query")
-                .query
-        };
-
-        let full = Query {
-            contains: Some("milk jar".into()),
-            page: Some(2),
-            tag: vec!["a".into(), "b&c".into()],
-        };
-        let empty = Query {
-            contains: None,
-            page: None,
-            tag: Vec::new(),
-        };
-
-        assert_eq!(
-            query(&full).as_deref(),
-            Some("contains=milk+jar&page=2&tag=a&tag=b%26c")
-        );
-        assert_eq!(query(&empty), None);
-    }
-
     /// What a request holds once written: its path, its query, its headers in order, and its body's content type and
     /// text.
     type Written = (
@@ -1458,10 +1135,16 @@ mod tests {
         Option<(String, String)>,
     );
 
-    /// What `request` holds.
-    fn written(request: &Request<'_>) -> Written {
-        let headers = request
-            .headers
+    /// What `request` holds, as it is sent.
+    fn written(request: Request<'_>) -> Written {
+        let Parts {
+            method,
+            path,
+            query,
+            headers,
+            body,
+        } = request.writer.into_parts();
+        let headers = headers
             .iter()
             .map(|(name, value)| {
                 (
@@ -1470,17 +1153,18 @@ mod tests {
                 )
             })
             .collect();
-        let body = request.body.as_ref().map(|body| {
+        let body = body.map(|body| {
             (
                 body.content_type
                     .to_str()
                     .expect("visible ASCII")
                     .to_owned(),
-                String::from_utf8(body.bytes.clone()).expect("UTF-8"),
+                String::from_utf8(body.bytes).expect("UTF-8"),
             )
         });
 
-        (request.path.clone(), request.query.clone(), headers, body)
+        assert_eq!(method, ROUTE.method);
+        (path, query, headers, body)
     }
 
     /// The request of a route with a path segment, a query, a joined query key, a header and a body with a fixed
@@ -1521,7 +1205,7 @@ mod tests {
             .fixed(API, &route)
             .accept(JSON);
 
-        written(&request)
+        written(request)
     }
 
     /// The fixed `Content-Type` of a route of JSON, which its body takes.

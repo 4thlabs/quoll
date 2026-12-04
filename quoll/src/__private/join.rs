@@ -5,7 +5,7 @@ use serde::de::{self, Deserialize, DeserializeOwned, Deserializer};
 
 use crate::__private::text::{self, TextError};
 
-#[cfg(feature = "client")]
+#[cfg(any(feature = "server", feature = "client"))]
 pub(crate) mod write;
 
 /// The separator of a list joined into one query value, one of the three styles OpenAPI describes.
