@@ -29,6 +29,9 @@ pub(crate) mod text;
 #[cfg(any(feature = "server", feature = "client"))]
 pub mod read;
 
+#[cfg(any(feature = "server", feature = "client"))]
+pub mod write;
+
 #[cfg(feature = "server")]
 pub mod server;
 

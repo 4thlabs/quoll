@@ -227,8 +227,11 @@ impl Error {
     /// A client given what it cannot use, a URL that is not one or a value it cannot write: the mistake of the code
     /// that called it, which a handler returning it answers with a 500.
     #[cfg_attr(
-        not(feature = "client"),
-        expect(dead_code, reason = "only the client builds it")
+        not(any(feature = "server", feature = "client")),
+        expect(
+            dead_code,
+            reason = "only the client and the writer of its requests build it"
+        )
     )]
     pub(crate) fn misuse(
         message: impl Into<String>,
