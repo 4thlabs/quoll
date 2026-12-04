@@ -142,7 +142,7 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
   alone, not a value's reloads.
 - **Warm**: a follower or a warm policy is a standing demand for the key's value. A key is warm when it has a
   follower, or when the policy in its Value is `warm()`: the policy of the value kept, or with no value the policy of
-  no value of its last failed load. A `fresh` of zero is never warm. A followed key with no value is warm too, and so
+  no value in its Value. A `fresh` of zero is never warm. A followed key with no value is warm too, and so
   is a followed value fresh for no time while it is failing. The policy in the Value goes with the value: an
   invalidation or an eviction ends the demand of a key nobody follows.
 - **Reload time**: a warm value reloads when its last load ended, plus a delay. That delay is 9/10 of `fresh`, or the
