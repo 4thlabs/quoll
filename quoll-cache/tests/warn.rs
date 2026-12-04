@@ -6,7 +6,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use quoll_cache::{Cache, Policy};
+use quoll_cache::{Cache, Expiry, One, Policy};
 use tokio::sync::watch;
 use tokio::time::{Instant, advance, sleep};
 use tracing_subscriber::util::SubscriberInitExt;
@@ -141,6 +141,39 @@ async fn a_source_that_fails_at_once_is_asked_five_times_in_its_first_minute_wha
         tried(),
         (6, 6),
         "then at 602 s: a stale read starts nothing in the wait"
+    );
+}
+
+/// A policy that needs a value: it panics with none.
+struct NeedsValue;
+
+impl Expiry<u32> for NeedsValue {
+    fn policy(&self, _: &One, value: Option<&u32>) -> Policy {
+        assert!(value.is_some(), "the expiry needs a value");
+        Policy::fresh(60 * SECOND)
+    }
+}
+
+// An `Expiry` that panics when it is asked with no value is logged at `WARN`, and its reader keeps the load's error.
+// Model: row 17, an `Expiry` that panics.
+#[tokio::test(start_paused = true)]
+async fn an_expiry_that_panics_with_no_value_is_logged_at_warn() {
+    let logs = Logs::default();
+    let _logging = logging(&logs);
+    let value: Cache<u32> = Cache::builder()
+        .expire_after(NeedsValue)
+        .build(|(), _| async { Err::<u32, _>("the source is down".to_owned()) });
+    let error = value.get().await.unwrap_err();
+
+    assert!(!error.is_panic());
+    assert_eq!(error.to_string(), "the source is down");
+    assert!(
+        logs.text().contains("WARN")
+            && logs
+                .text()
+                .contains("the expiry of a key with no value panicked"),
+        "{}",
+        logs.text()
     );
 }
 

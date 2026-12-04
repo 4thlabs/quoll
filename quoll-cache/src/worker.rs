@@ -5,8 +5,8 @@
 //! left to do. There is no other task. An idle key costs none, and a warm or followed key one that sleeps.
 //!
 //! The table decides each step, under the lock. The user's code runs out of it, and a panic in it is caught: the
-//! key's `Clone`, the loader and the expiry in one `catch_unwind`, the expiry of a key with no value after a failed load
-//! in another, and the `Display` of a failure logged in a third.
+//! key's `Clone`, the loader and the expiry in one `catch_unwind`, the expiry asked with no value after a failed load in
+//! another, logged at `WARN`, and the `Display` of a failure logged in a third.
 //! The `Drop` of what a load replaced runs out of the lock too, and is not caught: a `Drop` that panics is the app's
 //! bug. It ends the worker as a panic does, and the key's work waits for the key's next call. What follows the
 //! changes is told by the table, under the lock, as the load ends: what runs after the lock is the user's code alone,
@@ -181,26 +181,17 @@ where
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(Error::panicked()));
-    // A followed key with no value that fails waits as its policy with no value says, which the `Expiry` gives out of
-    // the lock: a key nobody follows retries nothing, and its `Expiry` is not asked. An `Expiry` that panics there
-    // makes the load's answer a panic, and the key waits as a cache with no `expire_after` does.
-    let wants_cold = loaded.is_err()
-        && guard.inner.upgrade().is_some_and(|inner| {
-            inner
-                .lock(guard.hash)
-                .wants_cold(guard.hash, &guard.key, id)
-        });
-    let (loaded, cold) = match loaded {
-        Err(error) if wants_cold => {
-            let cold = panic::catch_unwind(AssertUnwindSafe(|| chooser(key, None)));
-
-            match cold {
-                Ok(policy) => (Err(error), Some(policy)),
-                Err(_) => (Err(Error::panicked()), Some(Policy::FOREVER)),
-            }
-        }
-        loaded => (loaded, None),
-    };
+    // A key with no value that fails waits as its policy with no value says, which the `Expiry` gives out of the lock
+    // after each failed load: the table knows, as the load ends, whether the key keeps a value. An `Expiry` that panics
+    // there is logged, its readers keep the load's own error, and the key waits as a cache with no `expire_after` does.
+    let cold = loaded.is_err().then(|| {
+        panic::catch_unwind(AssertUnwindSafe(|| chooser(key, None))).unwrap_or_else(|_| {
+            tracing::warn!(
+                "the expiry of a key with no value panicked: its wait is the default policy's"
+            );
+            Policy::FOREVER
+        })
+    });
     let now = Instant::now();
     let outcome = loaded.map(|(value, policy)| Arc::new(Kept::new(value, now, policy)));
     let mut removed = Vec::new();
