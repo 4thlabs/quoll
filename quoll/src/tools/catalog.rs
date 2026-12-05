@@ -93,12 +93,16 @@ pub(super) struct Catalog {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Exposed(Vec<Arc<Tool>>);
 
-impl Exposed {
-    /// The exposed tool named `name`: none for a tool that does not exist or is not exposed, alike.
-    pub(super) fn named(&self, name: &str) -> Option<&Arc<Tool>> {
-        self.0.iter().find(|tool| tool.name == name)
-    }
+/// The tool of `exposed` named `name`: none for a tool that does not exist or is not exposed, alike. The one lookup of
+/// a call's tool, through [`Tools::call`](super::Tools::call) and over MCP.
+pub(super) fn named<'a>(
+    exposed: impl IntoIterator<Item = &'a Arc<Tool>>,
+    name: &str,
+) -> Option<&'a Arc<Tool>> {
+    exposed.into_iter().find(|tool| tool.name == name)
+}
 
+impl Exposed {
     /// The exposed tools, in the order of the document.
     pub(super) fn iter(&self) -> impl Iterator<Item = &Arc<Tool>> {
         self.0.iter()

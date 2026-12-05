@@ -31,7 +31,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Map, Value, json};
 
 use super::call::{self, Caller, Credentials, Delivery, Progress};
-use super::catalog::{Catalog, Exposed, Scheme, Tool};
+use super::catalog::{self, Catalog, Exposed, Scheme, Tool};
 use super::output::{Output, unknown_tool};
 use super::{Error, ErrorKind, Limits, Tools};
 use crate::__private::auth;
@@ -55,8 +55,9 @@ impl Tools {
     ///
     /// An origin is written as [`server::cors`](crate::server::cors) reads it, `https://claude.ai` or
     /// `http://localhost:5173`, and `https://*.example.com` stands for the subdomains of `example.com`, at any depth,
-    /// the domain itself not included. An empty list refuses every browser. The list is the endpoint's own: a page of another
-    /// origin that calls the endpoint also needs it in `server::cors`, which answers the preflight of its JSON.
+    /// the domain itself not included. An empty list refuses every browser. The list is the endpoint's own: a page of
+    /// another origin that calls the endpoint also needs it in `server::cors`, which answers the preflight of its
+    /// JSON.
     ///
     /// `definitions()` and `call()` read no `Origin`.
     ///
@@ -475,7 +476,7 @@ impl Gate {
         let ClientRequest::CallToolRequest(call) = request_message.request else {
             return None;
         };
-        let tool = self.exposed.named(call.params.name.as_ref())?;
+        let tool = catalog::named(self.exposed.iter(), call.params.name.as_ref())?;
         let challenge = sign_in.challenge_for(tool, request)?;
 
         (!tool.public && !carries_credential(request, tool)).then_some((tool, challenge))
@@ -588,7 +589,7 @@ impl ServerHandler for Bridge {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let shared = &self.0;
-        let Some(tool) = shared.exposed.named(&request.name) else {
+        let Some(tool) = catalog::named(shared.exposed.iter(), &request.name) else {
             return Err(ErrorData::invalid_params(unknown_tool(&request.name), None));
         };
         let parts = context.extensions.get::<Parts>();

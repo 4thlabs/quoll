@@ -90,13 +90,16 @@ impl Output {
         self.text
     }
 
-    /// The status the route answered, which a stream that fails after its 200 replaces with its problem's; `None`
-    /// when no route answered: a stream's window that ended before its head, which is no error, or a mistake of the
-    /// model's. That is an unknown tool, arguments that serde cannot write as JSON, with serde's reason, or that are
-    /// not an object, a window that is not a number, a text body that is `null`, a list or an object, or a value the
-    /// contract's client refuses to write. That is a path argument that is missing, `null`, empty, `.` or `..`; a header argument with a line break
-    /// or a blank at either end; a query value or a form field that nests an object; or a joined value that holds its
-    /// separator.
+    /// The status the route answered, which a stream that fails after its 200 replaces with its problem's, or the
+    /// 503 of the caller's deadline when it ended the call, the route sent or not: the end's own answer, as [the time
+    /// bound of a call](super#the-time-bound-of-a-call) says.
+    ///
+    /// `None` when no route answered and no deadline ended the call: a stream's window that ended before its head,
+    /// which is no error, or a mistake of the model's. That is an unknown tool, arguments that serde cannot write as
+    /// JSON, with serde's reason, or that are not an object, a window that is not a number, a text body that is
+    /// `null`, a list or an object, or a value the contract's client refuses to write. That is a path argument that
+    /// is missing, `null`, empty, `.` or `..`; a header argument with a line break or a blank at either end; a query
+    /// value or a form field that nests an object; or a joined value that holds its separator.
     ///
     /// An app tells with it a token that expired, a 401, from a mistake of the model's.
     pub fn status(&self) -> Option<StatusCode> {
