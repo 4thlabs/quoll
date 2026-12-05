@@ -583,22 +583,19 @@ fn down_after_one(policy: Policy) -> (Arc<AtomicU32>, Cache<u32>) {
 }
 
 // A follower that waits in `next()` on a thread with no runtime, on real time: its key fails while its value is
-// usable, and the value expires at 600 ms while every reload fails. The key's worker tells the expiry.
+// usable, and the value expires 2 s after its load while every reload fails. The key's worker tells the expiry. The
+// time counts from before the load, so that the expiry is 2 s after it at least, whenever this thread resumes.
 // Model: rows 16 and 22, rule F.
 #[test]
 fn a_follower_waiting_with_no_runtime_is_told_the_expiry_of_its_failing_keys_value() {
     let runtime = threads(1);
-    let (_count, value) = down_after_one(
-        Policy::fresh(300 * MILLISECOND)
-            .stale(300 * MILLISECOND)
-            .warm(),
-    );
+    let (_count, value) = down_after_one(Policy::fresh(SECOND).stale(SECOND).warm());
+    let start = Instant::now();
 
     runtime.block_on(async {
         assert_eq!(value.get().await.ok(), Some(1));
     });
 
-    let start = Instant::now();
     let mut changes = value.changes();
     let (send, told) = mpsc::channel();
 
@@ -619,7 +616,7 @@ fn a_follower_waiting_with_no_runtime_is_told_the_expiry_of_its_failing_keys_val
     let (at, second) = told.recv_timeout(6 * SECOND).expect("the expiry is told");
 
     assert_eq!(second, Err("down".to_owned()));
-    assert!(at >= 600 * MILLISECOND, "not before the expiry: {at:?}");
+    assert!(at >= 2 * SECOND, "not before the expiry: {at:?}");
     assert_eq!(
         runtime
             .block_on(value.get())
@@ -698,8 +695,9 @@ fn a_key_nobody_follows_that_fails_reloads_on_a_runtime_without_timers() {
 }
 
 // A limit: a follower made and polled on a thread with no runtime, on a key with no worker, as the key is not warm and
-// its last load ended. Its value expires at 2 s while the key fails: the follower is told at the key's next call from
-// a runtime, as its loads wait for one. The value is usable long enough for a loaded machine to give it first.
+// its last load ended and its worker exited. Its value expires at 2 s while the key fails: the follower is told at the
+// key's next call from a runtime, as its loads wait for one. The value is usable long enough for a loaded machine to
+// give it first.
 // Model: rows 5, 10 and 22, rule F.
 #[test]
 fn a_follower_with_no_runtime_on_a_key_with_no_worker_is_told_the_expiry_at_its_next_call() {
@@ -709,6 +707,17 @@ fn a_follower_with_no_runtime_on_a_key_with_no_worker_is_told_the_expiry_at_its_
     runtime.block_on(async {
         assert_eq!(value.get().await.ok(), Some(1));
         assert!(value.refresh().await.is_err());
+
+        // The worker of the refresh exits once its load is told: a follower made before then would keep it.
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let exited = timeout(6 * SECOND, async {
+            while metrics.num_alive_tasks() != 0 {
+                sleep(MILLISECOND).await;
+            }
+        })
+        .await;
+
+        assert!(exited.is_ok(), "the key's worker exits");
     });
 
     let mut changes = value.changes();

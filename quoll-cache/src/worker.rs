@@ -141,9 +141,14 @@ where
                 // Woken early by a change that is due sooner, or by its entry dropped.
                 let _ = tokio::time::timeout_at(until, wake.notified()).await;
             }
-            Step::Load { id, ends, own } => {
+            Step::Load {
+                id,
+                ends,
+                own,
+                until,
+            } => {
                 drop(inner);
-                load(guard, wake, id, ends, own).await;
+                load(guard, wake, id, ends, own, until).await;
             }
         }
     }
@@ -151,8 +156,14 @@ where
 
 /// One load: the loader awaited and the policy chosen, a panic of either caught, then the value kept and told, and
 /// given to the readers.
-async fn load<K, V>(guard: &Guard<K, V>, wake: &Notify, id: u64, ends: Ends<V>, own: Option<Own<V>>)
-where
+async fn load<K, V>(
+    guard: &Guard<K, V>,
+    wake: &Notify,
+    id: u64,
+    ends: Ends<V>,
+    own: Option<Own<V>>,
+    mut until: Option<Instant>,
+) where
     K: Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
@@ -180,15 +191,11 @@ where
     // The payload is dropped the plain way: a payload whose `Drop` panics is the app's bug, as any `Drop` that panics.
     let mut attempt = std::pin::pin!(attempt.catch_unwind());
     // While it runs, the worker waits as it sleeps: on the table's deadline, the expiry of a followed failing key's
-    // value, and on a rouse, which a follower made during the load gives. At each wake it tells the state as it is.
-    // The load is polled first: a load that ends as the timer fires ends, and its end tells the state.
+    // value, and on a rouse, which a follower made during the load gives. At each wake it tells the state as it is,
+    // and takes the deadline again. The first deadline is the one its step gave, under the same lock: a rouse since
+    // then left its permit in `wake`. The load is polled first: a load that ends as the timer fires ends, and its end
+    // tells the state.
     let caught = loop {
-        let until = match guard.inner.upgrade() {
-            Some(inner) => inner
-                .lock(guard.hash)
-                .waits(guard.hash, &guard.key, guard.id),
-            None => None,
-        };
         // No timer when there is no deadline: a key nobody follows needs none, on a runtime without timers too.
         let mut sleep = until.map(|until| Box::pin(tokio::time::sleep_until(until)));
         let mut notified = std::pin::pin!(wake.notified());
@@ -212,6 +219,13 @@ where
         if let Some(caught) = woke {
             break caught;
         }
+
+        until = match guard.inner.upgrade() {
+            Some(inner) => inner
+                .lock(guard.hash)
+                .waits(guard.hash, &guard.key, guard.id),
+            None => None,
+        };
     };
     let loaded = caught.unwrap_or_else(|_| Err(Error::panicked()));
     // A key with no value that fails waits as its policy with no value says, which the `Expiry` gives out of the lock
