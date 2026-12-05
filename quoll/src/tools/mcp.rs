@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{MatchedPath, NestedPath, OriginalUri};
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -18,7 +17,7 @@ use axum::routing::get;
 use futures_util::StreamExt;
 use http::header::{CACHE_CONTROL, ORIGIN, WWW_AUTHENTICATE};
 use http::request::Parts;
-use http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode};
+use http::{HeaderValue, Method, StatusCode};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientJsonRpcMessage, ClientRequest,
     ContentBlock, Implementation, InitializeResult, JsonRpcMessage, ListToolsResult, MetaObject,
@@ -470,12 +469,7 @@ impl Gate {
 /// route, read as each of its schemes reads it. The route checks it, and a credential it reads as none is none here
 /// too.
 fn carries_credential(request: &Parts, tool: &Tool) -> bool {
-    let caller = Caller::new(
-        request.headers.clone(),
-        request.uri.query().unwrap_or_default().to_owned(),
-        Extensions::new(),
-        None,
-    );
+    let caller = Caller::of(request);
     let passed = holding(&passed(tool, &caller));
 
     tool.schemes.iter().any(|(_, scheme)| {
@@ -594,8 +588,8 @@ impl ServerHandler for Bridge {
         };
         let parts = context.extensions.get::<Parts>();
         let caller = match parts {
-            Some(parts) => caller(parts),
-            None => Caller::of_headers(&HeaderMap::new()),
+            Some(parts) => Caller::of(parts),
+            None => Caller::of(&http::Request::new(()).into_parts().0),
         };
         let mut progress = McpProgress {
             peer: context.peer.clone(),
@@ -638,26 +632,6 @@ impl ServerHandler for Bridge {
 
         Ok(result.into())
     }
-}
-
-/// The caller of a call made through `request`, the MCP request: its headers, its query, its host, the authority of
-/// its URI when it has no `Host`, as over HTTP/2, and its extensions, but the paths axum matched for it and the path it
-/// is nested under, which would be joined to the route's.
-fn caller(request: &Parts) -> Caller {
-    let mut extensions = request.extensions.clone();
-    let host = auth::authority(request).and_then(|host| HeaderValue::from_str(host.as_str()).ok());
-
-    // What axum wrote of the MCP request's own path: the route's request has its own, and is not nested. The nest's
-    // path parameters stay, as axum does not name their type, but a route reads its own by name.
-    extensions.remove::<MatchedPath>();
-    extensions.remove::<OriginalUri>();
-    extensions.remove::<NestedPath>();
-    Caller::new(
-        request.headers.clone(),
-        request.uri.query().unwrap_or_default().to_owned(),
-        extensions,
-        host,
-    )
 }
 
 /// The bytes of `body`, an MCP request's: a 413 past [`REQUEST_LIMIT`], and a 400 when it cannot be read, as when its

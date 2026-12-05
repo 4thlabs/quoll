@@ -21,7 +21,6 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.14.0", features = 
 ## Routes as tools
 
 ```rust
-use http::HeaderMap;
 use quoll::tools::{Format, Tools};
 use quoll::{Authenticate, Bearer, Error, Response, Result};
 use serde_json::json;
@@ -82,9 +81,10 @@ async fn main() -> anyhow::Result<()> {
         }])
     );
 
-    let mut caller = HeaderMap::new();
+    // Out of a request, the head of an empty one is the caller.
+    let (mut caller, ()) = http::Request::new(()).into_parts();
 
-    caller.insert("authorization", "Bearer ana-token".parse()?);
+    caller.headers.insert("authorization", "Bearer ana-token".parse()?);
 
     let output = tools.call("notes_get", json!({ "id": 3 }), &caller).await;
 
@@ -193,28 +193,28 @@ The `Output` holds the answer:
 
 A tool that is not exposed answers word for word like one that does not exist, `Unknown tool: notes_remove`.
 
-`caller` holds the headers of the user the agent acts for. The route reads its credentials there, as it would from
-the user's own request:
+`caller` is the head of the request of the user the agent acts for, `http::request::Parts`, as an axum handler takes
+it. The route reads it as it would read the user's own request, by the rule of the MCP endpoint:
 
 - the credentials of the route's own schemes, each once: `Authorization`, a header scheme's header, and the whole
-  `Cookie` as the caller sent it. A route gets none of a scheme it does not take, and a route with no `#[auth]` none
-  at all;
-- `Host`, `Origin` and `Sec-Fetch-Site`, so that a cookie route's origin check holds.
+  `Cookie` as the caller sent it, and a query scheme's key from the URI's query. A route gets none of a scheme it does
+  not take, and a route with no `#[auth]` none at all;
+- `Host`, or the URI's authority when there is none, as over HTTP/2, `Origin` and `Sec-Fetch-Site`, so that a cookie
+  route's origin check holds;
+- the extensions of the request, but the paths axum matched for it and the path it is nested under.
 
 No other header is passed on. A header argument of the route wins over the caller's header of its name, except
-`Origin` and `Sec-Fetch-Site` on a cookie route: its origin check reads the caller's. A query scheme's key is no
-header: `call()` cannot pass it on, and only the MCP endpoint does, from its URL.
+`Origin` and `Sec-Fetch-Site` on a cookie route: its origin check reads the caller's.
 
-Over HTTP/2, a request names its host in its URI's authority, not in a header. Add it as `Host` to the headers you
-give, as `Tools::call` shows: without it, a cookie route refuses a request that sends `Origin`, with a 403.
+A header a scheme of the route reads is never fixed: the macro refuses it for quoll's schemes and the contract's.
+For an app's own scheme, the tools bridge drops it and passes the caller's.
 
 The credentials are the caller's alone. The model can write a scheme's key in a query struct that takes any key,
 with a flattened map: the call takes it out of the request before it adds the caller's. A header that a scheme of
 the route reads is no argument of its tool.
 
-The route's request carries none of the extensions of a request of the app's: no `RequestId`, and no deadline of
-`server::timeout`. A call made in a handler runs under that request's own timeout; one made elsewhere is bounded by
-what awaits it.
+A call made in a handler so gets the handler's `RequestId`, and ends at the deadline of its `server::timeout`: past
+it, the call answers that 503 as an error of the tool. A call made out of a request is bounded by what awaits it.
 
 The future that `call()` returns is `Send` and `'static`: it holds nothing it was given, so it can be spawned.
 
@@ -308,10 +308,10 @@ transport at `path`:
 - **Stateless**: no session, so any instance of the server answers any message.
 - **In server-sent events**: a stream sends one progress notification per item it reads, when the client asks for
   progress.
-- **The route sees the MCP request**: its credentials for the route's schemes, as above, the key of a query scheme
-  from the endpoint's URL included, and a clone of each of its extensions, the `RequestId` included. Its `Host` is the
-  MCP request's, or the authority of its URI over HTTP/2, which sends no `Host`. The layers of the server run once, on
-  the MCP request.
+- **The route sees the MCP request**, read as `call()` reads its caller: its credentials for the route's schemes, the
+  key of a query scheme from the endpoint's URL included, and a clone of each of its extensions, the `RequestId`
+  included. Its `Host` is the MCP request's, or the authority of its URI over HTTP/2, which sends no `Host`. The layers
+  of the server run once, on the MCP request.
 - **The deadline holds**: a call that is not a stream is bounded by the server's `server::timeout`, counted from the
   MCP request's start, and its 503 is an error of the tool. A stream tool's call is bounded by its window instead,
   its head included.

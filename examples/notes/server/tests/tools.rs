@@ -1,4 +1,4 @@
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{Request, StatusCode, request::Parts};
 use notes_server::User;
 use quoll::tools::Format;
 use serde_json::{Value, json};
@@ -41,9 +41,11 @@ async fn a_tool_call_carries_the_users_token() -> anyhow::Result<()> {
         name: "ana".into(),
     });
     let tools = notes_server::tools(&notes_server::router(app))?;
-    let mut caller = HeaderMap::new();
+    let (mut caller, ()) = Request::new(()).into_parts();
 
-    caller.insert("authorization", format!("Bearer {token}").parse()?);
+    caller
+        .headers
+        .insert("authorization", format!("Bearer {token}").parse()?);
 
     let created = tools
         .call(
@@ -62,10 +64,13 @@ async fn a_tool_call_carries_the_users_token() -> anyhow::Result<()> {
 
     assert_eq!(serde_json::from_str::<Value>(read.text())?["title"], "Milk");
 
-    let refused = tools
-        .call("notes_get", json!({ "id": 1 }), &HeaderMap::new())
-        .await;
+    let refused = tools.call("notes_get", json!({ "id": 1 }), &nobody()).await;
 
     assert_eq!(refused.status(), Some(StatusCode::UNAUTHORIZED));
     Ok(())
+}
+
+/// The head of an empty request: a caller with no credential.
+fn nobody() -> Parts {
+    Request::new(()).into_parts().0
 }

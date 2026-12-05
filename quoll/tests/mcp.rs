@@ -762,7 +762,7 @@ async fn a_tools_deadline_counts_from_the_mcp_requests_start() {
     let started = std::time::Instant::now();
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
 
-    // The client sends its body 600 ms after its head, which the endpoint reads whole before the call.
+    // The client sends its body 900 ms after its head, which the endpoint reads whole before the call.
     let head = format!(
         "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAccept: application/json, text/event-stream\r\n\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
@@ -770,7 +770,7 @@ async fn a_tools_deadline_counts_from_the_mcp_requests_start() {
     );
 
     stream.write_all(head.as_bytes()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
     stream.write_all(body.as_bytes()).await.unwrap();
 
     let mut answer = Vec::new();
@@ -783,13 +783,41 @@ async fn a_tools_deadline_counts_from_the_mcp_requests_start() {
         answer.extend_from_slice(&buffer[..read]);
     }
 
-    // The route's 503 comes at the request's deadline, 1 s from its start, not 1 s from the call's.
+    // The route's 503 comes at the request's deadline, 1 s from its start, not at 1.9 s, 1 s from the call's.
     assert!(String::from_utf8_lossy(&answer).contains("503"));
     assert!(
-        started.elapsed() < Duration::from_millis(1300),
+        started.elapsed() < Duration::from_millis(1600),
         "{:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn a_tools_503_names_the_deadline_that_ends_it() {
+    // A layer of 1 s, then 500 ms later one of 800 ms: the first ends the call, at 1 s, before the second, at 1.3 s.
+    let delay = axum::middleware::from_fn(
+        |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            next.run(request).await
+        },
+    );
+    let api = router()
+        .merge(tools().all().mcp("/mcp").expect("the endpoint is served"))
+        .layer(server::timeout(Duration::from_millis(800)))
+        .layer(delay)
+        .layer(server::timeout(Duration::from_secs(1)));
+    let url = quoll::test::spawn(api).await;
+    let response = post_at(
+        &format!("{url}/mcp"),
+        &tools_call("schemes_slow", json!({})),
+        &[],
+    )
+    .await;
+    let result = answer(response).await;
+    let text = result["result"]["content"][0]["text"].as_str().unwrap();
+
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    assert!(text.contains("longer than 1s"), "{text}");
 }
 
 #[tokio::test]

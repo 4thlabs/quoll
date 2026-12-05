@@ -81,14 +81,26 @@ impl<'a> Places<'a> {
 /// What the contract says, read once.
 #[derive(Debug)]
 pub(super) struct Catalog {
-    /// Every route, in the order of the document's paths and methods, the routes of bytes included.
+    /// Every tool, in the order of the document's paths and methods: no route of bytes, so that no lookup of a tool
+    /// meets one.
     pub(super) tools: Vec<Arc<Tool>>,
+    /// The routes of bytes, which are never tools, kept for the error of the steps that name one.
+    bytes: Vec<BytesRoute>,
     /// The document's `info`.
     #[cfg_attr(
         not(feature = "mcp"),
         expect(dead_code, reason = "the MCP endpoint says it to its clients")
     )]
     pub(super) info: Info,
+}
+
+/// A route of bytes, which is never a tool.
+#[derive(Debug)]
+struct BytesRoute {
+    id: &'static str,
+    group: &'static str,
+    /// Why it is never a tool.
+    reason: &'static str,
 }
 
 /// The document's `info`.
@@ -134,8 +146,6 @@ pub(super) struct Tool {
     pub(super) arguments: Vec<Argument>,
     pub(super) body: Option<Body>,
     pub(super) stream: Option<Stream>,
-    /// Why the route is never a tool: it reads or writes bytes.
-    pub(super) binary: Option<&'static str>,
     /// The schemes the route takes, any of them, by name, in the order of its `#[auth(...)]`.
     pub(super) schemes: Vec<(String, Scheme)>,
     /// The scopes the route needs, on each of its schemes.
@@ -237,6 +247,7 @@ impl Catalog {
             .unwrap_or_default();
         let mut names = BTreeSet::new();
         let mut tools = Vec::new();
+        let mut bytes = Vec::new();
 
         for (path, item) in json["paths"].as_object().into_iter().flatten() {
             for operation in item
@@ -249,17 +260,16 @@ impl Catalog {
                 let Some((group, route)) = document.route(id) else {
                     continue;
                 };
-                let tool = Tool::read(document.api(), group, route, path, operation, &schemas);
-
-                // A route of bytes is never a tool: it keeps its id, and takes no tool's name.
-                if tool.binary.is_some() {
-                    tools.push(Arc::new(Tool {
-                        name: id.to_owned(),
-                        ..tool
-                    }));
+                if let Some(reason) = never_a_tool(route) {
+                    bytes.push(BytesRoute {
+                        id: route.info.id,
+                        group: group.name,
+                        reason,
+                    });
                     continue;
                 }
 
+                let tool = Tool::read(document.api(), group, route, path, operation, &schemas);
                 let name = free_name(
                     id,
                     &[],
@@ -282,7 +292,7 @@ impl Catalog {
             description: text("description"),
         };
 
-        Self { tools, info }
+        Self { tools, bytes, info }
     }
 
     /// The indices of the tools `names` names, each a tool's name, an operation id or a group: a route of bytes named
@@ -301,18 +311,26 @@ impl Catalog {
             let mut named = false;
 
             for (index, tool) in self.tools.iter().enumerate() {
-                if tool.name == name || tool.route.info.id == name {
-                    named = true;
-
-                    match tool.binary {
-                        Some(reason) if for_only => binary.push((name.to_owned(), reason)),
-                        _ => {
-                            found.insert(index);
-                        }
-                    }
-                } else if tool.group == name {
+                if tool.name == name || tool.route.info.id == name || tool.group == name {
                     named = true;
                     found.insert(index);
+                }
+            }
+
+            // A name of a tool is the tool's, though a route of bytes has it as its id.
+            if named {
+                continue;
+            }
+
+            for route in &self.bytes {
+                if route.id == name {
+                    named = true;
+
+                    if for_only {
+                        binary.push((name.to_owned(), route.reason));
+                    }
+                } else if route.group == name {
+                    named = true;
                 }
             }
 
@@ -329,6 +347,7 @@ impl Catalog {
             .tools
             .iter()
             .flat_map(|tool| [tool.name.as_str(), tool.group])
+            .chain(self.bytes.iter().flat_map(|route| [route.id, route.group]))
             .collect();
 
         Err(unknown_names(&unknown, &binary, &known))
@@ -395,11 +414,6 @@ impl Tool {
             Reply::JsonLines(_) => Some(Stream::JsonLines),
             _ => None,
         };
-        let binary = match (&route.body, &route.reply) {
-            (Some(RouteBody::Bytes), _) => Some("takes bytes, which is never a tool"),
-            (_, Reply::Bytes | Reply::ByteStream) => Some("returns bytes, which is never a tool"),
-            _ => None,
-        };
         let schemes = route
             .auth
             .iter()
@@ -423,7 +437,6 @@ impl Tool {
             arguments: Vec::new(),
             body,
             stream,
-            binary,
             schemes,
             scopes,
             public: route.auth.as_ref().is_none_or(|auth| auth.optional),
@@ -564,6 +577,15 @@ impl Limits {
     /// The window of a stream tool that is not told one: 20 items and 5 s, under the ceiling.
     pub(super) fn defaults(self) -> (usize, f64) {
         (self.max_items.min(20), self.max_wait.as_secs_f64().min(5.0))
+    }
+}
+
+/// Why `route` is never a tool, when it reads or writes bytes.
+fn never_a_tool(route: &Route) -> Option<&'static str> {
+    match (&route.body, &route.reply) {
+        (Some(RouteBody::Bytes), _) => Some("takes bytes, which is never a tool"),
+        (_, Reply::Bytes | Reply::ByteStream) => Some("returns bytes, which is never a tool"),
+        _ => None,
     }
 }
 
