@@ -71,6 +71,8 @@ Quoll is a Rust library, edition 2024, built with the latest stable Rust. The ru
 - Descriptive names, except the conventional ones (`T`, `E`, `i` in a loop, `cx` for a context).
 - No commented-out code, no `todo!()` and no empty stubs in what is committed.
 - Comments say why, not what.
+- Reuse before you write, and write each rule once: a decision or a shape computed in two places drifts apart, and a
+  fix then lands in one only. Two entry points to one behaviour share one function.
 
 ## Docs
 
