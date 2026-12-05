@@ -173,9 +173,14 @@ pub(super) async fn run(
     };
 
     // The window starts with the call. A call made in a handler ends by its deadline too, with what it read by then,
-    // as a window does: the handler's answer would be the deadline's 503.
-    let until = Instant::now() + wait;
+    // as a window does: the handler's answer would be the deadline's 503. A deadline already past is that 503 at once,
+    // as for a call that is no stream.
+    let now = Instant::now();
+    let until = now + wait;
     let until = match (delivery, deadline.and_then(|timeout| timeout.deadline)) {
+        (Delivery::Answer, Some(deadline)) if deadline.until <= now => {
+            return read(past_deadline(deadline.duration), None).await;
+        }
         (Delivery::Answer, Some(deadline)) => until.min(deadline.until),
         _ => until,
     };
@@ -188,7 +193,8 @@ pub(super) async fn run(
 ///
 /// The window bounds the whole call: the head, the body and each notification are one future under one deadline,
 /// and the items it reads go into a `Vec` outside it, so that the deadline keeps every item read. A head that has not
-/// come by `until` gives an empty window, as a window where nothing came, with no status: no route answered.
+/// come by `until` gives an empty window, as a window where nothing came, with no status: no route answered. A head
+/// of an error status is an error whatever the window does: cut, it gives its status and the body read by then.
 async fn read_window(
     head: impl Future<Output = Response>,
     stream: Stream,
@@ -198,6 +204,8 @@ async fn read_window(
 ) -> Output {
     let mut items: Vec<Value> = Vec::new();
     let mut answered = None;
+    // The body of an answer that is no stream, kept as the items are: an error's is its text at the window's end.
+    let mut body = Vec::new();
     let call = async {
         let response = head.await;
         let status = response.status();
@@ -218,7 +226,7 @@ async fn read_window(
         }
 
         if !status.is_success() || !streams {
-            return read(response, Some(until)).await;
+            return read_into(response, Some(until), &mut body).await;
         }
 
         let chunks = chunks_until(response.into_body(), Some(until));
@@ -239,7 +247,13 @@ async fn read_window(
 
     match tokio::time::timeout_at(until, call).await {
         Ok(output) => output,
-        Err(_) => window_text(&items, false, answered),
+        // An error is an error whatever the window does: its status, with the body read by then.
+        Err(_) => match answered {
+            Some(status) if status.is_client_error() || status.is_server_error() => {
+                Output::failed_after(status, cut_text(status, &body))
+            }
+            _ => window_text(&items, false, answered),
+        },
     }
 }
 
@@ -532,6 +546,12 @@ async fn read_answer(head: impl Future<Output = Response>, deadline: Option<Time
 /// around the read ends it after. A server error the crate has not logged is logged here, as `server::trace` would
 /// log it over HTTP: the MCP request it comes in answers 200.
 async fn read(response: Response, until: Option<Instant>) -> Output {
+    read_into(response, until, &mut Vec::new()).await
+}
+
+/// The output of `response` as [`read`] gives it, its body read into `bytes`, which keeps what was read when a deadline
+/// ends the read.
+async fn read_into(response: Response, until: Option<Instant>, bytes: &mut Vec<u8>) -> Output {
     let status = response.status();
 
     if status.is_server_error() && response.extensions().get::<Logged>().is_none() {
@@ -542,7 +562,6 @@ async fn read(response: Response, until: Option<Instant>) -> Output {
     }
 
     let mut chunks = chunks_until(response.into_body(), until);
-    let mut bytes = Vec::new();
 
     while let Some(chunk) = chunks.next().await {
         match chunk {
@@ -555,7 +574,18 @@ async fn read(response: Response, until: Option<Instant>) -> Output {
 
     match bytes.is_empty() {
         true => Output::answered(status, status_text(status)),
-        false => Output::answered(status, String::from_utf8_lossy(&bytes).into_owned()),
+        false => Output::answered(status, String::from_utf8_lossy(bytes).into_owned()),
+    }
+}
+
+/// The text of an answer of `status` whose body a window cut: the `bytes` read, or its status and why when none came.
+fn cut_text(status: StatusCode, bytes: &[u8]) -> String {
+    match bytes.is_empty() {
+        true => format!(
+            "{}: the answer's body did not end within the window",
+            status_text(status)
+        ),
+        false => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 
@@ -793,7 +823,7 @@ mod tests {
                 let error = window_of(error, Stream::Events, 5, wait, &mut NoProgress).await;
                 let other = window_of(other, Stream::Events, 5, wait, &mut NoProgress).await;
 
-                let _ = sent.send((json_of(&error), json_of(&other)));
+                let _ = sent.send((error, json_of(&other)));
             });
         });
 
@@ -801,8 +831,51 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("the windows end on time");
 
-        assert_eq!(error, json!({ "items": [], "ended": false }));
+        // The 500 is an error, with the body read by the window's end.
+        assert!(error.is_error());
+        assert_eq!(error.status(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(error.text().starts_with("xx"), "{}", error.text());
         assert_eq!(other, json!({ "items": [], "ended": false }));
+    }
+
+    #[tokio::test]
+    async fn an_error_whose_body_never_ends_is_an_error_at_the_windows_end() {
+        let wait = Duration::from_millis(50);
+        // A problem's first chunk, then nothing more.
+        let begun = async {
+            let chunks = futures_util::stream::iter([Ok::<_, Infallible>(Bytes::from_static(
+                b"{\"status\":500",
+            ))])
+            .chain(futures_util::stream::pending());
+
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::from_stream(chunks))
+                .expect("a response")
+        };
+        let begun = window_of(begun, Stream::Events, 5, wait, &mut NoProgress).await;
+
+        assert!(begun.is_error());
+        assert_eq!(begun.status(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+        assert_eq!(begun.text(), "{\"status\":500");
+
+        // No chunk at all.
+        let silent = async {
+            let chunks = futures_util::stream::pending::<Result<Bytes, Infallible>>();
+
+            Response::builder()
+                .status(StatusCode::BAD_GATEWAY)
+                .body(Body::from_stream(chunks))
+                .expect("a response")
+        };
+        let silent = window_of(silent, Stream::Events, 5, wait, &mut NoProgress).await;
+
+        assert!(silent.is_error());
+        assert_eq!(silent.status(), Some(StatusCode::BAD_GATEWAY));
+        assert_eq!(
+            silent.text(),
+            "502 Bad Gateway: the answer's body did not end within the window"
+        );
     }
 
     #[test]

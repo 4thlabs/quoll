@@ -82,15 +82,15 @@ layer_and_service! {
             return Box::pin(async move { Ok(response) });
         }
 
-        // axum's extractors, through which the router reads every body, stop at this limit, and so does what reads a
-        // body apart from them, as the MCP endpoint's gate: the smallest of two layers holds.
-        DefaultBodyLimit::max(self.limit).apply(&mut request);
-
+        // Of two layers, the smaller holds: an inner one does not widen an outer one.
         let limit = match request.extensions().get::<BodyLimit>() {
             Some(BodyLimit(other)) => self.limit.min(*other),
             None => self.limit,
         };
 
+        // axum's extractors, through which the router reads every body, stop at this limit, and so does what reads a
+        // body apart from them, as the MCP endpoint.
+        DefaultBodyLimit::max(limit).apply(&mut request);
         request.extensions_mut().insert(BodyLimit(limit));
 
         let answer = self.inner.call(request);

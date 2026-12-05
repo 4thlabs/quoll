@@ -689,6 +689,19 @@ async fn a_chunked_body_past_the_limit_answers_413() {
 }
 
 #[tokio::test]
+async fn of_two_body_limits_the_smaller_holds() {
+    // The outer layer is the smaller: the inner one does not widen it.
+    let router = router(&App::default())
+        .layer(quoll::server::body_limit(LIMIT * 4))
+        .layer(quoll::server::body_limit(LIMIT));
+    let (url, _) = serve(router).await;
+
+    let (status, _, _) = post_chunked(&url, "/api/text", "text/plain", LIMIT * 2).await;
+
+    assert_eq!(status, 413);
+}
+
+#[tokio::test]
 async fn a_lower_limit_of_a_route_is_not_said_as_the_layer_s() {
     let router = router(&App::default())
         .layer(axum::extract::DefaultBodyLimit::max(100))

@@ -1150,6 +1150,7 @@ mod windows {
         pub group Ticks {
             GET "/empty" => empty() -> Events<u32>;
             GET "/held" => held() -> Events<u32>;
+            GET "/count" => count() -> u32;
         }
     }
 
@@ -1161,6 +1162,10 @@ mod windows {
             let ticks = futures_util::stream::empty();
 
             Ok(Response::new(Events::new(ticks)).with_status(quoll::Status::NO_CONTENT))
+        }
+
+        async fn count(&self) -> Result<Response<u32>> {
+            Ok(Response::new(2))
         }
 
         /// Two ticks, then nothing more.
@@ -1187,6 +1192,46 @@ mod windows {
 
         assert_eq!(output.status(), Some(StatusCode::NO_CONTENT));
         assert!(!output.is_error());
+    }
+
+    #[tokio::test]
+    async fn a_head_kept_past_its_deadline_gives_the_503_at_once() {
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(None));
+        // An app's route that keeps the head of its request, under a deadline of 50 ms.
+        let keeper = {
+            let kept = kept.clone();
+
+            axum::Router::new()
+                .route(
+                    "/keep",
+                    axum::routing::post(move |caller: Parts| async move {
+                        *kept.lock().unwrap() = Some(caller);
+                    }),
+                )
+                .layer(quoll::server::timeout(Duration::from_millis(50)))
+        };
+        let url = quoll::test::spawn(keeper).await;
+
+        reqwest::Client::new()
+            .post(format!("{url}/keep"))
+            .send()
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let caller = kept.lock().unwrap().take().expect("the head is kept");
+        let tools = tools();
+
+        for name in ["ticks_held", "ticks_count"] {
+            let output = tools.call(name, json!({}), &caller).await;
+
+            assert_eq!(
+                output.status(),
+                Some(StatusCode::SERVICE_UNAVAILABLE),
+                "{name}"
+            );
+            assert!(output.is_error(), "{name}");
+        }
     }
 
     #[tokio::test]

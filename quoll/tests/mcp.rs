@@ -520,20 +520,18 @@ async fn a_request_past_its_limit_is_413() {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
-#[tokio::test]
-async fn the_gate_reads_no_more_than_the_servers_body_limit() {
+/// The first line of the answer to a chunked MCP request of `body`, which has no `Content-Length`, that layer refusing
+/// it before the endpoint reads it, to the endpoint of `tools` behind `server::body_limit(1024)`.
+async fn chunked_under_a_limit(tools: Tools, body: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let api = router().merge(tools().all().mcp("/mcp").expect("the endpoint is served"));
+    let api = router().merge(tools.mcp("/mcp").expect("the endpoint is served"));
     let served = server::builder()
         .with(server::body_limit(1024))
         .into_router(api);
     let url = quoll::test::spawn(served).await;
     let address = url.trim_start_matches("http://");
-    let body = tools_call("schemes_me", json!({ "padding": "x".repeat(2048) })).to_string();
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-
-    // Chunked, with no `Content-Length`, which the layer would refuse before the gate reads.
     let request = format!(
         "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAccept: application/json, text/event-stream\r\n\
          Content-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
@@ -546,8 +544,22 @@ async fn the_gate_reads_no_more_than_the_servers_body_limit() {
     let mut answer = String::new();
 
     stream.read_to_string(&mut answer).await.unwrap();
+    answer.lines().next().unwrap_or_default().to_owned()
+}
 
-    assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+#[tokio::test]
+async fn the_endpoint_reads_no_more_than_the_servers_body_limit() {
+    let padded = |name: &str| tools_call(name, json!({ "padding": "x".repeat(2048) })).to_string();
+
+    // With the gate of an openid scheme, and with none: one bound, before rmcp reads.
+    assert_eq!(
+        chunked_under_a_limit(tools().all(), &padded("schemes_me")).await,
+        "HTTP/1.1 413 Payload Too Large"
+    );
+    assert_eq!(
+        chunked_under_a_limit(tools().only(["Books"]).unwrap(), &padded("books_get")).await,
+        "HTTP/1.1 413 Payload Too Large"
+    );
 }
 
 #[tokio::test]

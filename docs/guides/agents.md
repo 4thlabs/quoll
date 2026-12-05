@@ -237,10 +237,14 @@ is an error. An `event: problem` whose data is not a JSON object is an item, as 
 goes on.
 
 The window bounds the whole call, over MCP and through `call()` alike, and starts with the call. The route's head
-is in it: a 401 or a 403 that comes in time is the call's answer, and a route that has not answered by the window's
-end gives `{ "items": [], "ended": false }`, with no `status()`. Through `call()`, a call made in a handler ends by the handler's
-deadline too, with the items read by then; over MCP, the window alone bounds it. Each progress notification is sent within the window too: a client that
-reads them slowly gets fewer items.
+is in it:
+
+- A 401 or a 403 that comes in time is the call's answer. It is an error even when the window cuts its body, and it
+  gives what was read.
+- A route that has not answered by the window's end gives `{ "items": [], "ended": false }`, with no `status()`.
+- Through `call()`, a call made in a handler ends by the handler's deadline too, with the items read by then. Over
+  MCP, the window alone bounds it.
+- Each progress notification is sent within the window too: a client that reads them slowly gets fewer items.
 
 The app sets the ceiling of both, which the schema gives as their `maximum`. A larger argument is cut to it:
 
@@ -318,6 +322,8 @@ transport at `path`:
   key of a query scheme from the endpoint's URL included, and a clone of each of its extensions, the `RequestId`
   included. Its `Host` is the MCP request's, or the authority of its URI over HTTP/2, which sends no `Host`. The layers
   of the server run once, on the MCP request.
+- **The body is bounded**: a message is read whole, up to the server's `server::body_limit` and 4 MiB at most, and a
+  larger one is answered 413.
 - **The deadline holds**: a call that is not a stream is bounded by the server's `server::timeout`, counted from the
   MCP request's start, and its 503 is an error of the tool. A stream tool's call is bounded by its window instead,
   its head included.
