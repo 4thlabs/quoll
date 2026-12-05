@@ -9,10 +9,11 @@
 //!   OpenAI's Chat Completions takes a name, and a name taken twice gets `_2`.
 //! - **Its input** is one JSON object: each path, query and header parameter by its name, and `body` for the route's
 //!   body, each with the schema of the document, the schemas it refers to under `$defs`. A body's fixed fields,
-//!   `#[body("kind" = "a")]`, are no part of it: the call writes them. A name's characters outside `[A-Za-z0-9_.-]`
-//!   are written `_`, 64 at most, as the Messages API takes a key: `filter[name]` is `filter_name_`. A parameter whose
-//!   name is taken, as `body` on a route with a body, or by another parameter, is named with its place after two
-//!   underscores: `id__query`.
+//!   `#[body("kind" = "a")]`, are no part of it: the call writes them. Nor is a header that a scheme of the route
+//!   reads, which the call takes from the caller. A name's characters outside `[A-Za-z0-9_.-]` are written `_`, 64
+//!   at most, as the Messages API takes a key: `filter[name]` is `filter_name_`. A parameter whose name is taken, as
+//!   `body` on a route with a body, or by another parameter, is named with its place after two underscores:
+//!   `id__query`.
 //! - **Its hints**, over MCP, come from the method: `GET` and `HEAD` read only, `DELETE` destructive, and `GET`,
 //!   `HEAD`, `PUT` and `DELETE` idempotent. A `POST`, a `PUT` or a `PATCH` says nothing of what it destroys, which MCP
 //!   reads as destructive.
@@ -235,7 +236,7 @@ impl Tools {
     /// and 30 s by default.
     ///
     /// A tool's `max_items` and `max_seconds` are cut to them, and its schema says so. A `max_items` of 0 is read as
-    /// 1, and a wait of 60 s or more is cut to 59 s, under the 60 s that MCP clients wait for a first byte.
+    /// 1, and a wait of more than 59 s is cut to 59 s, under the 60 s that MCP clients wait for a first byte.
     #[must_use]
     pub fn stream_limits(mut self, max_items: usize, max_wait: Duration) -> Self {
         self.limits = Limits {
@@ -294,6 +295,24 @@ impl Tools {
     /// with no [`status`](Output::status). The mistakes are those [`Output::status`] lists: arguments that are not an
     /// object, a window that is not a number, a text body that is `null`, a list or an object, and a value the
     /// contract's client refuses to write.
+    ///
+    /// The route reads the caller's host from `Host`. An HTTP/2 request names it in its URI's authority, which its
+    /// headers do not hold: give it as `Host`, or a cookie route refuses a request that sends `Origin`, its host
+    /// unknown.
+    ///
+    /// ```
+    /// # fn caller(request: &http::request::Parts) -> http::HeaderMap {
+    /// let mut caller = request.headers.clone();
+    ///
+    /// if let Some(authority) = request.uri.authority()
+    ///     && !caller.contains_key(http::header::HOST)
+    ///     && let Ok(host) = authority.as_str().parse()
+    /// {
+    ///     caller.insert(http::header::HOST, host);
+    /// }
+    /// # caller
+    /// # }
+    /// ```
     ///
     /// `caller` gives headers alone: a query scheme's key is passed on over MCP only, from the endpoint's URL. The
     /// route's request carries no extension of a request of the app's, so no `RequestId` and no deadline: a call

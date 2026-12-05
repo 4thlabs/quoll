@@ -89,10 +89,11 @@ impl Tools {
     ///   [`allowed_origins`](Self::allowed_origins) lists them.
     ///
     /// When an exposed route takes an `openid` scheme, the router also serves the metadata of RFC 9728 at
-    /// `/.well-known/oauth-protected-resource` and `path`, which names the scheme's issuer, and a `tools/call` of a
-    /// route that requires it, sent with none of the route's credentials, answers a 401 whose `WWW-Authenticate`
-    /// points at it: the sign-in of a connector of Claude or ChatGPT starts there. Its URL is `https://` and the
-    /// request's `Host`, `http://` for a loopback host: a proxy keeps the `Host` and the path.
+    /// `/.well-known/oauth-protected-resource` and `path`, as RFC 9728 builds it from the resource: `/mcp/` keeps its
+    /// slash, and `/` adds nothing. It names the scheme's issuer, and a `tools/call` of a route that requires it, sent
+    /// with none of the route's credentials, answers a 401 whose `WWW-Authenticate` points at it: the sign-in of a
+    /// connector of Claude or ChatGPT starts there. Its URL is `https://` and the request's `Host`, `http://` for a
+    /// loopback host: a proxy keeps the `Host` and the path.
     ///
     /// ```
     /// use quoll::tools::Tools;
@@ -281,7 +282,12 @@ impl SignIn {
 
         Ok(Some(Self {
             path: path.to_owned(),
-            metadata_path: format!("{METADATA}{}", path.trim_end_matches('/')),
+            // RFC 9728, section 3.1: the well-known path goes between the host and the resource's path, as written,
+            // and only the slash of a resource with no path is removed.
+            metadata_path: match path {
+                "/" => METADATA.to_owned(),
+                path => format!("{METADATA}{path}"),
+            },
             issuers,
             scopes: scopes.into_iter().map(str::to_owned).collect(),
             name: catalog.info.title.clone(),
@@ -518,6 +524,7 @@ fn definition(tool: &Tool, limits: Limits) -> McpTool {
     if read_only || *method == Method::DELETE {
         annotations = annotations.destructive(*method == Method::DELETE);
     }
+
     let definition = McpTool::new(tool.name.clone(), tool.full_description(), Arc::new(schema))
         .annotate(annotations);
     let schemes = security_schemes(tool);

@@ -1,19 +1,19 @@
 //! A route's credentials come from its caller alone: no argument of the model's, whatever its shape, carries one. A
-//! query struct written whole, through its flattened map, a plain query struct and a header argument each try to
-//! carry the credential of the route's scheme, and the route reads the caller's credential or none. The macro refuses
-//! a header argument that the crate's schemes or the contract's read, but not one that an app's own scheme reads: it
-//! cannot know its header. The `Origin` and `Sec-Fetch-Site` that a cookie scheme's origin check reads are the
-//! caller's too.
+//! query struct written whole, through its flattened map, and a plain query struct each try to carry the key of the
+//! route's scheme, and the route reads the caller's credential or none. The macro refuses a header argument that the
+//! crate's schemes or the contract's read, but not one that an app's own scheme reads, whose header it cannot know:
+//! the tool does not offer it, and a header of that name the contract fixes is replaced too. The `Origin` and
+//! `Sec-Fetch-Site` that a cookie scheme's origin check reads are the caller's too, and the tool does not offer them.
 
 #![cfg(feature = "server")]
 
 use std::collections::BTreeMap;
 
-use http::header::{COOKIE, HOST};
+use http::header::{COOKIE, HOST, ORIGIN};
 use http::request::Parts;
 use http::{HeaderMap, StatusCode};
 use quoll::openapi::SecurityScheme;
-use quoll::tools::Tools;
+use quoll::tools::{Format, Tools};
 use quoll::{Authenticate, Error, Response, Result, Scheme, ServerScheme};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -78,9 +78,13 @@ quoll::api! {
         GET "/loose" => loose(query filter: Loose) -> String;
         #[auth(Signature)]
         POST "/signed" => signed(header("X-Signature") signature: Option<String>) -> String;
+        #[auth(Signature)]
+        #[header("X-Signature" = "secret")]
+        POST "/fixed" => fixed() -> String;
         #[auth(Session)]
         POST "/site" => site(header("Origin") origin: Option<String>, header("Sec-Fetch-Site") site: Option<String>)
             -> String;
+        POST "/echo" => echo(header("Origin") origin: Option<String>) -> String;
     }
 }
 
@@ -142,6 +146,10 @@ impl ThingsServer for App {
         Ok(Response::new(user.0.clone()))
     }
 
+    async fn fixed(&self, user: &User) -> Result<Response<String>> {
+        Ok(Response::new(user.0.clone()))
+    }
+
     async fn site(
         &self,
         user: &User,
@@ -149,6 +157,11 @@ impl ThingsServer for App {
         _site: Option<String>,
     ) -> Result<Response<String>> {
         Ok(Response::new(user.0.clone()))
+    }
+
+    /// The `Origin` the route sees.
+    async fn echo(&self, origin: Option<String>) -> Result<Response<String>> {
+        Ok(Response::new(origin.unwrap_or_default()))
     }
 }
 
@@ -186,6 +199,48 @@ async fn a_key_the_model_writes_is_no_credential() {
             output.text()
         );
     }
+}
+
+#[tokio::test]
+async fn a_scheme_header_the_contract_fixes_is_no_credential_either() {
+    let output = tools()
+        .call("things_fixed", json!({}), &HeaderMap::new())
+        .await;
+
+    assert_eq!(
+        output.status(),
+        Some(StatusCode::UNAUTHORIZED),
+        "{}",
+        output.text()
+    );
+}
+
+#[test]
+fn a_tool_offers_no_argument_that_a_scheme_of_its_route_reads() {
+    let definitions = serde_json::to_value(tools().definitions(Format::Anthropic)).unwrap();
+    let properties = |name: &str| {
+        let tool = definitions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("no tool {name}"));
+
+        tool["input_schema"]["properties"].clone()
+    };
+
+    assert_eq!(properties("things_signed"), json!({}));
+    assert_eq!(properties("things_site"), json!({}));
+
+    // `Origin` is no place of a route with no cookie scheme: the model may write it.
+    assert_eq!(
+        properties("things_echo")
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["Origin"]
+    );
 }
 
 #[tokio::test]
@@ -254,6 +309,58 @@ async fn the_origin_check_of_a_cookie_route_reads_the_callers_headers() {
         site(json!({ "Origin": "https://evil.example.com" }), &[]).await,
         ok
     );
+}
+
+#[tokio::test]
+async fn a_header_argument_origin_wins_on_a_route_of_no_cookie_scheme() {
+    let tools = tools();
+    let mut caller = HeaderMap::new();
+
+    caller.insert(ORIGIN, "https://caller.example.com".parse().unwrap());
+
+    let model = tools
+        .call(
+            "things_echo",
+            json!({ "Origin": "https://model.example.com" }),
+            &caller,
+        )
+        .await;
+    let callers = tools.call("things_echo", json!({}), &caller).await;
+
+    assert_eq!(model.text(), r#""https://model.example.com""#);
+    assert_eq!(callers.text(), r#""https://caller.example.com""#);
+}
+
+#[tokio::test]
+async fn an_http2_caller_gives_its_host_as_a_header() {
+    // An HTTP/2 request names its host in its URI's authority, which its headers do not hold.
+    let request = http::Request::builder()
+        .version(http::Version::HTTP_2)
+        .method("POST")
+        .uri("https://app.example.com/chat")
+        .header(COOKIE, "session=secret")
+        .header(ORIGIN, "https://app.example.com")
+        .body(())
+        .unwrap();
+    let tools = tools();
+
+    // Its headers alone: the route's origin check has no host to compare `Origin` with.
+    let output = tools
+        .call("things_site", json!({}), request.headers())
+        .await;
+
+    assert_eq!(output.status(), Some(StatusCode::FORBIDDEN));
+
+    // With its authority as `Host`, as `Tools::call` says to write.
+    let mut caller = request.headers().clone();
+
+    if let Some(authority) = request.uri().authority() {
+        caller.insert(HOST, authority.as_str().parse().unwrap());
+    }
+
+    let output = tools.call("things_site", json!({}), &caller).await;
+
+    assert_eq!(output.status(), Some(StatusCode::OK), "{}", output.text());
 }
 
 #[cfg(feature = "mcp")]

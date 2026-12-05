@@ -9,27 +9,23 @@ use axum::Router;
 use axum::body::Body;
 use axum::response::Response;
 use futures_util::StreamExt;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HOST, ORIGIN};
+use http::header::{CONTENT_TYPE, HOST};
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 use tower_service::Service;
 
 use super::Limits;
-use super::catalog::{Body as BodyKind, Place, Scheme, Stream, Tool};
+use super::catalog::{Body as BodyKind, ORIGIN_HEADERS, Place, Places, Stream, Tool};
 use super::json::{Fields, Json};
 use super::output::Output;
-use crate::__private::auth::{pair_key, query_pairs};
+use crate::__private::auth::query_pairs;
 use crate::__private::framing::{EventStream, Framing, JsonLineStream, Piece, TooLong};
 use crate::__private::server::Logged;
 use crate::__private::text::write::to_text;
 use crate::__private::write::{Parts, Writer};
 use crate::server::RequestId;
 use crate::server::timeout::{Timeout, past_deadline};
-
-/// What a call passes on of its caller's request to the route's, whatever the route: those the cookie scheme's origin
-/// check reads, beside `Host`. On a route of a cookie scheme they are places the scheme reads, the caller's alone.
-const ORIGIN_HEADERS: [HeaderName; 2] = [ORIGIN, HeaderName::from_static("sec-fetch-site")];
 
 /// The caller of a tool: what its request holds, of which a call passes on what the route reads.
 #[derive(Debug)]
@@ -75,54 +71,6 @@ pub(super) struct Passed {
     pub(super) headers: HeaderMap,
     /// The pairs of the caller's query that the route's query schemes read, as they are written.
     pub(super) query: Vec<String>,
-}
-
-/// The places of a request that the schemes of `tool`'s route read, each once: `Authorization`, a header scheme's
-/// header, `Cookie` with the `Origin` and `Sec-Fetch-Site` its origin check reads, and the query keys of its query
-/// schemes.
-#[derive(Debug, Default)]
-struct Places<'a> {
-    /// The headers the schemes read.
-    headers: Vec<HeaderName>,
-    /// The query keys the schemes read, decoded.
-    keys: Vec<&'a str>,
-}
-
-impl<'a> Places<'a> {
-    /// The places the schemes of `tool`'s route read.
-    fn of(tool: &'a Tool) -> Self {
-        let mut places = Self::default();
-
-        for (_, scheme) in &tool.schemes {
-            let names = match scheme {
-                Scheme::Http(_) | Scheme::OpenId(_) => vec![AUTHORIZATION],
-                Scheme::Header(name) => vec![name.clone()],
-                // An argument that passes the origin check for the caller would pass on the caller's cookie.
-                Scheme::Cookie(_) => [COOKIE].into_iter().chain(ORIGIN_HEADERS).collect(),
-                Scheme::Query(key) => {
-                    if !places.keys.contains(&key.as_str()) {
-                        places.keys.push(key);
-                    }
-
-                    continue;
-                }
-            };
-
-            for name in names {
-                if !places.headers.contains(&name) {
-                    places.headers.push(name);
-                }
-            }
-        }
-
-        places
-    }
-
-    /// Whether a scheme reads `pair`, a pair of a query as it is written: its key, decoded as the scheme decodes it,
-    /// is one of theirs.
-    fn read(&self, pair: &str) -> bool {
-        pair_key(pair).is_some_and(|key| self.keys.contains(&key.as_str()))
-    }
 }
 
 /// The credentials of `caller` that `tool`'s route takes, for each of its schemes, each once: `Authorization`, a
@@ -518,6 +466,7 @@ async fn read(response: Response) -> Output {
             "a tool's route answered a server error"
         );
     }
+
     let bytes = match axum::body::to_bytes(response.into_body(), usize::MAX).await {
         Ok(bytes) => bytes,
         Err(error) => return Output::failed_after(status, format!("the answer was cut: {error}")),
@@ -555,15 +504,7 @@ async fn read_window(
     loop {
         while let Some(piece) = framing.next_item(|piece, json| (piece, item(json))) {
             match piece {
-                Ok((Piece::Item, item)) => {
-                    items.push(item);
-                    progress.item(items.len(), most).await;
-
-                    if items.len() >= most {
-                        return window_text(&items, ended);
-                    }
-                }
-                Ok((Piece::Problem, problem)) => {
+                Ok((Piece::Problem, problem)) if problem.is_object() => {
                     let status = problem["status"]
                         .as_u64()
                         .and_then(|status| u16::try_from(status).ok())
@@ -573,6 +514,24 @@ async fn read_window(
                     let text = json!({ "items": items, "ended": true, "problem": problem });
 
                     return Output::failed_after(status, text.to_string());
+                }
+                // An `event: problem` whose data is no JSON object is an item that does not read, as the client
+                // reads it, after which the stream goes on.
+                Ok((Piece::Item | Piece::Problem, item)) => {
+                    items.push(item);
+
+                    // rmcp sends a notification through a bounded channel that the client's reading empties: a
+                    // client that reads slowly holds it, but not past the window.
+                    if tokio::time::timeout_at(until, progress.item(items.len(), most))
+                        .await
+                        .is_err()
+                    {
+                        return window_text(&items, false);
+                    }
+
+                    if items.len() >= most {
+                        return window_text(&items, ended);
+                    }
                 }
                 Err(TooLong) => {
                     return failed(&items, "an item of the stream holds more than 1 MiB");
@@ -681,6 +640,46 @@ mod tests {
         assert_eq!(
             window,
             json!({ "items": [{ "id": 1 }, { "id": 2 }], "ended": true })
+        );
+    }
+
+    /// A client of MCP that never takes the notifications it is sent.
+    struct Stuck;
+
+    impl Progress for Stuck {
+        async fn item(&mut self, _read: usize, _most: usize) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_takes_no_notification_holds_no_window_past_its_end() {
+        let body = Body::from("{\"id\":1}\n{\"id\":2}\n");
+        let until = Instant::now() + Duration::from_millis(50);
+        let mut stuck = Stuck;
+        let window = read_window(body, JsonLineStream::default(), 5, until, &mut stuck);
+
+        // The item read in time is kept.
+        let output = tokio::time::timeout(Duration::from_secs(5), window)
+            .await
+            .expect("the window ends on time");
+
+        assert_eq!(
+            serde_json::from_str::<Value>(output.text()).expect("a window's JSON"),
+            json!({ "items": [{ "id": 1 }], "ended": false })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_problem_event_that_is_no_problem_is_an_item_and_the_stream_goes_on() {
+        let body = Body::from("data: 1\n\nevent: problem\ndata: \"just text\"\n\ndata: 2\n\n");
+        let until = Instant::now() + Duration::from_secs(5);
+        let output = read_window(body, EventStream::default(), 5, until, &mut NoProgress).await;
+
+        assert!(!output.is_error(), "{}", output.text());
+        assert_eq!(
+            serde_json::from_str::<Value>(output.text()).expect("a window's JSON"),
+            json!({ "items": [1, "just text", 2], "ended": true })
         );
     }
 

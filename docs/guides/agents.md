@@ -144,8 +144,9 @@ naming it is the same error, with the reason.
 - **Its arguments** are one JSON object. The path, query and header parameters keep their names, and each field of a
   query struct is an argument of its own. A query struct that takes other keys beside its fields, with a
   `#[serde(flatten)]` map, is one argument, an object of its fields and its other keys. The body is the argument
-  `body`. The fixed fields of a body,
-  `#[body("kind" = "a")]`, are no part of it: the call writes them, as the client does.
+  `body`. The fixed fields of a body, `#[body("kind" = "a")]`, are no part of it: the call writes them, as the
+  client does. Nor is a header that a scheme of the route reads, as an app's own scheme's header, or `Origin` and
+  `Sec-Fetch-Site` on a cookie route: the call always gives the caller's.
 - **A name the tool's schema cannot hold** is written in its grammar, as the Messages API takes a key: each character
   outside `A-Z`, `a-z`, `0-9`, `_`, `.` and `-` is `_`, and 64 characters at most. `filter[name]` is the argument
   `filter_name_`, and the request still sends `filter[name]`.
@@ -204,9 +205,12 @@ No other header is passed on. A header argument of the route wins over the calle
 `Origin` and `Sec-Fetch-Site` on a cookie route: its origin check reads the caller's. A query scheme's key is no
 header: `call()` cannot pass it on, and only the MCP endpoint does, from its URL.
 
+Over HTTP/2, a request names its host in its URI's authority, not in a header. Add it as `Host` to the headers you
+give, as `Tools::call` shows: without it, a cookie route refuses a request that sends `Origin`, with a 403.
+
 The credentials are the caller's alone. The model can write a scheme's key in a query struct that takes any key,
-with a flattened map, or in a header argument that an app's own scheme reads: the call takes it out of the request
-before it adds the caller's.
+with a flattened map: the call takes it out of the request before it adds the caller's. A header that a scheme of
+the route reads is no argument of its tool.
 
 The route's request carries none of the extensions of a request of the app's: no `RequestId`, and no deadline of
 `server::timeout`. A call made in a handler runs under that request's own timeout; one made elsewhere is bounded by
@@ -224,7 +228,8 @@ the window with two arguments, which its schema gives:
 
 The answer is `{ "items": [...], "ended": false }`. `ended` is whether the call saw the stream reach its end: a window
 that its last item fills before the end comes says `false`. A stream that fails adds the `problem` it ended with, and
-is an error.
+is an error. An `event: problem` whose data is not a JSON object is an item, as the client reads it, and the stream
+goes on.
 
 The window bounds the items alone, and starts with the call. The route's own answer comes first: a 401 or a 403 is
 the call's answer, whatever the window's seconds, and a head that comes late leaves a short window. The head is
@@ -254,8 +259,8 @@ let tools = Tools::new(Api::openapi(), api)
     .stream_limits(50, Duration::from_secs(10));
 ```
 
-The ceiling is 100 items and 30 seconds by default. `max_items` 0 is read as 1, and a wait of 60 s or more is cut to
-59 s.
+The ceiling is 100 items and 30 seconds by default. `max_items` 0 is read as 1, and a wait of more than 59 s is cut
+to 59 s.
 
 ## The MCP endpoint
 
