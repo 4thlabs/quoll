@@ -125,6 +125,12 @@ pub(crate) fn past_deadline(duration: Duration) -> Response {
         "the route took longer than its deadline, answered 503"
     );
 
+    deadline_answer(duration)
+}
+
+/// The 503 of the deadline `duration`, unlogged: a tool call's that was not sent, its deadline past already, as no
+/// route ran.
+pub(crate) fn deadline_answer(duration: Duration) -> Response {
     let detail = format!("the server took longer than {duration:?} to answer");
     let mut response = Error::new(StatusCode::SERVICE_UNAVAILABLE, detail).into_response();
 

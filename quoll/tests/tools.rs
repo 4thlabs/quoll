@@ -1151,8 +1151,12 @@ mod windows {
             GET "/empty" => empty() -> Events<u32>;
             GET "/held" => held() -> Events<u32>;
             GET "/count" => count() -> u32;
+            POST "/notes" => create() -> u32;
         }
     }
+
+    /// The notes `ticks_create` saved.
+    static SAVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     #[derive(Clone)]
     struct App;
@@ -1166,6 +1170,13 @@ mod windows {
 
         async fn count(&self) -> Result<Response<u32>> {
             Ok(Response::new(2))
+        }
+
+        /// Saves a note at once, as a write that needs one poll: the count of notes saved.
+        async fn create(&self) -> Result<Response<u32>> {
+            let saved = SAVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+
+            Ok(Response::new(u32::try_from(saved).unwrap()))
         }
 
         /// Two ticks, then nothing more.
@@ -1196,8 +1207,10 @@ mod windows {
 
     #[tokio::test]
     async fn a_head_kept_past_its_deadline_gives_the_503_at_once() {
+        let (log, _capture) = super::support::log::capture(false);
         let kept = std::sync::Arc::new(std::sync::Mutex::new(None));
-        // An app's route that keeps the head of its request, under a deadline of 50 ms.
+        // An app's route that keeps the head of its request, under a deadline of none: it has passed once the route
+        // returns, which tokio lets it do, as it polls the route before its clock.
         let keeper = {
             let kept = kept.clone();
 
@@ -1208,7 +1221,7 @@ mod windows {
                         *kept.lock().unwrap() = Some(caller);
                     }),
                 )
-                .layer(quoll::server::timeout(Duration::from_millis(50)))
+                .layer(quoll::server::timeout(Duration::ZERO))
         };
         let url = quoll::test::spawn(keeper).await;
 
@@ -1217,12 +1230,11 @@ mod windows {
             .send()
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
 
         let caller = kept.lock().unwrap().take().expect("the head is kept");
         let tools = tools();
 
-        for name in ["ticks_held", "ticks_count"] {
+        for name in ["ticks_held", "ticks_count", "ticks_create"] {
             let output = tools.call(name, json!({}), &caller).await;
 
             assert_eq!(
@@ -1232,6 +1244,11 @@ mod windows {
             );
             assert!(output.is_error(), "{name}");
         }
+
+        // No request was sent: the note is not saved, so that the model's retry writes it once. No route ran, so none
+        // is logged as late.
+        assert_eq!(SAVED.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!log.text().contains("ERROR"), "{}", log.text());
     }
 
     #[tokio::test]
