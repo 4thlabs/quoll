@@ -3,10 +3,11 @@
 
 use std::convert::Infallible;
 use std::future::{Future, poll_fn};
+use std::task::Poll;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::response::Response;
 use futures_util::StreamExt;
 use http::header::{CONTENT_TYPE, HOST};
@@ -142,8 +143,9 @@ pub(super) async fn run(
         Ok(request) => request,
         Err(mistake) => return Output::mistake(mistake),
     };
-    // The deadline of the caller's request bounds the route as `server::timeout` bounds it over HTTP: an MCP call
-    // answers its head at once, so that the layer never bounds what the route does.
+    // The deadline of the caller's request bounds a route that does not stream as `server::timeout` bounds it over
+    // HTTP: an MCP call answers its head at once, so that the layer never bounds what the route does. A stream's
+    // window bounds its whole call instead.
     let deadline = request
         .extensions()
         .get::<Timeout>()
@@ -156,54 +158,85 @@ pub(super) async fn run(
         };
     };
 
-    // The window starts with the call, so that the call lasts `max_seconds` at most once the head is read; the head is
-    // bounded by the deadline alone, so that the route's 401 or 403 is the answer, whatever the window.
+    // The window starts with the call.
     let until = Instant::now() + wait;
-    let response = bounded(deadline, send(router, request))
-        .await
-        .unwrap_or_else(past_deadline);
 
-    let status = response.status();
-    let content_type = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let streams = match stream {
-        Stream::Events => content_type.starts_with("text/event-stream"),
-        Stream::JsonLines => content_type.starts_with("application/jsonl"),
+    read_window(send(router, request), stream, most, until, progress).await
+}
+
+/// The window of a stream tool, which ends at `until`: what `head`, the route's answer, then its body give, `most`
+/// items at most, with a progress notification for each.
+///
+/// The window bounds the whole call: the head, the body and each notification are one future under one deadline,
+/// and the items it reads go into a `Vec` outside it, so that the deadline keeps every item read. A head that has not
+/// come by `until` gives an empty window, as a window where nothing came.
+async fn read_window(
+    head: impl Future<Output = Response>,
+    stream: Stream,
+    most: usize,
+    until: Instant,
+    progress: &mut impl Progress,
+) -> Output {
+    let mut items: Vec<Value> = Vec::new();
+    let call = async {
+        let response = head.await;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        let streams = match stream {
+            Stream::Events => content_type.starts_with("text/event-stream"),
+            Stream::JsonLines => content_type.starts_with("application/jsonl"),
+        };
+
+        if crate::no_content(status) {
+            return window_text(&[], true);
+        }
+
+        if !status.is_success() || !streams {
+            return read(response).await;
+        }
+
+        let chunks = chunks_until(response.into_body(), until);
+
+        match stream {
+            Stream::Events => {
+                read_items(chunks, EventStream::default(), most, &mut items, progress).await
+            }
+            Stream::JsonLines => {
+                read_items(
+                    chunks,
+                    JsonLineStream::default(),
+                    most,
+                    &mut items,
+                    progress,
+                )
+                .await
+            }
+        }
     };
 
-    if crate::no_content(status) {
-        return window_text(&[], true);
+    match tokio::time::timeout_at(until, call).await {
+        Ok(output) => output,
+        Err(_) => window_text(&items, false),
     }
+}
 
-    if !status.is_success() || !streams {
-        return read(response).await;
-    }
+/// The chunks of `body` that come before `until`; after it, none, and the stream stays pending, so that the window's
+/// deadline ends the call. tokio's `Timeout` polls its future before its clock: a source that is always ready would
+/// hold the call past the window.
+fn chunks_until(
+    body: Body,
+    until: Instant,
+) -> impl futures_util::Stream<Item = Result<Bytes, axum::Error>> + Unpin {
+    let mut chunks = body.into_data_stream();
 
-    match stream {
-        Stream::Events => {
-            read_window(
-                response.into_body(),
-                EventStream::default(),
-                most,
-                until,
-                progress,
-            )
-            .await
-        }
-        Stream::JsonLines => {
-            read_window(
-                response.into_body(),
-                JsonLineStream::default(),
-                most,
-                until,
-                progress,
-            )
-            .await
-        }
-    }
+    futures_util::stream::poll_fn(move |cx| match Instant::now() >= until {
+        true => Poll::Pending,
+        false => chunks.poll_next_unpin(cx),
+    })
 }
 
 /// The window a stream tool's `arguments` ask for, under `limits`: the most items it reads, and how long it waits.
@@ -489,16 +522,15 @@ fn status_text(status: StatusCode) -> String {
     .to_owned()
 }
 
-/// The items of a stream's `body`, split by `framing`: `most` at most, those that come before `until`.
-async fn read_window(
-    body: Body,
+/// The items of `chunks`, split by `framing`, `most` at most, into `items`, with a progress notification for each. It
+/// knows no clock: [`read_window`] bounds it.
+async fn read_items(
+    mut chunks: impl futures_util::Stream<Item = Result<Bytes, axum::Error>> + Unpin,
     mut framing: impl Framing,
     most: usize,
-    until: Instant,
+    items: &mut Vec<Value>,
     progress: &mut impl Progress,
 ) -> Output {
-    let mut chunks = body.into_data_stream();
-    let mut items: Vec<Value> = Vec::new();
     let mut ended = false;
 
     loop {
@@ -519,41 +551,26 @@ async fn read_window(
                 // reads it, after which the stream goes on.
                 Ok((Piece::Item | Piece::Problem, item)) => {
                     items.push(item);
-
-                    // rmcp sends a notification through a bounded channel that the client's reading empties: a
-                    // client that reads slowly holds it, but not past the window.
-                    if tokio::time::timeout_at(until, progress.item(items.len(), most))
-                        .await
-                        .is_err()
-                    {
-                        return window_text(&items, false);
-                    }
+                    progress.item(items.len(), most).await;
 
                     if items.len() >= most {
-                        return window_text(&items, ended);
+                        return window_text(items, ended);
                     }
                 }
                 Err(TooLong) => {
-                    return failed(&items, "an item of the stream holds more than 1 MiB");
+                    return failed(items, "an item of the stream holds more than 1 MiB");
                 }
             }
         }
 
         if ended {
-            return window_text(&items, true);
+            return window_text(items, true);
         }
 
-        // A chunk that is ready at once is given before the timeout looks at the clock: a stream that is always
-        // ready would hold the call past its window.
-        if Instant::now() >= until {
-            return window_text(&items, false);
-        }
-
-        match tokio::time::timeout_at(until, chunks.next()).await {
-            Err(_) => return window_text(&items, false),
-            Ok(Some(Ok(chunk))) => framing.push(&chunk),
-            Ok(Some(Err(_))) => return failed(&items, "the stream was cut"),
-            Ok(None) => {
+        match chunks.next().await {
+            Some(Ok(chunk)) => framing.push(&chunk),
+            Some(Err(_)) => return failed(items, "the stream was cut"),
+            None => {
                 framing.finish();
                 ended = true;
             }
@@ -628,19 +645,45 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_window_its_streams_last_line_fills_says_the_stream_ended() {
-        // The body's last line has no line break: it is read once the body ends, and fills the window.
-        let body = Body::from("{\"id\":1}\n{\"id\":2}");
-        let until = Instant::now() + Duration::from_secs(5);
+    /// The head of a stream of `kind` whose body is `body`, answered at once.
+    async fn answered(kind: Stream, body: Body) -> Response {
+        let content_type = match kind {
+            Stream::Events => "text/event-stream",
+            Stream::JsonLines => "application/jsonl",
+        };
 
-        let output = read_window(body, JsonLineStream::default(), 2, until, &mut NoProgress).await;
-        let window: Value = serde_json::from_str(output.text()).expect("a window's JSON");
+        Response::builder()
+            .header(CONTENT_TYPE, content_type)
+            .body(body)
+            .expect("a response")
+    }
 
-        assert_eq!(
-            window,
-            json!({ "items": [{ "id": 1 }, { "id": 2 }], "ended": true })
-        );
+    /// A body whose chunks are each `chunk`, always ready, forever.
+    fn always(chunk: &'static [u8]) -> Body {
+        Body::from_stream(futures_util::stream::repeat(Ok::<_, Infallible>(
+            Bytes::from_static(chunk),
+        )))
+    }
+
+    /// The JSON of `output`, a window.
+    fn json_of(output: &Output) -> Value {
+        serde_json::from_str(output.text()).expect("a window's JSON")
+    }
+
+    /// The window of `head`, `most` items at most, until `wait` from now, with `progress`, which must end within 5 s.
+    async fn window_of(
+        head: impl Future<Output = Response>,
+        kind: Stream,
+        most: usize,
+        wait: Duration,
+        progress: &mut impl Progress,
+    ) -> Output {
+        let until = Instant::now() + wait;
+        let window = read_window(head, kind, most, until, progress);
+
+        tokio::time::timeout(Duration::from_secs(5), window)
+            .await
+            .expect("the window ends on time")
     }
 
     /// A client of MCP that never takes the notifications it is sent.
@@ -655,73 +698,178 @@ mod tests {
     #[tokio::test]
     async fn a_client_that_takes_no_notification_holds_no_window_past_its_end() {
         let body = Body::from("{\"id\":1}\n{\"id\":2}\n");
-        let until = Instant::now() + Duration::from_millis(50);
-        let mut stuck = Stuck;
-        let window = read_window(body, JsonLineStream::default(), 5, until, &mut stuck);
+        let head = answered(Stream::JsonLines, body);
+        let output = window_of(
+            head,
+            Stream::JsonLines,
+            5,
+            Duration::from_millis(50),
+            &mut Stuck,
+        )
+        .await;
 
         // The item read in time is kept.
-        let output = tokio::time::timeout(Duration::from_secs(5), window)
-            .await
-            .expect("the window ends on time");
+        assert_eq!(
+            json_of(&output),
+            json!({ "items": [{ "id": 1 }], "ended": false })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_that_comes_after_the_window_gives_an_empty_window() {
+        let late = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            answered(Stream::Events, Body::from("data: 1\n\n")).await
+        };
+        let never = std::future::pending::<Response>();
+        let started = Instant::now();
+
+        let late = window_of(
+            late,
+            Stream::Events,
+            5,
+            Duration::from_millis(50),
+            &mut NoProgress,
+        )
+        .await;
+        let never = window_of(
+            never,
+            Stream::Events,
+            5,
+            Duration::from_millis(50),
+            &mut NoProgress,
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+
+        for output in [late, never] {
+            assert_eq!(output.status(), Some(StatusCode::OK));
+            assert_eq!(json_of(&output), json!({ "items": [], "ended": false }));
+        }
+    }
+
+    #[test]
+    fn a_chunk_source_always_ready_holds_no_window_past_its_end() {
+        // A source that is always ready never yields: the windows run on a runtime of their own, on a thread of its
+        // own, so that one that holds its thread fails here rather than hang.
+        let (sent, received) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime");
+            let wait = Duration::from_millis(100);
+
+            runtime.block_on(async {
+                // Blank lines, which hold no item, and items under a `max_items` that is never reached.
+                let blank = answered(Stream::JsonLines, always(b"\n"));
+                let blank = window_of(blank, Stream::JsonLines, 5, wait, &mut NoProgress).await;
+                let items = answered(Stream::JsonLines, always(b"{\"id\":1}\n"));
+                let items =
+                    window_of(items, Stream::JsonLines, usize::MAX, wait, &mut NoProgress).await;
+
+                // A window already over reads none of the items ready at once.
+                let ready = answered(Stream::JsonLines, always(b"{\"id\":1}\n"));
+                let ready =
+                    window_of(ready, Stream::JsonLines, 5, Duration::ZERO, &mut NoProgress).await;
+
+                let _ = sent.send((json_of(&blank), json_of(&items), json_of(&ready)));
+            });
+        });
+
+        let (blank, items, ready) = received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the windows end on time");
+
+        assert_eq!(blank, json!({ "items": [], "ended": false }));
+        assert_eq!(items["ended"], false);
+        assert_eq!(ready, json!({ "items": [], "ended": false }));
+    }
+
+    #[tokio::test]
+    async fn a_chunk_of_more_items_than_the_window_takes_gives_its_first() {
+        let chunk: String = (1..=50).map(|id| format!("{{\"id\":{id}}}\n")).collect();
+        let head = answered(Stream::JsonLines, Body::from(chunk));
+        let output = window_of(
+            head,
+            Stream::JsonLines,
+            20,
+            Duration::from_secs(5),
+            &mut NoProgress,
+        )
+        .await;
+        let window = json_of(&output);
+
+        assert_eq!(window["items"].as_array().map(Vec::len), Some(20));
+        assert_eq!(window["items"][19], json!({ "id": 20 }));
+        assert_eq!(window["ended"], false);
+    }
+
+    #[tokio::test]
+    async fn an_error_mid_stream_ends_the_window_with_the_items_read() {
+        let chunks = futures_util::stream::iter([
+            Ok(Bytes::from_static(b"{\"id\":1}\n")),
+            Err(std::io::Error::other("the store went away")),
+        ]);
+        let head = answered(Stream::JsonLines, Body::from_stream(chunks));
+        let output = window_of(
+            head,
+            Stream::JsonLines,
+            5,
+            Duration::from_secs(5),
+            &mut NoProgress,
+        )
+        .await;
+
+        assert!(output.is_error());
+        assert_eq!(
+            json_of(&output),
+            json!({ "items": [{ "id": 1 }], "ended": true, "error": "the stream was cut" })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_window_its_streams_last_line_fills_says_the_stream_ended() {
+        // The body's last line has no line break: it is read once the body ends, and fills the window.
+        let head = answered(Stream::JsonLines, Body::from("{\"id\":1}\n{\"id\":2}"));
+        let output = window_of(
+            head,
+            Stream::JsonLines,
+            2,
+            Duration::from_secs(5),
+            &mut NoProgress,
+        )
+        .await;
 
         assert_eq!(
-            serde_json::from_str::<Value>(output.text()).expect("a window's JSON"),
-            json!({ "items": [{ "id": 1 }], "ended": false })
+            json_of(&output),
+            json!({ "items": [{ "id": 1 }, { "id": 2 }], "ended": true })
         );
     }
 
     #[tokio::test]
     async fn a_problem_event_that_is_no_problem_is_an_item_and_the_stream_goes_on() {
         let body = Body::from("data: 1\n\nevent: problem\ndata: \"just text\"\n\ndata: 2\n\n");
-        let until = Instant::now() + Duration::from_secs(5);
-        let output = read_window(body, EventStream::default(), 5, until, &mut NoProgress).await;
+        let head = answered(Stream::Events, body);
+        let output = window_of(
+            head,
+            Stream::Events,
+            5,
+            Duration::from_secs(5),
+            &mut NoProgress,
+        )
+        .await;
 
         assert!(!output.is_error(), "{}", output.text());
         assert_eq!(
-            serde_json::from_str::<Value>(output.text()).expect("a window's JSON"),
+            json_of(&output),
             json!({ "items": [1, "just text", 2], "ended": true })
-        );
-    }
-
-    #[tokio::test]
-    async fn a_stream_that_is_always_ready_ends_its_window_on_time() {
-        let ready = |chunk: &'static [u8], count: usize| {
-            let chunks = futures_util::stream::repeat(Ok::<_, Infallible>(
-                axum::body::Bytes::from_static(chunk),
-            ));
-
-            Body::from_stream(chunks.take(count))
-        };
-        let past = Instant::now();
-
-        // Items ready at once, and a window already over: none is read.
-        let output = read_window(
-            ready(b"{\"id\":1}\n", 10),
-            JsonLineStream::default(),
-            5,
-            past,
-            &mut NoProgress,
-        )
-        .await;
-
-        assert_eq!(
-            serde_json::from_str::<Value>(output.text()).expect("a window's JSON"),
-            json!({ "items": [], "ended": false })
-        );
-
-        // Chunks that hold no item are not read past the window either.
-        let output = read_window(
-            ready(b"\n", 100_000),
-            JsonLineStream::default(),
-            5,
-            past,
-            &mut NoProgress,
-        )
-        .await;
-
-        assert_eq!(
-            serde_json::from_str::<Value>(output.text()).expect("a window's JSON"),
-            json!({ "items": [], "ended": false })
         );
     }
 

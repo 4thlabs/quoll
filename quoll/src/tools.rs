@@ -30,8 +30,9 @@
 //! - **A stream**, `Events<T>` or `JsonLines<T>`, gives the items sent within a window, `{"items": [...], "ended":
 //!   false}`, `ended` being whether the stream reached its end, as far as the call saw: a window its last item fills
 //!   before the end comes says `false`. The tool takes `max_items`, 20 by default, and `max_seconds`, 5 by default,
-//!   under a ceiling that [`Tools::stream_limits`] sets. The window bounds the items alone: the route's own answer to
-//!   the request, a 401 or a 403, is the call's.
+//!   under a ceiling that [`Tools::stream_limits`] sets. The window bounds the whole call, the route's head included:
+//!   a route that has not answered by its end gives an empty window, and its 401 or its 403 only when it comes in
+//!   time.
 //! - **A route of bytes**, whose body is `Bytes` or whose result is `Bytes` or a `ByteStream`, is never a tool.
 //!
 //! Nothing is exposed until the app says so: [`Tools::only`] names the routes or the groups to expose, and
@@ -237,6 +238,7 @@ impl Tools {
     ///
     /// A tool's `max_items` and `max_seconds` are cut to them, and its schema says so. A `max_items` of 0 is read as
     /// 1, and a wait of more than 59 s is cut to 59 s, under the 60 s that MCP clients wait for a first byte.
+    /// `max_items` has no ceiling of its own: the result, written once the window has ended, grows with it.
     #[must_use]
     pub fn stream_limits(mut self, max_items: usize, max_wait: Duration) -> Self {
         self.limits = Limits {
@@ -317,8 +319,8 @@ impl Tools {
     /// `caller` gives headers alone: a query scheme's key is passed on over MCP only, from the endpoint's URL. The
     /// route's request carries no extension of a request of the app's, so no `RequestId` and no deadline: a call
     /// made while serving a request runs under that request's own `server::timeout`, and one made elsewhere is
-    /// bounded by what awaits it. The head of a stream's answer is waited for as a whole answer is, as `max_seconds`
-    /// bounds its items alone: a stream route whose handler never answers holds a call with no deadline.
+    /// bounded by what awaits it. A stream tool's call lasts `max_seconds` at most, its head included: a stream
+    /// route whose handler has not answered by then gives `{"items": [], "ended": false}`.
     pub fn call(
         &self,
         name: &str,

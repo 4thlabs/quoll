@@ -103,6 +103,7 @@ quoll::api! {
         GET "/held"                => held() -> Events<Book>;
         GET "/failing"             => failing() -> Events<Book>;
         GET "/cut"                 => cut() -> JsonLines<Book>;
+        GET "/stuck"               => stuck() -> Events<Book>;
         #[auth(Bearer)]
         GET "/private"             => private() -> Events<Book>;
     }
@@ -350,6 +351,11 @@ impl FeedsServer for App {
         let books = [Ok(book(1)), Err(Error::internal("the store went away"))];
 
         Ok(Response::new(JsonLines::try_new(stream::iter(books))))
+    }
+
+    /// A route whose head never comes.
+    async fn stuck(&self) -> Result<Response<Events<Book>>> {
+        std::future::pending().await
     }
 }
 
