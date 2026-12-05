@@ -12,7 +12,7 @@ quoll is used from git, at a version's tag:
 
 ```toml
 [dependencies]
-quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.15.0" }
+quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.16.0" }
 ```
 
 ## [Unreleased]
