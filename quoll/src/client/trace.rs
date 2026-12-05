@@ -80,7 +80,7 @@ impl ReqwestOtelSpanBackend for Operation {
                 // OpenTelemetry's conventions: the code of an error status, as a client span counts 4xx and 5xx.
                 let status = response.status();
 
-                if status.is_client_error() || status.is_server_error() {
+                if crate::is_error(status) {
                     span.record(ERROR_TYPE, ErrorKind::Status(status).as_str());
                 }
             }

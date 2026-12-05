@@ -57,8 +57,9 @@
 //! Nothing is exposed until the app says so: [`Tools::only`] names the routes or the groups to expose, and
 //! [`Tools::all`] exposes every one; [`Tools::without`] and [`Tools::read_only`] narrow either.
 //!
-//! An app that runs its own LLM loop gives the model [`Tools::definitions`] and runs each call with [`Tools::call`]. The
-//! feature `mcp` serves the tools as an MCP endpoint on the server's own router, with `Tools::mcp`.
+//! An app that runs its own LLM loop gives the model [`Tools::definitions`] and runs each call with
+//! [`Tools::call`]. The feature `mcp` serves the tools as an MCP endpoint on the server's own router, with
+//! `Tools::mcp`.
 //!
 //! ```
 //! use quoll::tools::{Format, Tools};
@@ -295,8 +296,7 @@ impl Tools {
     /// the head of the caller's own request, as an axum handler takes it with `Parts`, or one made for it.
     ///
     /// `arguments` is an object, `{"id": 3}`, its JSON text, as OpenAI gives a call's `arguments`, or `null` for none,
-    /// as an MCP call with no arguments. The future it
-    /// gives holds none of what it is given, and is `Send`.
+    /// as an MCP call with no arguments. The future it gives holds none of what it is given, and is `Send`.
     ///
     /// The call never fails: a tool that is not exposed answers as one that does not exist, and a mistake of the
     /// model's answers with what it must write instead, each an [`Output`] that [`is_error`](Output::is_error) and
@@ -307,9 +307,9 @@ impl Tools {
     /// The route reads `caller` as the MCP endpoint reads its request: the credentials of its own schemes, a query
     /// scheme's key from the URI's query included, its `Host`, or the URI's authority when it has none, as over
     /// HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions but the paths and the path parameters axum
-    /// matched and the span of `server::trace`: the route is its own operation. A call made in a handler so gets the request's `RequestId`,
-    /// and ends by the deadline of its `server::timeout`, as [the time bound of a call](self#the-time-bound-of-a-call)
-    /// says.
+    /// matched and the span of `server::trace`: the route is its own operation. A call made in a handler so gets the
+    /// request's `RequestId`, and ends by the deadline of its `server::timeout`, as [the time bound of a
+    /// call](self#the-time-bound-of-a-call) says.
     ///
     /// Out of a request, as in a job or a test, the head of an empty request is the caller, with the credentials it
     /// needs. Build a fresh one for each call out of a request: a head kept after its request, as in a loop in the
@@ -331,7 +331,7 @@ impl Tools {
         arguments: impl Serialize,
         caller: &http::request::Parts,
     ) -> impl Future<Output = Output> + Send + 'static {
-        let tool = self.exposed().named(name).cloned();
+        let tool = catalog::named(self.exposing(), name).cloned();
         let arguments = serde_json::to_value(arguments);
         let caller = Caller::of(caller);
         let router = self.router.clone();
@@ -368,13 +368,17 @@ impl Tools {
 
     /// The exposed tools, in the order of the document.
     fn exposed(&self) -> Exposed {
+        self.exposing().collect()
+    }
+
+    /// The exposed tools, in the order of the document, as they are found.
+    fn exposing(&self) -> impl Iterator<Item = &Arc<Tool>> {
         self.catalog
             .tools
             .iter()
             .enumerate()
             .filter(|(index, tool)| self.exposes(*index, tool))
             .map(|(_, tool)| tool)
-            .collect()
     }
 
     /// Whether the steps expose `tool`, the `index`th of the document.

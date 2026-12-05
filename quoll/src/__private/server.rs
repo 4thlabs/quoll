@@ -1211,11 +1211,7 @@ fn problem_json(error: &Error) -> (StatusCode, Vec<u8>) {
 /// sent.
 fn answer(error: &Error) -> (StatusCode, Option<&str>) {
     match &error.0.repr {
-        Repr::Problem { status, detail, .. }
-            if status.is_client_error() || status.is_server_error() =>
-        {
-            (*status, Some(detail))
-        }
+        Repr::Problem { status, detail, .. } if crate::is_error(*status) => (*status, Some(detail)),
         Repr::Problem { status, detail, .. } => {
             tracing::error!(%status, detail, "a handler's error has a status that is not an error, answered 500");
 

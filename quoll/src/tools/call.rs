@@ -150,16 +150,18 @@ impl<'a> Credentials<'a> {
     }
 }
 
-/// The object `arguments` holds: itself, the object its JSON text holds, as OpenAI writes a call's arguments, or an
-/// empty one for `null`, as MCP sends a call with no arguments.
+/// The object `arguments` holds, read from its JSON text when it is one, as OpenAI writes a call's arguments: itself,
+/// or an empty one for `null`, as MCP sends a call with no arguments. A text that is no JSON, `""` among them, holds
+/// none.
 fn object(arguments: Value) -> Option<Map<String, Value>> {
+    let arguments = match arguments {
+        Value::String(text) => serde_json::from_str(&text).ok()?,
+        arguments => arguments,
+    };
+
     match arguments {
         Value::Object(object) => Some(object),
         Value::Null => Some(Map::new()),
-        Value::String(text) => match serde_json::from_str(&text) {
-            Ok(Value::Object(object)) => Some(object),
-            _ => None,
-        },
         _ => None,
     }
 }
@@ -858,6 +860,9 @@ mod tests {
         );
         // No arguments, as an MCP call sends them.
         assert_eq!(object(json!(null)), Some(Map::new()));
+        assert_eq!(object(json!("null")), Some(Map::new()));
+        // An empty text is no JSON: no object.
+        assert_eq!(object(json!("")), None);
         assert_eq!(object(json!("[1]")), None);
         assert_eq!(object(json!([1])), None);
         assert_eq!(object(json!(3)), None);

@@ -337,8 +337,7 @@ impl From<NoContent> for StatusCode {
     }
 }
 
-/// Whether `status` is an error's, from 400 to 599.
-#[cfg(any(feature = "server", feature = "client"))]
+/// Whether `status` is an error's, from 400 to 599: the one test of it.
 pub(crate) fn is_error(status: StatusCode) -> bool {
     status.is_client_error() || status.is_server_error()
 }

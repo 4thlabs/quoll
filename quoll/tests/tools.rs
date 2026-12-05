@@ -1150,10 +1150,14 @@ mod windows {
         pub group Ticks {
             GET "/empty" => empty() -> Events<u32>;
             GET "/held" => held() -> Events<u32>;
+            GET "/fed" => fed() -> Events<u32>;
             GET "/count" => count() -> u32;
             POST "/notes" => create() -> u32;
         }
     }
+
+    /// The times `ticks_fed` was called.
+    static FED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     /// The notes `ticks_create` saved.
     static SAVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1177,6 +1181,13 @@ mod windows {
             let saved = SAVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
 
             Ok(Response::new(u32::try_from(saved).unwrap()))
+        }
+
+        /// One tick, counted as sent.
+        async fn fed(&self) -> Result<Response<Events<u32>>> {
+            FED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+            Ok(Response::new(Events::new(futures_util::stream::iter([1]))))
         }
 
         /// Two ticks, then nothing more.
@@ -1203,6 +1214,19 @@ mod windows {
 
         assert_eq!(output.status(), Some(StatusCode::NO_CONTENT));
         assert!(!output.is_error());
+    }
+
+    #[tokio::test]
+    async fn a_window_of_no_seconds_sends_nothing() {
+        // Its end is the call's start: an end already past, as a deadline that has passed.
+        let output = tools()
+            .call("ticks_fed", json!({ "max_seconds": 0 }), &super::nobody())
+            .await;
+
+        assert_eq!(output.text(), r#"{"ended":false,"items":[]}"#);
+        assert_eq!(output.status(), None);
+        assert!(!output.is_error());
+        assert_eq!(FED.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

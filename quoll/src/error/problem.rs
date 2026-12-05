@@ -169,7 +169,7 @@ impl Error {
                 kind,
                 members,
                 ..
-            } if status.is_client_error() || status.is_server_error() => Some((kind, members)),
+            } if crate::is_error(*status) => Some((kind, members)),
             _ => None,
         }
     }
@@ -187,9 +187,7 @@ impl<E> Error<E> {
                 detail,
                 kind,
                 members,
-            } if status.is_client_error() || status.is_server_error() => {
-                (*status, Some((detail, kind, members)))
-            }
+            } if crate::is_error(*status) => (*status, Some((detail, kind, members))),
             Repr::Problem { .. } => (StatusCode::INTERNAL_SERVER_ERROR, None),
             Repr::Internal { status, .. } => (*status, None),
             Repr::Upstream { .. } => (StatusCode::BAD_GATEWAY, None),
