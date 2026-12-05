@@ -35,6 +35,9 @@ pub(crate) fn too_large(limit: Option<usize>) -> Error {
 /// which this layer sets, replacing its default of 2 MiB, and which a route may set lower: the detail of its 413 says
 /// no number then.
 ///
+/// Of two `body_limit` layers, as one on the server and one on a route, the smaller holds, for a declared length and
+/// a chunked body alike: an inner layer never widens an outer one.
+///
 /// ```
 /// use quoll::server;
 ///

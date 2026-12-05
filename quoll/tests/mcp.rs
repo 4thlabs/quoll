@@ -381,6 +381,36 @@ async fn a_protected_call_with_no_credential_answers_401_with_its_challenge() {
 }
 
 #[tokio::test]
+async fn a_protected_call_whose_head_rmcp_refuses_gets_rmcps_answer_before_the_401() {
+    let url = serve(tools().all()).await;
+    let body = tools_call("schemes_me", json!({})).to_string();
+    let status = |accept: &'static str, content_type: &'static str| {
+        let request = reqwest::Client::new()
+            .post(format!("{url}/mcp"))
+            .header(ACCEPT, accept)
+            .header(CONTENT_TYPE, content_type)
+            .body(body.clone());
+
+        async move { request.send().await.expect("the server answers").status() }
+    };
+    let both = "application/json, text/event-stream";
+
+    // Signed in, the client would get these all the same.
+    assert_eq!(
+        status("application/json", "application/json").await,
+        StatusCode::NOT_ACCEPTABLE
+    );
+    assert_eq!(
+        status(both, "text/plain").await,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(
+        status(both, "application/json").await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
 async fn a_credential_the_routes_scheme_reads_as_none_gets_the_401() {
     let url = serve(tools().all()).await;
     let call = tools_call("schemes_either", json!({}));

@@ -31,6 +31,8 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.15.0" }
 
 - **A query struct with a `#[serde(flatten)]` map is one form parameter in the OpenAPI document**, where its other
   keys were lost ([#160](https://github.com/4thlabs/quoll/issues/160)).
+- **A chunked body under two `server::body_limit` layers stops at the smaller**, as a declared `Content-Length`
+  already did, where the inner one replaced the outer ([#160](https://github.com/4thlabs/quoll/issues/160)).
 
 ## [0.15.0] - 2026-12-04
 

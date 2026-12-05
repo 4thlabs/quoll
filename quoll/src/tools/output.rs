@@ -22,7 +22,7 @@ impl Output {
     pub(super) fn answered(status: StatusCode, text: String) -> Self {
         Self {
             text,
-            is_error: status.is_client_error() || status.is_server_error(),
+            is_error: crate::is_error(status),
             status: Some(status),
         }
     }

@@ -4,10 +4,10 @@
 use futures_util::{StreamExt, stream};
 use serde::de::DeserializeOwned;
 
-use http::{HeaderMap, StatusCode, Version};
+use http::{HeaderMap, Version};
 
 use super::{Shape, no_answer, read_problem, unread_body};
-use crate::__private::framing::{Framing, Piece, TooLong};
+use crate::__private::framing::{Framing, Piece, TooLong, problem_status};
 use crate::__private::known::Items;
 use crate::{Error, ErrorKind, Response, Route};
 
@@ -122,10 +122,7 @@ fn problem<T>(route: &Route, json: &[u8]) -> Result<crate::Result<T>, Error> {
             "its data is not a JSON object",
         )));
     };
-    let status = problem
-        .status()
-        .filter(|status| status.is_client_error() || status.is_server_error())
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status = problem_status(problem.status());
 
     let message = problem.message();
     let answer = Response::from_parts(status, Version::HTTP_11, HeaderMap::new(), problem);

@@ -818,10 +818,10 @@ pub use created::Created;
 pub use error::{Error, ErrorKind, Result};
 pub use problem::Problem;
 pub use quoll_macros::{api, group};
-#[cfg(any(feature = "server", feature = "client"))]
-pub(crate) use response::no_content;
 pub(crate) use response::sealed::NoBody;
 pub use response::{Allows, IntoStatus, InvalidStatus, NoContent, Response, Status};
+#[cfg(any(feature = "server", feature = "client"))]
+pub(crate) use response::{is_error, no_content};
 pub use route::Route;
 pub use stream::{ByteStream, Events, JsonLines};
 pub use tcp_tunnel::TcpTunnel;

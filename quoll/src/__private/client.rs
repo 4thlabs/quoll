@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::__private::content_type::{self, JSON_LINES, OCTET_STREAM, PROBLEM};
+use crate::__private::content_type::{self, OCTET_STREAM, PROBLEM};
 use crate::__private::fields::Field;
 use crate::__private::headers::{Fixed, RouteHeaders};
 use crate::__private::join::Join;
@@ -38,17 +38,8 @@ pub(crate) use kind::{kind_of, passed_on_status};
 
 pub(crate) use redact::redacted;
 
-use crate::__private::content_type::{EVENT_STREAM, JSON, TEXT};
+use crate::__private::content_type::{EVENTS_READ, JSON_LINES_READ, TEXT};
 pub use http::HeaderName;
-
-/// The content types of JSON Lines the client reads: its own, the two names some APIs send it with, and JSON, which
-/// others send it as, the Docker Engine API among them.
-const JSON_LINES_READ: &[&str] = &[
-    JSON_LINES,
-    "application/x-ndjson",
-    "application/x-jsonlines",
-    JSON,
-];
 
 /// A protocol a route switches its connection to, by a `101 Switching Protocols` its request asks for: the token of
 /// its `Upgrade` header, and what the protocol gives, which the errors of its handshake name.
@@ -921,7 +912,7 @@ impl Answer {
         E::Item: DeserializeOwned + Send + 'static,
     {
         let route = self.route;
-        let response = self.stream_of(&[EVENT_STREAM])?;
+        let response = self.stream_of(EVENTS_READ)?;
 
         Ok(E::from_items(stream::items(
             response,
@@ -992,9 +983,7 @@ impl Answer {
 
         // A 204 or a 205 has no body, and so no content type: a stream that ends at once.
         if crate::no_content(response.status())
-            || expected
-                .iter()
-                .any(|expected| content_type::is(response.headers(), expected, false))
+            || content_type::is_one_of(response.headers(), expected)
         {
             return Ok(response);
         }
@@ -1105,7 +1094,7 @@ fn read_problem(body: &[u8]) -> Option<Problem> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::__private::content_type::{FORM, TEXT_UTF8};
+    use crate::__private::content_type::{FORM, JSON, TEXT_UTF8};
     use http::Method;
     use reqwest::ResponseBuilderExt;
 

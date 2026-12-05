@@ -9,12 +9,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use http::header::{AUTHORIZATION, COOKIE, ORIGIN};
+use http::request::Parts;
 use http::{HeaderName, Method};
 use serde_json::{Map, Value, json};
 
-use super::Limits;
 use super::error::{Error, unknown_names};
-use crate::__private::auth::pair_key;
+use super::window::{self, Limits};
+use crate::__private::auth::{self, pair_key};
 use crate::__private::join::Join;
 use crate::__private::openapi::{
     Api, Body as RouteBody, Group, Param, Place as RoutePlace, Reply, Route,
@@ -47,19 +48,13 @@ impl<'a> Places<'a> {
         let mut places = Self::default();
 
         for (_, scheme) in &tool.schemes {
-            let names = match scheme {
-                Scheme::Http(_) | Scheme::OpenId(_) => vec![AUTHORIZATION],
-                Scheme::Header(name) => vec![name.clone()],
-                // An argument that passes the origin check for the caller would pass on the caller's cookie.
-                Scheme::Cookie(_) => [COOKIE].into_iter().chain(ORIGIN_HEADERS).collect(),
-                Scheme::Query(key) => {
-                    if !places.keys.contains(&key.as_str()) {
-                        places.keys.push(key);
-                    }
+            let (names, key) = scheme.places();
 
-                    continue;
-                }
-            };
+            if let Some(key) = key
+                && !places.keys.contains(&key)
+            {
+                places.keys.push(key);
+            }
 
             for name in names {
                 if !places.headers.contains(&name) {
@@ -92,6 +87,28 @@ pub(super) struct Catalog {
         expect(dead_code, reason = "the MCP endpoint says it to its clients")
     )]
     pub(super) info: Info,
+}
+
+/// The tools the steps expose, in the order of the document: where a call, over MCP or not, finds its tool by name.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Exposed(Vec<Arc<Tool>>);
+
+impl Exposed {
+    /// The exposed tool named `name`: none for a tool that does not exist or is not exposed, alike.
+    pub(super) fn named(&self, name: &str) -> Option<&Arc<Tool>> {
+        self.0.iter().find(|tool| tool.name == name)
+    }
+
+    /// The exposed tools, in the order of the document.
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Arc<Tool>> {
+        self.0.iter()
+    }
+}
+
+impl<'a> FromIterator<&'a Arc<Tool>> for Exposed {
+    fn from_iter<I: IntoIterator<Item = &'a Arc<Tool>>>(tools: I) -> Self {
+        Self(tools.into_iter().cloned().collect())
+    }
 }
 
 /// A route of bytes, which is never a tool.
@@ -367,6 +384,36 @@ impl Catalog {
 }
 
 impl Scheme {
+    /// Where a request carries the scheme's credential: the headers it reads, and its query key.
+    fn places(&self) -> (Vec<HeaderName>, Option<&str>) {
+        match self {
+            Self::Http(_) | Self::OpenId(_) => (vec![AUTHORIZATION], None),
+            Self::Header(name) => (vec![name.clone()], None),
+            // An argument that passes the origin check for the caller would pass on the caller's cookie.
+            Self::Cookie(_) => ([COOKIE].into_iter().chain(ORIGIN_HEADERS).collect(), None),
+            Self::Query(key) => (Vec::new(), Some(key)),
+        }
+    }
+
+    /// Whether `request` carries a credential of the scheme, valid or not, read as the scheme reads it: one it
+    /// refuses, given twice or not well formed, is the route's to answer, and one it reads as none is none.
+    #[cfg_attr(
+        not(feature = "mcp"),
+        expect(dead_code, reason = "the MCP endpoint's gate reads it for its 401")
+    )]
+    pub(super) fn carried(&self, request: &Parts) -> bool {
+        let read = match self {
+            Self::Http(scheme) => crate::auth::authorization(request, scheme)
+                .map(|credentials| credentials.map(|_| String::new())),
+            Self::OpenId(_) => auth::openid(request),
+            Self::Header(header) => auth::header(request, header.as_str()),
+            Self::Cookie(cookie) => auth::cookie(request, cookie),
+            Self::Query(key) => auth::query(request, key),
+        };
+
+        !matches!(read, Ok(None))
+    }
+
     /// The scheme `scheme` describes, as the document writes it: none for a scheme it does not know.
     fn of(scheme: &SecurityScheme) -> Option<Self> {
         let scheme = serde_json::to_value(scheme).ok()?;
@@ -489,7 +536,7 @@ impl Tool {
         }
 
         if self.stream.is_some() {
-            taken.extend(["max_items".to_owned(), "max_seconds".to_owned()]);
+            taken.extend(window::ARGUMENTS.map(str::to_owned));
         }
 
         let mut read: Vec<(Place, String, Value)> = self
@@ -535,28 +582,7 @@ impl Tool {
         let mut properties = self.properties.clone();
 
         if self.stream.is_some() {
-            let (items, seconds) = limits.defaults();
-
-            properties.insert(
-                "max_items".to_owned(),
-                json!({
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": limits.max_items,
-                    "default": items,
-                    "description": "The most items to read, before the call answers.",
-                }),
-            );
-            properties.insert(
-                "max_seconds".to_owned(),
-                json!({
-                    "type": "number",
-                    "minimum": 0,
-                    "maximum": limits.max_wait.as_secs_f64(),
-                    "default": seconds,
-                    "description": "The longest to wait for the items, in seconds, before the call answers.",
-                }),
-            );
+            properties.extend(limits.schema());
         }
 
         let mut schema = json!({ "type": "object", "properties": properties });
@@ -572,23 +598,17 @@ impl Tool {
         schema
     }
 
+    /// Whether the route only reads: a `GET` or a `HEAD`, which the steps' `read_only` keeps and MCP's hints say.
+    pub(super) fn read_only(&self) -> bool {
+        matches!(self.method, Method::GET | Method::HEAD)
+    }
+
     /// The description of the tool, which says how a stream answers.
     pub(super) fn full_description(&self) -> String {
         match self.stream {
-            Some(_) => format!(
-                "{}\n\nA stream: answers the items sent within `max_seconds`, `max_items` at most, as `{{\"items\": \
-                 [...], \"ended\": false}}`, `ended` being whether the stream reached its end.",
-                self.description
-            ),
+            Some(_) => format!("{}\n\n{}", self.description, window::DESCRIPTION),
             None => self.description.clone(),
         }
-    }
-}
-
-impl Limits {
-    /// The window of a stream tool that is not told one: 20 items and 5 s, under the ceiling.
-    pub(super) fn defaults(self) -> (usize, f64) {
-        (self.max_items.min(20), self.max_wait.as_secs_f64().min(5.0))
     }
 }
 
