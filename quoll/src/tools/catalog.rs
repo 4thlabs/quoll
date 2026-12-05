@@ -8,11 +8,13 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use http::header::{AUTHORIZATION, COOKIE, ORIGIN};
 use http::{HeaderName, Method};
 use serde_json::{Map, Value, json};
 
 use super::Limits;
 use super::error::{Error, unknown_names};
+use crate::__private::auth::pair_key;
 use crate::__private::join::Join;
 use crate::__private::openapi::{
     Api, Body as RouteBody, Group, Param, Place as RoutePlace, Reply, Route,
@@ -22,6 +24,59 @@ use crate::openapi::{Document, SecurityScheme};
 /// The longest name of a tool and key of an argument: OpenAI's Chat Completions refuses a longer name, and the
 /// Messages API a longer property key.
 const NAME_LENGTH: usize = 64;
+
+/// What a call passes on of its caller's request to the route's, whatever the route: those the cookie scheme's origin
+/// check reads, beside `Host`. On a route of a cookie scheme they are places the scheme reads, the caller's alone.
+pub(super) const ORIGIN_HEADERS: [HeaderName; 2] =
+    [ORIGIN, HeaderName::from_static("sec-fetch-site")];
+
+/// The places of a request that the schemes of `tool`'s route read, each once: `Authorization`, a header scheme's
+/// header, `Cookie` with the `Origin` and `Sec-Fetch-Site` its origin check reads, and the query keys of its query
+/// schemes.
+#[derive(Debug, Default)]
+pub(super) struct Places<'a> {
+    /// The headers the schemes read.
+    pub(super) headers: Vec<HeaderName>,
+    /// The query keys the schemes read, decoded.
+    pub(super) keys: Vec<&'a str>,
+}
+
+impl<'a> Places<'a> {
+    /// The places the schemes of `tool`'s route read.
+    pub(super) fn of(tool: &'a Tool) -> Self {
+        let mut places = Self::default();
+
+        for (_, scheme) in &tool.schemes {
+            let names = match scheme {
+                Scheme::Http(_) | Scheme::OpenId(_) => vec![AUTHORIZATION],
+                Scheme::Header(name) => vec![name.clone()],
+                // An argument that passes the origin check for the caller would pass on the caller's cookie.
+                Scheme::Cookie(_) => [COOKIE].into_iter().chain(ORIGIN_HEADERS).collect(),
+                Scheme::Query(key) => {
+                    if !places.keys.contains(&key.as_str()) {
+                        places.keys.push(key);
+                    }
+
+                    continue;
+                }
+            };
+
+            for name in names {
+                if !places.headers.contains(&name) {
+                    places.headers.push(name);
+                }
+            }
+        }
+
+        places
+    }
+
+    /// Whether a scheme reads `pair`, a pair of a query as it is written: its key, decoded as the scheme decodes it,
+    /// is one of theirs.
+    pub(super) fn read(&self, pair: &str) -> bool {
+        pair_key(pair).is_some_and(|key| self.keys.contains(&key.as_str()))
+    }
+}
 
 /// What the contract says, read once.
 #[derive(Debug)]
@@ -389,8 +444,9 @@ impl Tool {
 
     /// Reads the route's parameters, with the schema of each from `described`, the document's parameters of the
     /// operation: the path's first, then the query's and the headers', so that a path parameter keeps its key when a
-    /// query struct's field shares it.
+    /// query struct's field shares it. A header that a scheme of the route reads is left out.
     fn read_parameters(&mut self, described: &[Value]) {
+        let replaced = Places::of(self).headers;
         let mut taken: BTreeSet<String> = BTreeSet::new();
 
         if self.body.is_some() {
@@ -411,6 +467,15 @@ impl Tool {
         read.sort_by_key(|(place, _, _)| place.rank());
 
         for (place, wire, parameter) in read {
+            // A header a scheme of the route reads is always the caller's, whatever the model writes: it is not
+            // offered.
+            if place == Place::Header
+                && HeaderName::from_bytes(wire.as_bytes())
+                    .is_ok_and(|name| replaced.contains(&name))
+            {
+                continue;
+            }
+
             let key = free_name(&wire, &['.'], |count| place.suffix().repeat(count), &taken);
             let mut schema = parameter["schema"].clone();
 

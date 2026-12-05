@@ -45,8 +45,9 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::Value;
 
 use crate::__private::openapi::Api;
+
 #[cfg(feature = "server")]
-use crate::__private::openapi::{Group, Route};
+mod routes;
 
 /// The OpenAPI 3.1 document of a contract, from `Api::openapi()`.
 ///
@@ -107,31 +108,6 @@ impl Document {
             value,
             api: Source(api),
         }
-    }
-
-    /// The document as JSON, which `tools` reads.
-    #[cfg(feature = "server")]
-    pub(crate) fn value(&self) -> &Value {
-        &self.value
-    }
-
-    /// The api the document describes, whose prefix and fixed headers `tools` writes.
-    #[cfg(feature = "server")]
-    pub(crate) fn api(&self) -> &'static Api {
-        self.api.0
-    }
-
-    /// The route of `operation_id`, `notes_get`, with its group: what `tools` writes its request from.
-    #[cfg(feature = "server")]
-    pub(crate) fn route(&self, operation_id: &str) -> Option<(&'static Group, &'static Route)> {
-        self.api.0.groups.iter().find_map(|&group| {
-            let route = group
-                .routes
-                .iter()
-                .find(|route| route.info.id == operation_id)?;
-
-            Some((group, route))
-        })
     }
 
     /// The document in JSON, on one line.

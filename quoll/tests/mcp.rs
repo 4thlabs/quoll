@@ -612,6 +612,39 @@ async fn the_metadata_document_names_the_issuer_and_the_scopes() {
 }
 
 #[tokio::test]
+async fn the_metadata_of_a_path_is_at_the_well_known_uri_built_from_it() {
+    // RFC 9728, section 3.1: the well-known path goes between the host and the resource's path, as it is written; the
+    // slash of a resource with no path is removed.
+    for (path, metadata) in [
+        ("/mcp/", "/.well-known/oauth-protected-resource/mcp/"),
+        ("/", "/.well-known/oauth-protected-resource"),
+    ] {
+        let api = router().merge(tools().all().mcp(path).expect("the endpoint is served"));
+        let url = quoll::test::spawn(api).await;
+
+        let response = reqwest::get(format!("{url}{metadata}")).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["resource"],
+            format!("{url}{path}")
+        );
+
+        let response = post_at(
+            &format!("{url}{path}"),
+            &tools_call("schemes_me", json!({})),
+            &[],
+        )
+        .await;
+
+        assert_eq!(
+            response.headers()[WWW_AUTHENTICATE],
+            format!(r#"Bearer resource_metadata="{url}{metadata}", scope="books.read""#).as_str()
+        );
+    }
+}
+
+#[tokio::test]
 async fn no_openid_route_exposed_serves_no_metadata_and_no_401() {
     let url = serve(tools().only(["Books"]).unwrap()).await;
 
