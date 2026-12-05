@@ -26,7 +26,7 @@ use crate::__private::framing::{EventStream, Framing, JsonLineStream, Piece, Too
 use crate::__private::server::Logged;
 use crate::__private::text::write::to_text;
 use crate::__private::write::{Parts, Writer};
-use crate::server::timeout::{Deadline, Timeout, past_deadline};
+use crate::server::timeout::{Deadline, Timeout, deadline_answer, past_deadline};
 use crate::server::{RequestId, trace};
 
 /// The caller of a tool: what its request holds, of which a call passes on what the route reads.
@@ -167,22 +167,35 @@ pub(super) async fn run(
     // HTTP, from the request's start: an MCP call answers its head at once, so that the layer never bounds what the
     // route does. A stream's window bounds its whole call instead.
     let deadline = request.extensions().get::<Timeout>().copied();
+    // A stream's window over MCP is bounded by itself alone; every other call by the caller's deadline too.
+    let bounding = deadline
+        .and_then(|timeout| timeout.deadline)
+        .filter(|_| tool.stream.is_none() || delivery == Delivery::Answer);
+    let now = Instant::now();
+
+    // A deadline already past is its 503 at once, and the request is not sent: a write would be saved, then answered
+    // as failed, and the model's retry would write it twice.
+    if let Some(deadline) = bounding
+        && deadline.until <= now
+    {
+        tracing::debug!(
+            duration = ?deadline.duration,
+            "the deadline of the caller's request has passed: the tool call is not sent"
+        );
+
+        return read(deadline_answer(deadline.duration), None).await;
+    }
 
     let (Some(stream), Some((most, wait))) = (tool.stream, window) else {
         return read_answer(send(router, request), deadline).await;
     };
 
     // The window starts with the call. A call made in a handler ends by its deadline too, with what it read by then,
-    // as a window does: the handler's answer would be the deadline's 503. A deadline already past is that 503 at once,
-    // as for a call that is no stream.
-    let now = Instant::now();
+    // as a window does: the handler's answer would be the deadline's 503.
     let until = now + wait;
-    let until = match (delivery, deadline.and_then(|timeout| timeout.deadline)) {
-        (Delivery::Answer, Some(deadline)) if deadline.until <= now => {
-            return read(past_deadline(deadline.duration), None).await;
-        }
-        (Delivery::Answer, Some(deadline)) => until.min(deadline.until),
-        _ => until,
+    let until = match bounding {
+        Some(deadline) => until.min(deadline.until),
+        None => until,
     };
 
     read_window(send(router, request), stream, most, until, progress).await
