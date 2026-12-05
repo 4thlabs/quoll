@@ -405,8 +405,9 @@ struct Gate {
     sign_in: Option<SignIn>,
 }
 
-/// Refuses a request of an `Origin` the app does not allow, then a `tools/call` of a protected tool sent with none of
-/// its route's credentials, with the 401 that starts a client's sign-in; passes any other to rmcp.
+/// Refuses a request of an `Origin` the app does not allow; reads the body of a `POST` whole, up to the request's
+/// `body_limit` and 4 MiB, before rmcp reads it; then refuses a `tools/call` of a protected tool sent with none of its
+/// route's credentials, with the 401 that starts a client's sign-in; passes any other to rmcp.
 async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> Response {
     if let (Some(origins), Some(origin)) = (&gate.origins, request.headers().get(ORIGIN))
         && !origins.allows(origin)
@@ -420,14 +421,11 @@ async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> R
         .into_response();
     }
 
-    let Some(sign_in) = &gate.sign_in else {
-        return next.run(request).await;
-    };
-
-    if gate.protected.is_empty() || request.method() != Method::POST {
+    if request.method() != Method::POST {
         return next.run(request).await;
     }
 
+    // One bound for every message, whatever the gate does: rmcp reads the bytes given here.
     let (parts, body) = request.into_parts();
     let limit = parts.extensions.get::<BodyLimit>().copied();
     let body = match whole_body(body, limit).await {
@@ -435,7 +433,10 @@ async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> R
         Err(refused) => return refused.into_response(),
     };
 
-    if let Some(tool) = gate.uncredited_call(&parts, &body) {
+    if let Some(sign_in) = &gate.sign_in
+        && !gate.protected.is_empty()
+        && let Some(tool) = gate.uncredited_call(&parts, &body)
+    {
         let challenge = sign_in.challenge(tool, &parts);
 
         return crate::Error::unauthorized(format!(
