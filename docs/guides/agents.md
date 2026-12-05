@@ -231,10 +231,10 @@ that its last item fills before the end comes says `false`. A stream that fails 
 is an error. An `event: problem` whose data is not a JSON object is an item, as the client reads it, and the stream
 goes on.
 
-The window bounds the items alone, and starts with the call. The route's own answer comes first: a 401 or a 403 is
-the call's answer, whatever the window's seconds, and a head that comes late leaves a short window. The head is
-bounded by the deadline of `server::timeout` over MCP. Through `call()`, which has no deadline, a stream route whose
-handler never answers holds the call, whatever `max_seconds` says: bound the call where you await it.
+The window bounds the whole call, over MCP and through `call()` alike, and starts with the call. The route's head
+is in it: a 401 or a 403 that comes in time is the call's answer, and a route that has not answered by the window's
+end gives `{ "items": [], "ended": false }`. Each progress notification is sent within the window too: a client that
+reads them slowly gets fewer items.
 
 The app sets the ceiling of both, which the schema gives as their `maximum`. A larger argument is cut to it:
 
@@ -313,7 +313,7 @@ transport at `path`:
   MCP request's, or the authority of its URI over HTTP/2, which sends no `Host`. The layers of the server run once, on
   the MCP request.
 - **The deadline holds**: a call that is not a stream is bounded by the server's `server::timeout`, and its 503 is an
-  error of the tool. The head of a stream is bounded by it too, and its items by the window.
+  error of the tool. A stream tool's call is bounded by its window instead, its head included.
 - **Paths**: the paths axum matched for the MCP request are left out, so that a layer of the api sees the route's
   own, `/api/notes/{id}`.
 - **Instructions**: `initialize` gives the api's doc, the document's `info.description`, as the endpoint's

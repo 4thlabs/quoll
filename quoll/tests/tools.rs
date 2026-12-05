@@ -74,7 +74,7 @@ fn all_exposes_every_route_but_the_routes_of_bytes() {
     assert!(names.contains(&"feeds_feed".to_owned()));
     assert!(!names.contains(&"covers_upload".to_owned()));
     assert!(!names.contains(&"covers_cover".to_owned()));
-    assert_eq!(names.len(), 28);
+    assert_eq!(names.len(), 29);
 }
 
 #[test]
@@ -597,43 +597,26 @@ async fn a_json_body_of_null_is_the_routes_to_take() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_streams_window_starts_with_the_call() {
-    let tools = tools().all();
-    let started = tokio::time::Instant::now();
-
-    // A head that takes 50 ms, and a window of 30 ms: the call ends once the head is read, not 30 ms after it.
-    let output = tools
-        .call(
-            "feeds_private",
-            json!({ "max_seconds": 0.03 }),
-            &bearer("late"),
-        )
-        .await;
-
-    assert_eq!(output.status(), Some(StatusCode::OK));
-    assert_eq!(json_of(&output)["ended"], false);
-    assert!(
-        started.elapsed() < Duration::from_millis(80),
-        "{:?}",
-        started.elapsed()
-    );
-}
-
-#[tokio::test]
-async fn a_streams_head_is_its_answer_whatever_the_window() {
+async fn a_streams_window_bounds_its_head() {
     let tools = tools().all();
 
-    // A head that comes after the window's seconds: the route's 401, not an empty window.
-    let output = tools
-        .call(
-            "feeds_private",
-            json!({ "max_seconds": 0 }),
-            &bearer("slow"),
-        )
-        .await;
+    // A head that takes 50 ms, a head refused after 50 ms, and a head that never comes, each with a window of 30 ms:
+    // the call ends with the window, an empty one.
+    for (name, caller) in [
+        ("feeds_private", bearer("late")),
+        ("feeds_private", bearer("slow")),
+        ("feeds_stuck", HeaderMap::new()),
+    ] {
+        let started = tokio::time::Instant::now();
+        let call = tools.call(name, json!({ "max_seconds": 0.03 }), &caller);
+        let output = tokio::time::timeout(Duration::from_secs(1), call)
+            .await
+            .unwrap_or_else(|_| panic!("{name} holds the call past its window"));
 
-    assert!(output.is_error());
-    assert_eq!(output.status(), Some(StatusCode::UNAUTHORIZED));
+        assert_eq!(output.status(), Some(StatusCode::OK), "{name}");
+        assert_eq!(json_of(&output), json!({ "items": [], "ended": false }));
+        assert_eq!(started.elapsed(), Duration::from_millis(30), "{name}");
+    }
 }
 
 #[tokio::test]

@@ -787,6 +787,32 @@ async fn a_stream_tool_sends_a_progress_notification_per_item() {
 }
 
 #[tokio::test]
+async fn a_stream_whose_head_never_comes_gives_its_window_not_the_deadline() {
+    // The endpoint's deadline is 300 ms, and the window 50 ms: the window bounds the whole call, its head included.
+    let url = serve(tools().all()).await;
+    let started = std::time::Instant::now();
+    let call = async {
+        let body = tools_call("feeds_stuck", json!({ "max_seconds": 0.05 }));
+
+        answer(post(&url, &body, &[]).await).await
+    };
+    let result = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .expect("the call ends");
+
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    assert_eq!(
+        result["result"]["content"][0]["text"],
+        r#"{"ended":false,"items":[]}"#
+    );
+}
+
+#[tokio::test]
 async fn no_origin_is_checked_by_default() {
     let url = serve(tools().all()).await;
 
