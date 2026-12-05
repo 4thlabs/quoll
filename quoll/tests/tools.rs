@@ -645,6 +645,57 @@ async fn a_server_error_of_the_route_is_logged() {
 }
 
 #[tokio::test]
+async fn a_call_in_a_handler_is_its_own_operation_in_the_log() {
+    let (log, _capture) = support::log::capture(false);
+    let tools = tools().all();
+    // An app's own route, which calls a tool for its user.
+    let chat = axum::Router::new()
+        .route(
+            "/chat",
+            axum::routing::post(move |caller: Parts| async move {
+                tools
+                    .call("schemes_upstream", json!({}), &caller)
+                    .await
+                    .text()
+                    .to_owned()
+            }),
+        )
+        .layer(quoll::server::trace());
+    let url = quoll::test::spawn(chat).await;
+
+    let answer = reqwest::Client::new()
+        .post(format!("{url}/chat"))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(answer.status(), StatusCode::OK);
+
+    let text = log.text();
+    let answered = text
+        .lines()
+        .find(|line| line.contains("answered status=200"))
+        .unwrap_or_else(|| panic!("the chat's answer is logged: {text}"));
+
+    assert!(answered.contains("path=\"/chat\""), "{answered}");
+    assert!(!answered.contains("schemes_upstream"), "{answered}");
+}
+
+#[tokio::test]
+async fn arguments_that_serde_cannot_write_say_why() {
+    // A map whose keys are no strings, which JSON cannot write.
+    let arguments = std::collections::HashMap::from([((1, 2), 3)]);
+
+    let output = tools().all().call("books_get", arguments, &nobody()).await;
+
+    assert_eq!(output.status(), None);
+    assert_eq!(
+        output.text(),
+        "the arguments of the tool `books_get` cannot be written as JSON: key must be a string"
+    );
+}
+
+#[tokio::test]
 async fn an_unexposed_tool_answers_as_an_unknown_one() {
     let tools = tools().only(["Books"]).unwrap();
 
@@ -1021,6 +1072,53 @@ mod refused_arguments {
             output.text(),
             "the argument `sort_by_`: the value `price,date` of the query key `sort[by]` of `items_sorted` holds the \
              separator `,`: the server would read it as two values"
+        );
+    }
+}
+
+mod names_and_ids {
+    use quoll::tools::Tools;
+    use quoll::{Response, Result};
+
+    quoll::api! {
+        pub api Desk = "/desk";
+
+        pub group Notes {
+            // Its id, `notes_créer`, is written `notes_cr_er`: the next route's id, whose tool is `notes_cr_er_2`.
+            GET "/a" => créer() -> String;
+            GET "/b" => cr_er() -> String;
+        }
+    }
+
+    #[derive(Clone)]
+    struct App;
+
+    impl NotesServer for App {
+        async fn créer(&self) -> Result<Response<String>> {
+            Ok(Response::new("créer".into()))
+        }
+
+        async fn cr_er(&self) -> Result<Response<String>> {
+            Ok(Response::new("cr_er".into()))
+        }
+    }
+
+    fn tools() -> Tools {
+        Tools::new(Desk::openapi(), Desk::router(DeskServices { notes: App }))
+    }
+
+    #[test]
+    fn a_name_names_one_tool_a_tools_name_first() {
+        let only = |names: &[&str]| super::names(&tools().only(names).unwrap());
+
+        assert_eq!(only(&["notes_cr_er"]), ["notes_cr_er"]);
+        assert_eq!(only(&["notes_cr_er_2"]), ["notes_cr_er_2"]);
+        // An operation id names its tool when no tool has it as its name.
+        assert_eq!(only(&["notes_créer"]), ["notes_cr_er"]);
+        assert_eq!(only(&["Notes"]), ["notes_cr_er", "notes_cr_er_2"]);
+        assert_eq!(
+            super::names(&tools().all().without(["notes_cr_er"]).unwrap()),
+            ["notes_cr_er_2"]
         );
     }
 }

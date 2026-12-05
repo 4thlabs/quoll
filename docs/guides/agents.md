@@ -101,6 +101,8 @@ async fn main() -> anyhow::Result<()> {
 - `.without(names)` hides them.
 - `.read_only()` keeps the `GET` and `HEAD` routes.
 
+A name names one thing, the first that has it: a tool's name, then an operation id, then a group.
+
 `.only` and `.without` return a `Result`. A name that matches nothing is an error that names it, with the closest
 name:
 
@@ -188,7 +190,7 @@ The `Output` holds the answer:
 - `text()` is the answer's body, the route's JSON or its problem;
 - `is_error()` is whether the call failed, an error status included;
 - `status()` is the route's status, or `None` when the model erred and no route was called: an unknown tool,
-  arguments that are not an object, a window that is not a number, a text body that is `null`, a list or an object,
+  arguments that serde cannot write as JSON or that are not an object, a window that is not a number, a text body that is `null`, a list or an object,
   or what the client refuses to write. Give the text back to the model either way: it says what to fix.
 
 A tool that is not exposed answers word for word like one that does not exist, `Unknown tool: notes_remove`.
@@ -201,7 +203,8 @@ it. The route reads it as it would read the user's own request, by the rule of t
   not take, and a route with no `#[auth]` none at all;
 - `Host`, or the URI's authority when there is none, as over HTTP/2, `Origin` and `Sec-Fetch-Site`, so that a cookie
   route's origin check holds;
-- the extensions of the request, but the paths axum matched for it and the path it is nested under.
+- the extensions of the request, but the paths axum matched for it, the path it is nested under and the span of
+  `server::trace`, in which the caller's route names its operation.
 
 No other header is passed on. A header argument of the route wins over the caller's header of its name, except
 `Origin` and `Sec-Fetch-Site` on a cookie route: its origin check reads the caller's.

@@ -260,6 +260,7 @@ impl Catalog {
                 let Some((group, route)) = document.route(id) else {
                     continue;
                 };
+
                 if let Some(reason) = never_a_tool(route) {
                     bytes.push(BytesRoute {
                         id: route.info.id,
@@ -295,8 +296,9 @@ impl Catalog {
         Self { tools, bytes, info }
     }
 
-    /// The indices of the tools `names` names, each a tool's name, an operation id or a group: a route of bytes named
-    /// by its id is an error when `for_only` is set, as it is never a tool.
+    /// The indices of the tools `names` names. Each name names one kind, the first that has it: a tool's name, then an
+    /// operation id, then a group, the routes of bytes' included, then a route of bytes's id, an error when `for_only`
+    /// is set, as it is never a tool.
     pub(super) fn find(
         &self,
         names: impl IntoIterator<Item = impl AsRef<str>>,
@@ -308,34 +310,30 @@ impl Catalog {
 
         for name in names {
             let name = name.as_ref();
-            let mut named = false;
+            let tools = |matches: &dyn Fn(&Tool) -> bool| -> Vec<usize> {
+                self.tools
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tool)| matches(tool))
+                    .map(|(index, _)| index)
+                    .collect()
+            };
+            let by_name = tools(&|tool| tool.name == name);
+            let by_id = tools(&|tool| tool.route.info.id == name);
+            let by_group = tools(&|tool| tool.group == name);
+            let named = [by_name, by_id, by_group]
+                .into_iter()
+                .find(|indices| !indices.is_empty());
+            let group_of_bytes = self.bytes.iter().any(|route| route.group == name);
+            let bytes = self.bytes.iter().find(|route| route.id == name);
 
-            for (index, tool) in self.tools.iter().enumerate() {
-                if tool.name == name || tool.route.info.id == name || tool.group == name {
-                    named = true;
-                    found.insert(index);
-                }
-            }
-
-            // A name of a tool is the tool's, though a route of bytes has it as its id.
-            if named {
-                continue;
-            }
-
-            for route in &self.bytes {
-                if route.id == name {
-                    named = true;
-
-                    if for_only {
-                        binary.push((name.to_owned(), route.reason));
-                    }
-                } else if route.group == name {
-                    named = true;
-                }
-            }
-
-            if !named {
-                unknown.push(name.to_owned());
+            match (named, bytes) {
+                (Some(indices), _) => found.extend(indices),
+                // A group whose routes are all of bytes: it names nothing to expose.
+                (None, _) if group_of_bytes => {}
+                (None, Some(route)) if for_only => binary.push((name.to_owned(), route.reason)),
+                (None, Some(_)) => {}
+                (None, None) => unknown.push(name.to_owned()),
             }
         }
 
