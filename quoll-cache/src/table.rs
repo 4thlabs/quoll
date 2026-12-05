@@ -207,6 +207,9 @@ pub(crate) enum Step<V> {
         id: u64,
         ends: Ends<V>,
         own: Option<Own<V>>,
+        /// What the load waits on beside its end, until its first wake: the expiry of a followed failing key's value,
+        /// or nothing.
+        until: Option<Instant>,
     },
     /// Sleeps until then, or until it is woken.
     Sleep(Instant),
@@ -893,7 +896,12 @@ impl<K, V> Table<K, V> {
                 self.loads += 1;
             }
 
-            return Step::Load { id, ends, own };
+            return Step::Load {
+                id,
+                ends,
+                own,
+                until,
+            };
         }
 
         match entry.until(now) {
