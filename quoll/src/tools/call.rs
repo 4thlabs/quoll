@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
+use axum::extract::{MatchedPath, NestedPath, OriginalUri};
 use axum::response::Response;
 use futures_util::StreamExt;
 use http::header::{CONTENT_TYPE, HOST};
@@ -20,13 +21,13 @@ use super::Limits;
 use super::catalog::{Body as BodyKind, ORIGIN_HEADERS, Place, Places, Stream, Tool};
 use super::json::{Fields, Json};
 use super::output::Output;
-use crate::__private::auth::query_pairs;
+use crate::__private::auth::{self, query_pairs};
 use crate::__private::framing::{EventStream, Framing, JsonLineStream, Piece, TooLong};
 use crate::__private::server::Logged;
 use crate::__private::text::write::to_text;
 use crate::__private::write::{Parts, Writer};
 use crate::server::RequestId;
-use crate::server::timeout::{Timeout, past_deadline};
+use crate::server::timeout::{Deadline, Timeout, past_deadline};
 
 /// The caller of a tool: what its request holds, of which a call passes on what the route reads.
 #[derive(Debug)]
@@ -42,26 +43,27 @@ pub(super) struct Caller {
 }
 
 impl Caller {
-    /// The caller of a request of `headers`, `query`, `extensions` and `host`.
-    pub(super) fn new(
-        headers: HeaderMap,
-        query: String,
-        extensions: Extensions,
-        host: Option<HeaderValue>,
-    ) -> Self {
+    /// The caller whose request's head is `request`: its headers, its query, its host, the authority of its URI when
+    /// it has no `Host`, as over HTTP/2, and its extensions, but the paths axum matched for it and the path it is
+    /// nested under, which would be joined to the route's. The one rule of [`Tools::call`](super::Tools::call), of the
+    /// MCP endpoint and of its gate.
+    pub(super) fn of(request: &http::request::Parts) -> Self {
+        let mut extensions = request.extensions.clone();
+        let host =
+            auth::authority(request).and_then(|host| HeaderValue::from_str(host.as_str()).ok());
+
+        // What axum wrote of the request's own path: the route's request has its own, and is not nested. The nest's
+        // path parameters stay, as axum does not name their type, but a route reads its own by name.
+        extensions.remove::<MatchedPath>();
+        extensions.remove::<OriginalUri>();
+        extensions.remove::<NestedPath>();
+
         Self {
-            headers,
-            query,
+            headers: request.headers.clone(),
+            query: request.uri.query().unwrap_or_default().to_owned(),
             extensions,
             host,
         }
-    }
-
-    /// The caller whose headers are `headers`: a call of [`Tools::call`](super::Tools::call).
-    pub(super) fn of_headers(headers: &HeaderMap) -> Self {
-        let host = headers.get(HOST).cloned();
-
-        Self::new(headers.clone(), String::new(), Extensions::new(), host)
     }
 }
 
@@ -350,12 +352,9 @@ fn request(
 fn written(tool: &Tool, arguments: &Map<String, Value>) -> crate::Result<Parts> {
     let info = tool.route.info;
     let argument = |place: Place, wire: &str| {
-        let argument = tool
-            .arguments
+        tool.arguments
             .iter()
-            .find(|argument| argument.place == place && argument.wire == wire)?;
-
-        arguments.get(&argument.key)
+            .find(|argument| argument.place == place && argument.wire == wire)
     };
     let all = |matches: fn(Place) -> bool| {
         tool.arguments
@@ -378,7 +377,14 @@ fn written(tool: &Tool, arguments: &Map<String, Value>) -> crate::Result<Parts> 
         let name = &rest[open + 2..close];
 
         writer.path(&rest[..open]);
-        writer.segment(name, &Json(argument(Place::Path, name)))?;
+
+        match argument(Place::Path, name) {
+            Some(argument) => writer
+                .segment(name, &Json(arguments.get(&argument.key)))
+                .map_err(|error| of_argument(&argument.key, &error))?,
+            None => writer.segment(name, &Json(None))?,
+        }
+
         rest = &rest[close + 1..];
     }
 
@@ -400,7 +406,9 @@ fn written(tool: &Tool, arguments: &Map<String, Value>) -> crate::Result<Parts> 
             Some(one) => vec![Json(Some(one))],
         };
 
-        writer.join(&joined.wire, join, &values)?;
+        writer
+            .join(&joined.wire, join, &values)
+            .map_err(|error| of_argument(&joined.key, &error))?;
     }
 
     let fields = all(|place| place == Place::Field);
@@ -417,12 +425,19 @@ fn written(tool: &Tool, arguments: &Map<String, Value>) -> crate::Result<Parts> 
         writer.query(&Json(arguments.get(&whole.key)))?;
     }
 
-    for (wire, value) in all(|place| place == Place::Header) {
+    for header in tool
+        .arguments
+        .iter()
+        .filter(|argument| argument.place == Place::Header)
+    {
+        let wire = &header.wire;
         let name = HeaderName::from_bytes(wire.as_bytes()).map_err(|_| {
             crate::Error::misuse(format!("the header `{wire}` has no name HTTP takes"), None)
         })?;
 
-        writer.header(name, &value)?;
+        writer
+            .header(name, &Json(arguments.get(&header.key)))
+            .map_err(|error| of_argument(&header.key, &error))?;
     }
 
     match (tool.body, arguments.get("body")) {
@@ -451,6 +466,12 @@ fn written(tool: &Tool, arguments: &Map<String, Value>) -> crate::Result<Parts> 
 }
 
 /// The text of `error`, what the writer refused, which tells the model what to write instead.
+/// The error of a value of the argument `key` that the writer refuses, `error`: it names the argument the model wrote,
+/// whose key is not always the parameter's name, as `filter_name_` is `filter[name]`'s.
+fn of_argument(key: &str, error: &crate::Error) -> crate::Error {
+    crate::Error::misuse(format!("the argument `{key}`: {}", mistake(error)), None)
+}
+
 fn mistake(error: &crate::Error) -> String {
     match std::error::Error::source(error) {
         Some(source) => format!("{error}: {source}"),
@@ -474,11 +495,7 @@ async fn send(mut router: Router, request: Request<Body>) -> Response {
 /// request when it has one, past which the call answers the deadline's 503. The body is read through a source that
 /// stops at the deadline, so that a body always ready cannot hold the call.
 async fn read_answer(head: impl Future<Output = Response>, deadline: Option<Timeout>) -> Output {
-    let Some(Timeout {
-        duration,
-        until: Some(until),
-    }) = deadline
-    else {
+    let Some(Deadline { until, duration }) = deadline.and_then(|timeout| timeout.deadline) else {
         return read(head.await, None).await;
     };
 
@@ -778,7 +795,10 @@ mod tests {
                 let duration = Duration::from_millis(100);
                 let deadline = Timeout {
                     duration,
-                    until: Some(Instant::now() + duration),
+                    deadline: Some(Deadline {
+                        until: Instant::now() + duration,
+                        duration,
+                    }),
                 };
                 let head = async { Response::new(always(b"x")) };
                 let output = read_answer(head, Some(deadline)).await;

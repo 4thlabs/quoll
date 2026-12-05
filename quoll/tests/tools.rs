@@ -11,7 +11,8 @@ mod support {
 use std::time::Duration;
 
 use http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::request::Parts;
+use http::{HeaderValue, StatusCode};
 use quoll::tools::{ErrorKind, Format, Output, Tools};
 use serde_json::{Value, json};
 
@@ -49,11 +50,19 @@ fn definition(tools: &Tools, name: &str) -> Value {
         .clone()
 }
 
-fn bearer(token: &str) -> HeaderMap {
-    let mut headers = HeaderMap::new();
+/// The head of a request that sends the bearer `token`.
+fn bearer(token: &str) -> Parts {
+    let (mut caller, ()) = http::Request::new(()).into_parts();
 
-    headers.insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
-    headers
+    caller
+        .headers
+        .insert(AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+    caller
+}
+
+/// The head of an empty request: a caller with no credential.
+fn nobody() -> Parts {
+    http::Request::new(()).into_parts().0
 }
 
 /// The JSON of `output`'s text.
@@ -316,9 +325,7 @@ async fn a_call_is_the_routes_request_with_the_callers_credential() {
     assert_eq!(output.status(), Some(StatusCode::OK));
     assert_eq!(json_of(&output), json!({ "id": 3, "title": "book 3" }));
 
-    let output = tools
-        .call("books_get", json!({ "id": 3 }), &HeaderMap::new())
-        .await;
+    let output = tools.call("books_get", json!({ "id": 3 }), &nobody()).await;
 
     assert!(output.is_error());
     assert_eq!(output.status(), Some(StatusCode::UNAUTHORIZED));
@@ -374,7 +381,7 @@ async fn a_body_a_created_and_a_no_content_answer() {
 #[tokio::test]
 async fn path_query_header_and_suffixed_arguments_reach_their_places() {
     let tools = tools().all();
-    let none = HeaderMap::new();
+    let (none, ()) = http::Request::new(()).into_parts();
 
     let shelf = tools
         .call(
@@ -436,7 +443,7 @@ async fn a_key_of_brackets_is_an_argument_of_the_tool_schemas_grammar() {
         .call(
             "arguments_articles",
             json!({ "filter_name_": "dune", "page_size_": 5 }),
-            &HeaderMap::new(),
+            &nobody(),
         )
         .await;
 
@@ -452,21 +459,21 @@ async fn a_joined_value_that_holds_its_separator_is_a_mistake_of_the_model() {
         .call(
             "arguments_tagged",
             json!({ "tags": ["a", "b,c"], "ids": [1] }),
-            &HeaderMap::new(),
+            &nobody(),
         )
         .await;
 
     assert_eq!(output.status(), None);
     assert_eq!(
         output.text(),
-        "the value `b,c` of the query key `tags` of `arguments_tagged` holds the separator `,`: the server would read it as two values"
+        "the argument `tags`: the value `b,c` of the query key `tags` of `arguments_tagged` holds the separator `,`: the server would read it as two values"
     );
 }
 
 #[tokio::test]
 async fn a_form_body_is_written_as_a_form() {
     let tools = tools().all();
-    let none = HeaderMap::new();
+    let (none, ()) = http::Request::new(()).into_parts();
 
     let output = tools
         .call(
@@ -520,11 +527,11 @@ async fn a_mistake_of_the_model_reaches_no_route() {
     for (arguments, refusal) in [
         (
             json!({}),
-            "the path parameter `id` of `books_get` is `None`, which no segment of a path stands for",
+            "the argument `id`: the path parameter `id` of `books_get` is `None`, which no segment of a path stands for",
         ),
         (
             json!({ "id": ".." }),
-            "the path parameter `id` of `books_get` is `..`, which is not a segment of a path: it would call another route",
+            "the argument `id`: the path parameter `id` of `books_get` is `..`, which is not a segment of a path: it would call another route",
         ),
     ] {
         let output = tools.call("books_get", arguments, &caller).await;
@@ -539,8 +546,10 @@ async fn a_route_gets_the_credentials_of_its_own_schemes_alone() {
     let tools = tools().all();
     let mut caller = bearer("secret");
 
-    caller.insert("x-api-key", HeaderValue::from_static("secret"));
-    caller.insert(
+    caller
+        .headers
+        .insert("x-api-key", HeaderValue::from_static("secret"));
+    caller.headers.insert(
         COOKIE,
         HeaderValue::from_static("theme=dark; session=secret"),
     );
@@ -563,7 +572,7 @@ async fn a_route_gets_the_credentials_of_its_own_schemes_alone() {
 #[tokio::test]
 async fn a_json_body_of_null_is_the_routes_to_take() {
     let tools = tools().all();
-    let none = HeaderMap::new();
+    let (none, ()) = http::Request::new(()).into_parts();
 
     // An `Option<T>` body takes `null`, as it does over HTTP.
     let output = tools
@@ -605,7 +614,7 @@ async fn a_streams_window_bounds_its_head() {
     for (name, caller) in [
         ("feeds_private", bearer("late")),
         ("feeds_private", bearer("slow")),
-        ("feeds_stuck", HeaderMap::new()),
+        ("feeds_stuck", nobody()),
     ] {
         let started = tokio::time::Instant::now();
         let call = tools.call(name, json!({ "max_seconds": 0.03 }), &caller);
@@ -624,9 +633,7 @@ async fn a_server_error_of_the_route_is_logged() {
     let tools = tools().all();
     let (log, _capture) = support::log::capture(false);
 
-    let output = tools
-        .call("schemes_upstream", json!({}), &HeaderMap::new())
-        .await;
+    let output = tools.call("schemes_upstream", json!({}), &nobody()).await;
 
     assert_eq!(output.status(), Some(StatusCode::BAD_GATEWAY));
     assert!(
@@ -641,12 +648,8 @@ async fn a_server_error_of_the_route_is_logged() {
 async fn an_unexposed_tool_answers_as_an_unknown_one() {
     let tools = tools().only(["Books"]).unwrap();
 
-    let unexposed = tools
-        .call("schemes_key", json!({}), &HeaderMap::new())
-        .await;
-    let unknown = tools
-        .call("schemes_nope", json!({}), &HeaderMap::new())
-        .await;
+    let unexposed = tools.call("schemes_key", json!({}), &nobody()).await;
+    let unknown = tools.call("schemes_nope", json!({}), &nobody()).await;
 
     assert_eq!(unexposed.text(), "Unknown tool: schemes_key");
     assert_eq!(unknown.text(), "Unknown tool: schemes_nope");
@@ -655,7 +658,7 @@ async fn an_unexposed_tool_answers_as_an_unknown_one() {
 
     // A route of bytes, which is never a tool.
     let bytes = tools
-        .call("covers_cover", json!({ "id": 1 }), &HeaderMap::new())
+        .call("covers_cover", json!({ "id": 1 }), &nobody())
         .await;
 
     assert_eq!(bytes.text(), "Unknown tool: covers_cover");
@@ -665,17 +668,18 @@ async fn an_unexposed_tool_answers_as_an_unknown_one() {
 async fn each_schemes_credential_is_passed_on() {
     let tools = tools().all();
 
-    let mut key = HeaderMap::new();
+    let (mut key, ()) = http::Request::new(()).into_parts();
 
-    key.insert("x-api-key", HeaderValue::from_static("secret"));
+    key.headers
+        .insert("x-api-key", HeaderValue::from_static("secret"));
 
     let output = tools.call("schemes_key", json!({}), &key).await;
 
     assert_eq!(output.text(), r#""ana""#);
 
-    let mut session = HeaderMap::new();
+    let (mut session, ()) = http::Request::new(()).into_parts();
 
-    session.insert(
+    session.headers.insert(
         COOKIE,
         HeaderValue::from_static("theme=dark; session=secret"),
     );
@@ -699,10 +703,14 @@ async fn each_schemes_credential_is_passed_on() {
 #[tokio::test]
 async fn a_cookie_call_from_another_site_gets_the_routes_403() {
     let tools = tools().all();
-    let mut caller = HeaderMap::new();
+    let (mut caller, ()) = http::Request::new(()).into_parts();
 
-    caller.insert(COOKIE, HeaderValue::from_static("session=secret"));
-    caller.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+    caller
+        .headers
+        .insert(COOKIE, HeaderValue::from_static("session=secret"));
+    caller
+        .headers
+        .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
 
     let output = tools
         .call("schemes_session", json!({ "body": "hi" }), &caller)
@@ -711,11 +719,17 @@ async fn a_cookie_call_from_another_site_gets_the_routes_403() {
     assert_eq!(output.status(), Some(StatusCode::FORBIDDEN));
 
     // Without `Sec-Fetch-Site`, `Origin` is compared with `Host`, both passed on.
-    let mut caller = HeaderMap::new();
+    let (mut caller, ()) = http::Request::new(()).into_parts();
 
-    caller.insert(COOKIE, HeaderValue::from_static("session=secret"));
-    caller.insert(HOST, HeaderValue::from_static("books.example.com"));
-    caller.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
+    caller
+        .headers
+        .insert(COOKIE, HeaderValue::from_static("session=secret"));
+    caller
+        .headers
+        .insert(HOST, HeaderValue::from_static("books.example.com"));
+    caller
+        .headers
+        .insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
 
     let output = tools
         .call("schemes_session", json!({ "body": "hi" }), &caller)
@@ -723,7 +737,7 @@ async fn a_cookie_call_from_another_site_gets_the_routes_403() {
 
     assert_eq!(output.status(), Some(StatusCode::FORBIDDEN));
 
-    caller.insert(
+    caller.headers.insert(
         ORIGIN,
         HeaderValue::from_static("https://books.example.com"),
     );
@@ -738,9 +752,11 @@ async fn a_cookie_call_from_another_site_gets_the_routes_403() {
 #[tokio::test]
 async fn a_header_argument_wins_over_the_callers_header() {
     let tools = tools().all();
-    let mut caller = HeaderMap::new();
+    let (mut caller, ()) = http::Request::new(()).into_parts();
 
-    caller.insert("x-page", HeaderValue::from_static("9"));
+    caller
+        .headers
+        .insert("x-page", HeaderValue::from_static("9"));
 
     let output = tools
         .call("arguments_headers", json!({ "X-Page": 4 }), &caller)
@@ -757,7 +773,7 @@ async fn a_header_argument_wins_over_the_callers_header() {
 #[tokio::test]
 async fn a_stream_gives_the_items_of_its_window() {
     let tools = tools().all();
-    let none = HeaderMap::new();
+    let (none, ()) = http::Request::new(()).into_parts();
 
     let output = tools.call("feeds_feed", json!({ "count": 3 }), &none).await;
 
@@ -797,7 +813,7 @@ async fn a_larger_window_than_the_ceiling_is_cut_to_it() {
         .call(
             "feeds_feed",
             json!({ "count": 30, "max_items": 1000 }),
-            &HeaderMap::new(),
+            &nobody(),
         )
         .await;
 
@@ -810,7 +826,7 @@ async fn a_stream_that_does_not_end_is_read_for_its_seconds() {
     let tools = tools().all();
 
     let output = tools
-        .call("feeds_held", json!({ "max_seconds": 3 }), &HeaderMap::new())
+        .call("feeds_held", json!({ "max_seconds": 3 }), &nobody())
         .await;
 
     assert!(!output.is_error());
@@ -822,9 +838,7 @@ async fn a_stream_that_does_not_end_is_read_for_its_seconds() {
 async fn a_stream_that_fails_gives_its_items_and_its_problem() {
     let tools = tools().all();
 
-    let output = tools
-        .call("feeds_failing", json!({}), &HeaderMap::new())
-        .await;
+    let output = tools.call("feeds_failing", json!({}), &nobody()).await;
 
     assert!(output.is_error());
     assert_eq!(output.status(), Some(StatusCode::NOT_FOUND));
@@ -835,7 +849,7 @@ async fn a_stream_that_fails_gives_its_items_and_its_problem() {
     assert_eq!(json_of(&output)["ended"], true);
     assert_eq!(json_of(&output)["problem"]["detail"], "the shelf is gone");
 
-    let output = tools.call("feeds_cut", json!({}), &HeaderMap::new()).await;
+    let output = tools.call("feeds_cut", json!({}), &nobody()).await;
 
     assert!(output.is_error());
     assert_eq!(
@@ -853,7 +867,7 @@ async fn a_wrong_window_is_a_mistake_of_the_model() {
         .call(
             "feeds_feed",
             json!({ "count": 1, "max_items": "all" }),
-            &HeaderMap::new(),
+            &nobody(),
         )
         .await;
 
@@ -877,9 +891,14 @@ fn the_future_of_a_call_is_send_and_holds_nothing_it_is_given() {
 
 /// A route of bytes whose id, written in the grammar of a name, is a tool's.
 mod names_of_bytes {
+    use http::StatusCode;
     use quoll::Bytes;
     use quoll::tools::Tools;
     use quoll::{Response, Result};
+    use serde_json::json;
+
+    // `files_` and 58 characters: the 64 a tool's name keeps at most.
+    const LONG: &str = "files_a_route_whose_operation_id_takes_every_character_of_a_name";
 
     quoll::api! {
         pub api Store = "/files";
@@ -887,6 +906,10 @@ mod names_of_bytes {
         pub group Files {
             GET "/a" => créer() -> Bytes;
             GET "/b" => cr_er() -> String;
+            GET "/c" => a_route_whose_operation_id_takes_every_character_of_a_name() -> Bytes;
+            GET "/d" => a_route_whose_operation_id_takes_every_character_of_a_name_cut() -> String;
+            GET "/e" => sanit_ze() -> Bytes;
+            GET "/f" => sanitïze() -> String;
         }
     }
 
@@ -899,17 +922,105 @@ mod names_of_bytes {
         }
 
         async fn cr_er(&self) -> Result<Response<String>> {
-            Ok(Response::new("json".into()))
+            Ok(Response::new("cr_er".into()))
         }
+
+        async fn a_route_whose_operation_id_takes_every_character_of_a_name(
+            &self,
+        ) -> Result<Response<Bytes>> {
+            Ok(Response::new(Bytes::new(Vec::new())))
+        }
+
+        async fn a_route_whose_operation_id_takes_every_character_of_a_name_cut(
+            &self,
+        ) -> Result<Response<String>> {
+            Ok(Response::new("long".into()))
+        }
+
+        async fn sanit_ze(&self) -> Result<Response<Bytes>> {
+            Ok(Response::new(Bytes::new(Vec::new())))
+        }
+
+        async fn sanitïze(&self) -> Result<Response<String>> {
+            Ok(Response::new("sanitïze".into()))
+        }
+    }
+
+    fn tools() -> Tools {
+        Tools::new(
+            Store::openapi(),
+            Store::router(StoreServices { files: App }),
+        )
     }
 
     #[test]
     fn a_route_of_bytes_takes_no_tools_name() {
-        let router = Store::router(StoreServices { files: App });
-        let tools = Tools::new(Store::openapi(), router)
+        let tools = tools()
             .only(["files_cr_er"])
             .expect("the tool of `files_cr_er` is named after its id");
 
         assert_eq!(super::names(&tools), ["files_cr_er"]);
+    }
+
+    #[tokio::test]
+    async fn a_tool_named_as_a_route_of_bytes_is_the_tool() {
+        assert_eq!(LONG.len(), 64);
+
+        // The tool cut to 64 characters, and the tool written in the grammar of a name, each as a route of bytes's id.
+        for (name, answer) in [(LONG, "long"), ("files_sanit_ze", "sanitïze")] {
+            let output = tools().all().call(name, json!({}), &super::nobody()).await;
+
+            assert_eq!(output.status(), Some(StatusCode::OK), "{}", output.text());
+            assert_eq!(super::json_of(&output), json!(answer));
+
+            let tools = tools()
+                .only([name])
+                .unwrap_or_else(|error| panic!("`{name}` names its tool: {error}"));
+
+            assert_eq!(super::names(&tools), [name]);
+        }
+    }
+}
+
+mod refused_arguments {
+    use quoll::tools::Tools;
+    use quoll::{Response, Result};
+    use serde_json::json;
+
+    quoll::api! {
+        pub api Shop = "/shop";
+
+        pub group Items {
+            GET "/sorted?sort[by]={by}" => sorted(#[join(",")] by: Vec<String>) -> String;
+        }
+    }
+
+    #[derive(Clone)]
+    struct App;
+
+    impl ItemsServer for App {
+        async fn sorted(&self, by: Vec<String>) -> Result<Response<String>> {
+            Ok(Response::new(by.join(" ")))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_value_names_the_argument_the_model_wrote() {
+        let tools = Tools::new(Shop::openapi(), Shop::router(ShopServices { items: App })).all();
+
+        let output = tools
+            .call(
+                "items_sorted",
+                json!({ "sort_by_": ["name", "price,date"] }),
+                &super::nobody(),
+            )
+            .await;
+
+        assert_eq!(output.status(), None);
+        assert_eq!(
+            output.text(),
+            "the argument `sort_by_`: the value `price,date` of the query key `sort[by]` of `items_sorted` holds the \
+             separator `,`: the server would read it as two values"
+        );
     }
 }

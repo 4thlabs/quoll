@@ -19,6 +19,10 @@ rustdoc-args = ["--cfg", "docsrs"]
 # never links axum, nor a server reqwest.
 server = [
     "dep:axum",
+    # The paths axum matched for a tool's caller, which the tool's request leaves out: an app with axum's default
+    # features has them.
+    "axum/matched-path",
+    "axum/original-uri",
     "dep:futures-util",
     # The values a handler keeps, whose error goes up into a `quoll::Error` with `?`.
     "dep:quoll-cache",
@@ -52,9 +56,6 @@ client = [
 mcp = [
     "server",
     "dep:rmcp",
-    # The paths axum matched for the MCP request, which a tool's request leaves out.
-    "axum/matched-path",
-    "axum/original-uri",
     # A call that its client cancels.
     "tokio/macros",
 ]

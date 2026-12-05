@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use axum::body::Bytes;
 use axum::extract::Request;
 use http::header::AUTHORIZATION;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use http::{HeaderName, HeaderValue, StatusCode};
 use quoll::tools::Tools;
 use quoll::{Accepted, Created, Events, Form, JsonLines, Text, client, test};
 use schemars::JsonSchema;
@@ -165,14 +165,16 @@ async fn a_tool_call_sends_the_request_of_the_contracts_client() {
         .build::<Shop>(&url)
         .unwrap();
     let tools = Tools::new(Shop::openapi(), router).all();
-    let mut caller = HeaderMap::new();
+    let (mut caller, ()) = http::Request::new(()).into_parts();
 
-    caller.insert(
+    caller.headers.insert(
         HeaderName::from_static("x-api-key"),
         HeaderValue::from_static("k-1"),
     );
     // No route takes a bearer token: none gets it.
-    caller.insert(AUTHORIZATION, HeaderValue::from_static("Bearer other"));
+    caller
+        .headers
+        .insert(AUTHORIZATION, HeaderValue::from_static("Bearer other"));
 
     let items = shop.items();
     let calls: Vec<(&str, Value)> = vec![
@@ -308,7 +310,7 @@ async fn an_integral_float_is_written_as_its_integer() {
         .call(
             "items_get",
             json!({ "id": 3.0, "name": "n", "page": 2.0 }),
-            &HeaderMap::new(),
+            &nobody(),
         )
         .await;
 
@@ -327,7 +329,7 @@ async fn the_keys_of_a_flattened_map_reach_the_route() {
         .call(
             "items_loose",
             json!({ "filter": { "label": "a", "x": "1" } }),
-            &HeaderMap::new(),
+            &nobody(),
         )
         .await;
 
@@ -347,11 +349,7 @@ async fn a_number_or_a_boolean_is_the_text_of_a_text_body() {
 
     for (body, text) in [(json!(42), "42"), (json!(true), "true"), (json!(2.0), "2")] {
         let output = tools
-            .call(
-                "items_note",
-                json!({ "id": 4, "body": body }),
-                &HeaderMap::new(),
-            )
+            .call("items_note", json!({ "id": 4, "body": body }), &nobody())
             .await;
 
         assert_eq!(
@@ -366,11 +364,7 @@ async fn a_number_or_a_boolean_is_the_text_of_a_text_body() {
     // A text has no `None`, and a list or an object is no text: the model wrote what the route cannot read.
     for body in [json!(null), json!(["a"]), json!({ "a": 1 })] {
         let output = tools
-            .call(
-                "items_note",
-                json!({ "id": 4, "body": body }),
-                &HeaderMap::new(),
-            )
+            .call("items_note", json!({ "id": 4, "body": body }), &nobody())
             .await;
 
         assert_eq!(output.status(), None, "{body}");
@@ -382,7 +376,7 @@ async fn a_number_or_a_boolean_is_the_text_of_a_text_body() {
     }
 
     let output = tools
-        .call("items_note", json!({ "id": 4 }), &HeaderMap::new())
+        .call("items_note", json!({ "id": 4 }), &nobody())
         .await;
 
     assert_eq!(output.status(), None);
@@ -404,12 +398,13 @@ async fn query_keys_that_differ_by_case_keep_their_own_schemas() {
     assert_eq!(schema["required"], json!(["id"]), "{schema}");
 
     tools
-        .call(
-            "items_cased",
-            json!({ "id": 1, "ID": "a" }),
-            &HeaderMap::new(),
-        )
+        .call("items_cased", json!({ "id": 1, "ID": "a" }), &nobody())
         .await;
 
     assert_eq!(taken(&recorded, "items_cased").1, "/shop/cased?id=1&ID=a");
+}
+
+/// The head of an empty request: a caller with no credential.
+fn nobody() -> http::request::Parts {
+    http::Request::new(()).into_parts().0
 }

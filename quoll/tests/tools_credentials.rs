@@ -9,9 +9,9 @@
 
 use std::collections::BTreeMap;
 
+use http::StatusCode;
 use http::header::{COOKIE, HOST, ORIGIN};
 use http::request::Parts;
-use http::{HeaderMap, StatusCode};
 use quoll::openapi::SecurityScheme;
 use quoll::tools::{Format, Tools};
 use quoll::{Authenticate, Error, Response, Result, Scheme, ServerScheme};
@@ -190,7 +190,7 @@ async fn a_key_the_model_writes_is_no_credential() {
     let tools = tools();
 
     for (name, arguments) in written_keys() {
-        let output = tools.call(name, arguments, &HeaderMap::new()).await;
+        let output = tools.call(name, arguments, &nobody()).await;
 
         assert_eq!(
             output.status(),
@@ -203,9 +203,7 @@ async fn a_key_the_model_writes_is_no_credential() {
 
 #[tokio::test]
 async fn a_scheme_header_the_contract_fixes_is_no_credential_either() {
-    let output = tools()
-        .call("things_fixed", json!({}), &HeaderMap::new())
-        .await;
+    let output = tools().call("things_fixed", json!({}), &nobody()).await;
 
     assert_eq!(
         output.status(),
@@ -213,6 +211,20 @@ async fn a_scheme_header_the_contract_fixes_is_no_credential_either() {
         "{}",
         output.text()
     );
+}
+
+#[tokio::test]
+async fn a_scheme_header_the_contract_fixes_is_the_callers() {
+    let (mut caller, ()) = http::Request::new(()).into_parts();
+
+    caller
+        .headers
+        .insert("x-signature", "secret".parse().unwrap());
+
+    let output = tools().call("things_fixed", json!({}), &caller).await;
+
+    assert_eq!(output.status(), Some(StatusCode::OK), "{}", output.text());
+    assert_eq!(output.text(), r#""ana""#);
 }
 
 #[test]
@@ -246,9 +258,11 @@ fn a_tool_offers_no_argument_that_a_scheme_of_its_route_reads() {
 #[tokio::test]
 async fn the_callers_header_wins_over_the_models_of_its_name() {
     let tools = tools();
-    let mut caller = HeaderMap::new();
+    let (mut caller, ()) = http::Request::new(()).into_parts();
 
-    caller.insert("x-signature", "other".parse().unwrap());
+    caller
+        .headers
+        .insert("x-signature", "other".parse().unwrap());
 
     let output = tools
         .call("things_signed", json!({ "X-Signature": "secret" }), &caller)
@@ -260,13 +274,17 @@ async fn the_callers_header_wins_over_the_models_of_its_name() {
 
 /// The status of a call of the cookie route `things_site` with `arguments`, for a caller with the cookie and `headers`.
 async fn site(arguments: Value, headers: &[(&'static str, &'static str)]) -> Option<StatusCode> {
-    let mut caller = HeaderMap::new();
+    let (mut caller, ()) = http::Request::new(()).into_parts();
 
-    caller.insert(COOKIE, "session=secret".parse().unwrap());
-    caller.insert(HOST, "app.example.com".parse().unwrap());
+    caller
+        .headers
+        .insert(COOKIE, "session=secret".parse().unwrap());
+    caller
+        .headers
+        .insert(HOST, "app.example.com".parse().unwrap());
 
     for (name, value) in headers {
-        caller.insert(*name, value.parse().unwrap());
+        caller.headers.insert(*name, value.parse().unwrap());
     }
 
     tools()
@@ -314,9 +332,11 @@ async fn the_origin_check_of_a_cookie_route_reads_the_callers_headers() {
 #[tokio::test]
 async fn a_header_argument_origin_wins_on_a_route_of_no_cookie_scheme() {
     let tools = tools();
-    let mut caller = HeaderMap::new();
+    let (mut caller, ()) = http::Request::new(()).into_parts();
 
-    caller.insert(ORIGIN, "https://caller.example.com".parse().unwrap());
+    caller
+        .headers
+        .insert(ORIGIN, "https://caller.example.com".parse().unwrap());
 
     let model = tools
         .call(
@@ -332,35 +352,50 @@ async fn a_header_argument_origin_wins_on_a_route_of_no_cookie_scheme() {
 }
 
 #[tokio::test]
-async fn an_http2_caller_gives_its_host_as_a_header() {
+async fn an_http2_callers_host_is_its_uris_authority() {
     // An HTTP/2 request names its host in its URI's authority, which its headers do not hold.
-    let request = http::Request::builder()
+    let (caller, ()) = http::Request::builder()
         .version(http::Version::HTTP_2)
         .method("POST")
         .uri("https://app.example.com/chat")
         .header(COOKIE, "session=secret")
         .header(ORIGIN, "https://app.example.com")
         .body(())
-        .unwrap();
-    let tools = tools();
+        .unwrap()
+        .into_parts();
 
-    // Its headers alone: the route's origin check has no host to compare `Origin` with.
-    let output = tools
-        .call("things_site", json!({}), request.headers())
-        .await;
-
-    assert_eq!(output.status(), Some(StatusCode::FORBIDDEN));
-
-    // With its authority as `Host`, as `Tools::call` says to write.
-    let mut caller = request.headers().clone();
-
-    if let Some(authority) = request.uri().authority() {
-        caller.insert(HOST, authority.as_str().parse().unwrap());
-    }
-
-    let output = tools.call("things_site", json!({}), &caller).await;
+    let output = tools().call("things_site", json!({}), &caller).await;
 
     assert_eq!(output.status(), Some(StatusCode::OK), "{}", output.text());
+
+    // A head with neither a `Host` nor an authority, as HTTP/1.0 may send: the route refuses it, as over HTTP.
+    let (caller, ()) = http::Request::builder()
+        .version(http::Version::HTTP_10)
+        .method("POST")
+        .uri("/chat")
+        .header(COOKIE, "session=secret")
+        .header(ORIGIN, "https://app.example.com")
+        .body(())
+        .unwrap()
+        .into_parts();
+
+    let output = tools().call("things_site", json!({}), &caller).await;
+
+    assert_eq!(output.status(), Some(StatusCode::FORBIDDEN));
+}
+
+#[tokio::test]
+async fn a_query_schemes_key_comes_from_the_callers_uri() {
+    let (caller, ()) = http::Request::builder()
+        .uri("/chat?token=secret")
+        .body(())
+        .unwrap()
+        .into_parts();
+
+    let output = tools().call("things_plain", json!({}), &caller).await;
+
+    assert_eq!(output.status(), Some(StatusCode::OK), "{}", output.text());
+    assert_eq!(output.text(), r#""ana""#);
 }
 
 #[cfg(feature = "mcp")]
@@ -418,4 +453,9 @@ mod over_mcp {
             r#""bob page=2&token=other""#
         );
     }
+}
+
+/// The head of an empty request: a caller with no credential.
+fn nobody() -> http::request::Parts {
+    http::Request::new(()).into_parts().0
 }

@@ -49,7 +49,15 @@ pub(crate) struct Timeout {
     pub(crate) duration: Duration,
     /// The earliest deadline, counted from the start of each layer: a tool call, which runs inside the request, ends
     /// at it. `None` when no deadline is within the clock's reach, as for `Duration::MAX`.
-    pub(crate) until: Option<Instant>,
+    pub(crate) deadline: Option<Deadline>,
+}
+
+/// The deadline of one `server::timeout`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Deadline {
+    pub(crate) until: Instant,
+    /// The layer's duration, which the 503 of a call it ends says.
+    pub(crate) duration: Duration,
 }
 
 /// The service of [`TimeoutLayer`].
@@ -77,18 +85,22 @@ layer_and_service! {
     fn call(&mut self, mut request) {
         let duration = self.duration;
 
-        let until = Instant::now().checked_add(duration);
+        let deadline = Instant::now()
+            .checked_add(duration)
+            .map(|until| Deadline { until, duration });
 
-        // Another layer may be shorter: the shortest bounds a run.
+        // Another layer may be shorter, or end earlier: the shortest bounds a run, the earliest a call.
         let shortest = match request.extensions().get::<Timeout>() {
             Some(other) => Timeout {
                 duration: other.duration.min(duration),
-                until: match (other.until, until) {
-                    (Some(other), Some(until)) => Some(other.min(until)),
-                    (other, until) => other.or(until),
+                deadline: match (other.deadline, deadline) {
+                    (Some(other), Some(deadline)) => {
+                        Some(if other.until <= deadline.until { other } else { deadline })
+                    }
+                    (other, deadline) => other.or(deadline),
                 },
             },
-            None => Timeout { duration, until },
+            None => Timeout { duration, deadline },
         };
 
         request.extensions_mut().insert(shortest);

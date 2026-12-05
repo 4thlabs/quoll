@@ -316,6 +316,8 @@ quoll::api! {
   group or in its routes leaves out the header where the api fixes it, and does nothing elsewhere.
 - The server does not check them. The OpenAPI document describes each one as a header parameter with its value, which
   a caller need not send.
+- A header a scheme of the route reads is never fixed. The macro refuses it for quoll's schemes and the contract's.
+  For an app's own scheme, the tools bridge drops it and passes the caller's.
 
 ## Fixed fields of the body
 

@@ -20,8 +20,8 @@
 //! - **A call** is the route's HTTP request, written by the contract's own client from the arguments, as it writes
 //!   the same values: a `null` or a missing argument is a `None`, which the route answers for, and an integral number,
 //!   `3.0`, is the integer `3`. It is sent to the router with the caller's credentials of the route's own schemes,
-//!   each once: `Authorization`, a header scheme's header, the whole `Cookie`, and over MCP a query scheme's key from
-//!   the endpoint's URL; with `Host`, or the authority of an HTTP/2 request, `Origin` and `Sec-Fetch-Site`. Those
+//!   each once: `Authorization`, a header scheme's header, the whole `Cookie`, and a query scheme's key from the
+//!   caller's URL; with `Host`, or the authority of an HTTP/2 request, `Origin` and `Sec-Fetch-Site`. Those
 //!   credentials are the caller's alone: a scheme's key that the arguments write, as a flattened map can, is taken
 //!   out of the request first, and so are a cookie route's `Origin` and `Sec-Fetch-Site`, which its origin check
 //!   reads. An answer of the route is the call's [`Output`], its body as text, an error from 400
@@ -84,17 +84,18 @@
 //! assert_eq!(definitions[0]["name"], "notes_get");
 //! assert_eq!(definitions[0]["description"], "The text of a note.");
 //!
-//! // The headers of the user's own request, which hold their token.
-//! let mut caller = http::HeaderMap::new();
+//! // The head of the user's own request, which holds their token: here, one made for it.
+//! let (mut caller, ()) = http::Request::new(()).into_parts();
 //!
-//! caller.insert(http::header::AUTHORIZATION, "Bearer mF_9.B5f-4.1JqM".parse().unwrap());
+//! caller.headers.insert(http::header::AUTHORIZATION, "Bearer mF_9.B5f-4.1JqM".parse().unwrap());
 //!
 //! let output = tools.call("notes_get", serde_json::json!({ "id": 3 }), &caller).await;
 //!
 //! assert_eq!(output.text(), r#""note 3 of ana""#);
 //! assert!(!output.is_error());
 //!
-//! let output = tools.call("notes_get", serde_json::json!({ "id": 3 }), &http::HeaderMap::new()).await;
+//! let (nobody, ()) = http::Request::new(()).into_parts();
+//! let output = tools.call("notes_get", serde_json::json!({ "id": 3 }), &nobody).await;
 //!
 //! assert!(output.is_error());
 //! assert_eq!(output.status(), Some(http::StatusCode::UNAUTHORIZED));
@@ -118,7 +119,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use http::{HeaderMap, Method};
+use http::Method;
 use serde::Serialize;
 
 use self::call::{Caller, NoProgress};
@@ -197,7 +198,8 @@ impl Tools {
     /// # Errors
     ///
     /// An [`Error`] of [`ErrorKind::UnknownTool`] that names every name of `names` that is neither an operation nor a
-    /// group of the document, with the closest one, and every route of bytes it names, which is never a tool.
+    /// group of the document, with the closest one, and every route of bytes it names, which is never a tool. A name
+    /// that is a tool's names the tool, even when a route of bytes has it as its id.
     pub fn only(mut self, names: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Self, Error> {
         let found = self.catalog.find(names, true)?;
 
@@ -289,8 +291,8 @@ impl Tools {
         Definitions::new(format, self.exposed(), self.limits)
     }
 
-    /// Calls the exposed tool `name` with `arguments`, its input, for the caller whose credentials `caller` holds: the
-    /// headers of the caller's own request, or headers made for it.
+    /// Calls the exposed tool `name` with `arguments`, its input, for the caller whose request's head is `caller`:
+    /// the head of the caller's own request, as an axum handler takes it with `Parts`, or one made for it.
     ///
     /// `arguments` is an object, `{"id": 3}`, or its JSON text, as OpenAI gives a call's `arguments`. The future it
     /// gives holds none of what it is given, and is `Send`.
@@ -301,38 +303,35 @@ impl Tools {
     /// object, a window that is not a number, a text body that is `null`, a list or an object, and a value the
     /// contract's client refuses to write.
     ///
-    /// The route reads the caller's host from `Host`. An HTTP/2 request names it in its URI's authority, which its
-    /// headers do not hold: give it as `Host`, or a cookie route refuses a request that sends `Origin`, its host
-    /// unknown.
+    /// The route reads `caller` as the MCP endpoint reads its request: the credentials of its own schemes, a query
+    /// scheme's key from the URI's query included, its `Host`, or the URI's authority when it has none, as over
+    /// HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions but the paths axum matched. A call made in a
+    /// handler so gets the request's `RequestId`, and ends at the deadline of its `server::timeout`, past which it
+    /// answers its 503. A stream tool's call lasts `max_seconds` at most, its head included: a stream route whose
+    /// handler has not answered by then gives `{"items": [], "ended": false}`.
+    ///
+    /// Out of a request, as in a job or a test, the head of an empty request is the caller, with the credentials it
+    /// needs:
     ///
     /// ```
-    /// # fn caller(request: &http::request::Parts) -> http::HeaderMap {
-    /// let mut caller = request.headers.clone();
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let (mut caller, ()) = http::Request::new(()).into_parts();
     ///
-    /// if let Some(authority) = request.uri.authority()
-    ///     && !caller.contains_key(http::header::HOST)
-    ///     && let Ok(host) = authority.as_str().parse()
-    /// {
-    ///     caller.insert(http::header::HOST, host);
-    /// }
-    /// # caller
+    /// caller
+    ///     .headers
+    ///     .insert(http::header::AUTHORIZATION, "Bearer ana-token".parse()?);
+    /// # Ok(())
     /// # }
     /// ```
-    ///
-    /// `caller` gives headers alone: a query scheme's key is passed on over MCP only, from the endpoint's URL. The
-    /// route's request carries no extension of a request of the app's, so no `RequestId` and no deadline: a call
-    /// made while serving a request runs under that request's own `server::timeout`, and one made elsewhere is
-    /// bounded by what awaits it. A stream tool's call lasts `max_seconds` at most, its head included: a stream
-    /// route whose handler has not answered by then gives `{"items": [], "ended": false}`.
     pub fn call(
         &self,
         name: &str,
         arguments: impl Serialize,
-        caller: &HeaderMap,
+        caller: &http::request::Parts,
     ) -> impl Future<Output = Output> + Send + 'static {
         let tool = self.exposed_tool(name);
         let arguments = serde_json::to_value(arguments);
-        let caller = Caller::of_headers(caller);
+        let caller = Caller::of(caller);
         let router = self.router.clone();
         let limits = self.limits;
         let name = name.to_owned();
@@ -376,8 +375,7 @@ impl Tools {
         let chosen = &self.chosen;
         let read_only = matches!(tool.method, Method::GET | Method::HEAD);
 
-        tool.binary.is_none()
-            && (chosen.all || chosen.only.contains(&index))
+        (chosen.all || chosen.only.contains(&index))
             && !chosen.without.contains(&index)
             && (read_only || !chosen.read_only)
     }
