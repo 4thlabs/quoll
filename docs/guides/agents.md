@@ -312,10 +312,11 @@ transport at `path`:
   from the endpoint's URL included, and a clone of each of its extensions, the `RequestId` included. Its `Host` is the
   MCP request's, or the authority of its URI over HTTP/2, which sends no `Host`. The layers of the server run once, on
   the MCP request.
-- **The deadline holds**: a call that is not a stream is bounded by the server's `server::timeout`, and its 503 is an
-  error of the tool. A stream tool's call is bounded by its window instead, its head included.
-- **Paths**: the paths axum matched for the MCP request are left out, so that a layer of the api sees the route's
-  own, `/api/notes/{id}`.
+- **The deadline holds**: a call that is not a stream is bounded by the server's `server::timeout`, counted from the
+  MCP request's start, and its 503 is an error of the tool. A stream tool's call is bounded by its window instead,
+  its head included.
+- **Paths**: the paths axum matched for the MCP request, and the path it is nested under, are left out, so that a
+  layer of the api sees the route's own, `/api/notes/{id}`.
 - **Instructions**: `initialize` gives the api's doc, the document's `info.description`, as the endpoint's
   `instructions`, which a client gives its model. Write there what an agent should know of the api as a whole.
 - **Hints**: `GET` and `HEAD` are read only, `DELETE` destructive, and `GET`, `HEAD`, `PUT` and `DELETE` idempotent.

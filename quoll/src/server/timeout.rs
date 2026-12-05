@@ -6,6 +6,7 @@ use std::time::Duration;
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
+use tokio::time::Instant;
 use tower_service::Service;
 
 use super::skeleton::layer_and_service;
@@ -40,10 +41,16 @@ pub struct TimeoutLayer {
     duration: Duration,
 }
 
-/// The shortest duration of a request's `server::timeout`s, which the layer leaves in its extensions: the load of a
-/// cached route, which runs apart from the request, is bounded by it from its own start.
+/// The bounds of a request's `server::timeout`s, which the layer leaves in its extensions.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Timeout(pub(crate) Duration);
+pub(crate) struct Timeout {
+    /// The shortest duration: the load of a cached route, which runs apart from the request, is bounded by it from its
+    /// own start.
+    pub(crate) duration: Duration,
+    /// The earliest deadline, counted from the start of each layer: a tool call, which runs inside the request, ends
+    /// at it. `None` when no deadline is within the clock's reach, as for `Duration::MAX`.
+    pub(crate) until: Option<Instant>,
+}
 
 /// The service of [`TimeoutLayer`].
 #[derive(Debug, Clone)]
@@ -70,13 +77,21 @@ layer_and_service! {
     fn call(&mut self, mut request) {
         let duration = self.duration;
 
+        let until = Instant::now().checked_add(duration);
+
         // Another layer may be shorter: the shortest bounds a run.
         let shortest = match request.extensions().get::<Timeout>() {
-            Some(&Timeout(other)) => other.min(duration),
-            None => duration,
+            Some(other) => Timeout {
+                duration: other.duration.min(duration),
+                until: match (other.until, until) {
+                    (Some(other), Some(until)) => Some(other.min(until)),
+                    (other, until) => other.or(until),
+                },
+            },
+            None => Timeout { duration, until },
         };
 
-        request.extensions_mut().insert(Timeout(shortest));
+        request.extensions_mut().insert(shortest);
 
         let answer = self.inner.call(request);
 

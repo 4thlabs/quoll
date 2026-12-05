@@ -874,3 +874,42 @@ fn the_future_of_a_call_is_send_and_holds_nothing_it_is_given() {
     drop((name, arguments, caller, tools));
     is_send_static(call);
 }
+
+/// A route of bytes whose id, written in the grammar of a name, is a tool's.
+mod names_of_bytes {
+    use quoll::Bytes;
+    use quoll::tools::Tools;
+    use quoll::{Response, Result};
+
+    quoll::api! {
+        pub api Store = "/files";
+
+        pub group Files {
+            GET "/a" => créer() -> Bytes;
+            GET "/b" => cr_er() -> String;
+        }
+    }
+
+    #[derive(Clone)]
+    struct App;
+
+    impl FilesServer for App {
+        async fn créer(&self) -> Result<Response<Bytes>> {
+            Ok(Response::new(Bytes::new(Vec::new())))
+        }
+
+        async fn cr_er(&self) -> Result<Response<String>> {
+            Ok(Response::new("json".into()))
+        }
+    }
+
+    #[test]
+    fn a_route_of_bytes_takes_no_tools_name() {
+        let router = Store::router(StoreServices { files: App });
+        let tools = Tools::new(Store::openapi(), router)
+            .only(["files_cr_er"])
+            .expect("the tool of `files_cr_er` is named after its id");
+
+        assert_eq!(super::names(&tools), ["files_cr_er"]);
+    }
+}

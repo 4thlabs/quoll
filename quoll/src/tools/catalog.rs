@@ -250,6 +250,16 @@ impl Catalog {
                     continue;
                 };
                 let tool = Tool::read(document.api(), group, route, path, operation, &schemas);
+
+                // A route of bytes is never a tool: it keeps its id, and takes no tool's name.
+                if tool.binary.is_some() {
+                    tools.push(Arc::new(Tool {
+                        name: id.to_owned(),
+                        ..tool
+                    }));
+                    continue;
+                }
+
                 let name = free_name(
                     id,
                     &[],
