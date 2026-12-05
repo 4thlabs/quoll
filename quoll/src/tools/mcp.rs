@@ -30,13 +30,14 @@ use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Map, Value, json};
 
-use super::call::{self, Caller, Passed, Progress, passed};
+use super::call::{self, Caller, Delivery, Passed, Progress, passed};
 use super::catalog::{Catalog, Scheme, Tool};
 use super::output::unknown_tool;
 use super::{Error, ErrorKind, Limits, Tools};
 use crate::__private::auth;
 use crate::server::InvalidOrigin;
 use crate::server::Origins;
+use crate::server::body_limit::{BodyLimit, too_large};
 
 /// The most an MCP request holds, which the gate reads whole for a `tools/call`: rmcp's own bound.
 const REQUEST_LIMIT: usize = 4 * 1024 * 1024;
@@ -428,7 +429,8 @@ async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> R
     }
 
     let (parts, body) = request.into_parts();
-    let body = match whole_body(body).await {
+    let limit = parts.extensions.get::<BodyLimit>().copied();
+    let body = match whole_body(body, limit).await {
         Ok(body) => body,
         Err(refused) => return refused.into_response(),
     };
@@ -602,6 +604,7 @@ impl ServerHandler for Bridge {
             arguments,
             caller,
             shared.limits,
+            Delivery::Stream,
             &mut progress,
         );
 
@@ -634,22 +637,26 @@ impl ServerHandler for Bridge {
     }
 }
 
-/// The bytes of `body`, an MCP request's: a 413 past [`REQUEST_LIMIT`], and a 400 when it cannot be read, as when its
-/// client goes away.
-async fn whole_body(body: Body) -> Result<Vec<u8>, crate::Error> {
+/// The bytes of `body`, an MCP request's: a 413 past `limit`, the request's `body_limit`, or past [`REQUEST_LIMIT`],
+/// whichever is smaller, and a 400 when it cannot be read, as when its client goes away.
+async fn whole_body(body: Body, limit: Option<BodyLimit>) -> Result<Vec<u8>, crate::Error> {
     let mut chunks = body.into_data_stream();
     let mut read = Vec::new();
+    let most = limit.map_or(REQUEST_LIMIT, |BodyLimit(limit)| limit.min(REQUEST_LIMIT));
 
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk.map_err(|error| {
             crate::Error::bad_request(format!("the MCP request could not be read: {error}"))
         })?;
 
-        if read.len() + chunk.len() > REQUEST_LIMIT {
-            return Err(crate::Error::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "an MCP request holds 4 MiB at most",
-            ));
+        if read.len() + chunk.len() > most {
+            return Err(match limit {
+                Some(BodyLimit(limit)) if limit < REQUEST_LIMIT => too_large(Some(limit)),
+                _ => crate::Error::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "an MCP request holds 4 MiB at most",
+                ),
+            });
         }
 
         read.extend_from_slice(&chunk);
@@ -678,7 +685,9 @@ impl Progress for McpProgress {
             ProgressNotificationParam::new(token.clone(), read as f64).with_total(most as f64);
 
         // A notification is a courtesy: a client gone is told nothing, and its call ends with the window.
-        let _ = self.peer.notify_progress(notification).await;
+        if let Err(error) = self.peer.notify_progress(notification).await {
+            tracing::debug!(%error, "a progress notification was not sent");
+        }
     }
 }
 
@@ -692,9 +701,12 @@ mod tests {
     async fn a_body_is_read_up_to_its_limit() {
         let whole = vec![b'x'; REQUEST_LIMIT];
 
-        assert_eq!(whole_body(Body::from(whole.clone())).await.unwrap(), whole);
+        assert_eq!(
+            whole_body(Body::from(whole.clone()), None).await.unwrap(),
+            whole
+        );
 
-        let past = whole_body(Body::from(vec![b'x'; REQUEST_LIMIT + 1])).await;
+        let past = whole_body(Body::from(vec![b'x'; REQUEST_LIMIT + 1]), None).await;
 
         assert_eq!(
             past.unwrap_err().status(),
@@ -708,7 +720,7 @@ mod tests {
             Ok(b"{\"jsonrpc\""),
             Err(std::io::Error::other("the client went away")),
         ];
-        let failed = whole_body(Body::from_stream(futures_util::stream::iter(chunks)))
+        let failed = whole_body(Body::from_stream(futures_util::stream::iter(chunks)), None)
             .await
             .unwrap_err();
 

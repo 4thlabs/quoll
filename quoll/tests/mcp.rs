@@ -521,6 +521,36 @@ async fn a_request_past_its_limit_is_413() {
 }
 
 #[tokio::test]
+async fn the_gate_reads_no_more_than_the_servers_body_limit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let api = router().merge(tools().all().mcp("/mcp").expect("the endpoint is served"));
+    let served = server::builder()
+        .with(server::body_limit(1024))
+        .into_router(api);
+    let url = quoll::test::spawn(served).await;
+    let address = url.trim_start_matches("http://");
+    let body = tools_call("schemes_me", json!({ "padding": "x".repeat(2048) })).to_string();
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+
+    // Chunked, with no `Content-Length`, which the layer would refuse before the gate reads.
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAccept: application/json, text/event-stream\r\n\
+         Content-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+         {:x}\r\n{body}\r\n0\r\n\r\n",
+        body.len()
+    );
+
+    stream.write_all(request.as_bytes()).await.unwrap();
+
+    let mut answer = String::new();
+
+    stream.read_to_string(&mut answer).await.unwrap();
+
+    assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+}
+
+#[tokio::test]
 async fn the_route_sees_its_own_matched_path() {
     let matched = Arc::new(Mutex::new(Vec::new()));
     let probe = {

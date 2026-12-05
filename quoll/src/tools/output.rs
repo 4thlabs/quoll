@@ -27,6 +27,15 @@ impl Output {
         }
     }
 
+    /// The window of a stream, `text`, of the route's `status`, or of none when the window ended before its head.
+    pub(super) fn window(status: Option<StatusCode>, text: String) -> Self {
+        Self {
+            text,
+            is_error: false,
+            status,
+        }
+    }
+
     /// An answer that failed after its head, `text` saying what was read and why: of `status`, the route's, or the
     /// problem's that ends a stream.
     pub(super) fn failed_after(status: StatusCode, text: String) -> Self {
@@ -82,10 +91,10 @@ impl Output {
     }
 
     /// The status the route answered, which a stream that fails after its 200 replaces with its problem's; `None`
-    /// when the model erred and no route was called: an unknown tool, arguments that serde cannot write as JSON, with
-    /// serde's reason, or that are not an object, a window that
-    /// is not a number, a text body that is `null`, a list or an object, or a value the contract's client refuses to
-    /// write. That is a path argument that is missing, `null`, empty, `.` or `..`; a header argument with a line break
+    /// when no route answered: a stream's window that ended before its head, which is no error, or a mistake of the
+    /// model's. That is an unknown tool, arguments that serde cannot write as JSON, with serde's reason, or that are
+    /// not an object, a window that is not a number, a text body that is `null`, a list or an object, or a value the
+    /// contract's client refuses to write. That is a path argument that is missing, `null`, empty, `.` or `..`; a header argument with a line break
     /// or a blank at either end; a query value or a form field that nests an object; or a joined value that holds its
     /// separator.
     ///

@@ -127,13 +127,25 @@ impl Progress for NoProgress {
     async fn item(&mut self, _read: usize, _most: usize) {}
 }
 
-/// Calls `tool` on `router` with `arguments`, for `caller`.
+/// Where a call's result goes, which says whether the deadline of the caller's request ends a stream's window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Delivery {
+    /// In the answer of the caller's request, which its `server::timeout` bounds, as a handler's that calls
+    /// [`Tools::call`](super::Tools::call): a window ends by the deadline, with the items read by then.
+    Answer,
+    /// In a stream that the deadline does not bound, as the MCP endpoint's events: the window alone bounds it, as
+    /// `server::timeout` bounds no stream's body.
+    Stream,
+}
+
+/// Calls `tool` on `router` with `arguments`, for `caller`, its result going where `delivery` says.
 pub(super) async fn run(
     router: Router,
     tool: &Tool,
     arguments: Map<String, Value>,
     caller: Caller,
     limits: Limits,
+    delivery: Delivery,
     progress: &mut impl Progress,
 ) -> Output {
     let window = match tool.stream {
@@ -156,8 +168,13 @@ pub(super) async fn run(
         return read_answer(send(router, request), deadline).await;
     };
 
-    // The window starts with the call.
+    // The window starts with the call. A call made in a handler ends by its deadline too, with what it read by then,
+    // as a window does: the handler's answer would be the deadline's 503.
     let until = Instant::now() + wait;
+    let until = match (delivery, deadline.and_then(|timeout| timeout.deadline)) {
+        (Delivery::Answer, Some(deadline)) => until.min(deadline.until),
+        _ => until,
+    };
 
     read_window(send(router, request), stream, most, until, progress).await
 }
@@ -167,7 +184,7 @@ pub(super) async fn run(
 ///
 /// The window bounds the whole call: the head, the body and each notification are one future under one deadline,
 /// and the items it reads go into a `Vec` outside it, so that the deadline keeps every item read. A head that has not
-/// come by `until` gives an empty window, as a window where nothing came.
+/// come by `until` gives an empty window, as a window where nothing came, with no status: no route answered.
 async fn read_window(
     head: impl Future<Output = Response>,
     stream: Stream,
@@ -176,9 +193,12 @@ async fn read_window(
     progress: &mut impl Progress,
 ) -> Output {
     let mut items: Vec<Value> = Vec::new();
+    let mut answered = None;
     let call = async {
         let response = head.await;
         let status = response.status();
+
+        answered = Some(status);
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
@@ -190,7 +210,7 @@ async fn read_window(
         };
 
         if crate::no_content(status) {
-            return window_text(&[], true);
+            return window_text(&[], true, Some(status));
         }
 
         if !status.is_success() || !streams {
@@ -201,24 +221,21 @@ async fn read_window(
 
         match stream {
             Stream::Events => {
-                read_items(chunks, EventStream::default(), most, &mut items, progress).await
+                let framing = EventStream::default();
+
+                read_items(chunks, framing, status, most, &mut items, progress).await
             }
             Stream::JsonLines => {
-                read_items(
-                    chunks,
-                    JsonLineStream::default(),
-                    most,
-                    &mut items,
-                    progress,
-                )
-                .await
+                let framing = JsonLineStream::default();
+
+                read_items(chunks, framing, status, most, &mut items, progress).await
             }
         }
     };
 
     match tokio::time::timeout_at(until, call).await {
         Ok(output) => output,
-        Err(_) => window_text(&items, false),
+        Err(_) => window_text(&items, false, answered),
     }
 }
 
@@ -554,6 +571,7 @@ fn status_text(status: StatusCode) -> String {
 async fn read_items(
     mut chunks: impl futures_util::Stream<Item = Result<Bytes, axum::Error>> + Unpin,
     mut framing: impl Framing,
+    status: StatusCode,
     most: usize,
     items: &mut Vec<Value>,
     progress: &mut impl Progress,
@@ -581,22 +599,22 @@ async fn read_items(
                     progress.item(items.len(), most).await;
 
                     if items.len() >= most {
-                        return window_text(items, ended);
+                        return window_text(items, ended, Some(status));
                     }
                 }
                 Err(TooLong) => {
-                    return failed(items, "an item of the stream holds more than 1 MiB");
+                    return failed(items, status, "an item of the stream holds more than 1 MiB");
                 }
             }
         }
 
         if ended {
-            return window_text(items, true);
+            return window_text(items, true, Some(status));
         }
 
         match chunks.next().await {
             Some(Ok(chunk)) => framing.push(&chunk),
-            Some(Err(_)) => return failed(items, "the stream was cut"),
+            Some(Err(_)) => return failed(items, status, "the stream was cut"),
             None => {
                 framing.finish();
                 ended = true;
@@ -611,19 +629,20 @@ fn item(json: &[u8]) -> Value {
         .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(json).into_owned()))
 }
 
-/// The output of a window of `items`, which `ended` says whether the stream reached its end.
-fn window_text(items: &[Value], ended: bool) -> Output {
-    Output::answered(
-        StatusCode::OK,
+/// The output of a window of `items`, which `ended` says whether the stream reached its end, of the route's `status`,
+/// none when its head had not come.
+fn window_text(items: &[Value], ended: bool, status: Option<StatusCode>) -> Output {
+    Output::window(
+        status,
         json!({ "items": items, "ended": ended }).to_string(),
     )
 }
 
-/// The output of a stream that failed after its 200 for `error`, with the items read before.
-fn failed(items: &[Value], error: &str) -> Output {
+/// The output of a stream of `status` that failed after its head for `error`, with the items read before.
+fn failed(items: &[Value], status: StatusCode, error: &str) -> Output {
     let text = json!({ "items": items, "ended": true, "error": error });
 
-    Output::failed_after(StatusCode::OK, text.to_string())
+    Output::failed_after(status, text.to_string())
 }
 
 #[cfg(test)]
@@ -849,7 +868,8 @@ mod tests {
         );
 
         for output in [late, never] {
-            assert_eq!(output.status(), Some(StatusCode::OK));
+            // No route answered in the window: no status.
+            assert_eq!(output.status(), None);
             assert_eq!(json_of(&output), json!({ "items": [], "ended": false }));
         }
     }
