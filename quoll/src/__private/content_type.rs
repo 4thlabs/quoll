@@ -51,6 +51,18 @@ pub const ANY: &str = "*/*";
 /// What a route returning `JsonLines` asks for: JSON Lines by its own name first, and JSON last.
 pub const ANY_JSON_LINES: &str = "application/jsonl, application/x-ndjson;q=0.9, application/x-jsonlines;q=0.9, application/json;q=0.5";
 
+/// The content types of server-sent events the client reads, and the tools bridge.
+pub(crate) const EVENTS_READ: &[&str] = &[EVENT_STREAM];
+
+/// The content types of JSON Lines the client reads, and the tools bridge: its own, the two names some APIs send it
+/// with, and JSON, which others send it as, the Docker Engine API among them.
+pub(crate) const JSON_LINES_READ: &[&str] = &[
+    JSON_LINES,
+    "application/x-ndjson",
+    "application/x-jsonlines",
+    JSON,
+];
+
 /// The one `Content-Type` of `headers`, as text: none when it is missing, given more than once, or not text.
 fn single(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::CONTENT_TYPE).iter();
@@ -92,6 +104,15 @@ pub(crate) fn is(headers: &HeaderMap, expected: &str, utf8: bool) -> bool {
 
         !(utf8 && name.eq_ignore_ascii_case(b"charset") && !text.eq_ignore_ascii_case(b"utf-8"))
     })
+}
+
+/// Whether `headers` say the body is one of `expected`, as [`is`] reads each, any charset: what a stream is read as.
+#[cfg_attr(
+    not(any(feature = "server", feature = "client")),
+    expect(dead_code, reason = "only a side reads a stream")
+)]
+pub(crate) fn is_one_of(headers: &HeaderMap, expected: &[&str]) -> bool {
+    expected.iter().any(|expected| is(headers, expected, false))
 }
 
 /// Whether `headers` say the body is JSON, as axum's `Json` reads it: one content type, `application/json` or an

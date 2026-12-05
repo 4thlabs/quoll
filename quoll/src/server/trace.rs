@@ -147,7 +147,7 @@ impl<B> OnResponse<B> for Answered {
     fn on_response(self, response: &http::Response<B>, latency: Duration, _span: &Span) {
         let status = response.status();
 
-        if status.is_server_error() && response.extensions().get::<Logged>().is_none() {
+        if Logged::owed(response) {
             tracing::error!(status = status.as_u16(), ?latency, "answered");
             return;
         }

@@ -203,8 +203,8 @@ it. The route reads it as it would read the user's own request, by the rule of t
   not take, and a route with no `#[auth]` none at all;
 - `Host`, or the URI's authority when there is none, as over HTTP/2, `Origin` and `Sec-Fetch-Site`, so that a cookie
   route's origin check holds;
-- the extensions of the request, but the paths axum matched for it, the path it is nested under and the span of
-  `server::trace`, in which the caller's route names its operation.
+- the extensions of the request, but the paths and the path parameters axum matched for it, the path it is nested
+  under and the span of `server::trace`, in which the caller's route names its operation.
 
 No other header is passed on. A header argument of the route wins over the caller's header of its name, except
 `Origin` and `Sec-Fetch-Site` on a cookie route: its origin check reads the caller's.
@@ -216,10 +216,12 @@ The credentials are the caller's alone. The model can write a scheme's key in a 
 with a flattened map: the call takes it out of the request before it adds the caller's. A header that a scheme of
 the route reads is no argument of its tool.
 
-A call made in a handler so gets the handler's `RequestId`, and ends at the deadline of its `server::timeout`: past
-it, the call answers that 503 as an error of the tool. A call made out of a request is bounded by what awaits it.
-Build a fresh head for each call out of a request: a head kept after its request keeps its deadline, which has
-passed, and each later call answers a 503 at once.
+A call made in a handler so gets the handler's `RequestId`, and ends by the deadline of its `server::timeout`, as
+[The time bound of a call](#the-time-bound-of-a-call) says. A call made out of a request is bounded by what awaits
+it. Build a fresh head for each call out of a request: a head kept after its request keeps its deadline, which has
+passed, and each later call answers a 503 at once, without sending anything.
+
+The arguments are an object, its JSON text, or `null` for none, as an MCP call with no arguments.
 
 The future that `call()` returns is `Send` and `'static`: it holds nothing it was given, so it can be spawned.
 
@@ -236,15 +238,8 @@ that its last item fills before the end comes says `false`. A stream that fails 
 is an error. An `event: problem` whose data is not a JSON object is an item, as the client reads it, and the stream
 goes on.
 
-The window bounds the whole call, over MCP and through `call()` alike, and starts with the call. The route's head
-is in it:
-
-- A 401 or a 403 that comes in time is the call's answer. It is an error even when the window cuts its body, and it
-  gives what was read.
-- A route that has not answered by the window's end gives `{ "items": [], "ended": false }`, with no `status()`.
-- Through `call()`, a call made in a handler ends by the handler's deadline too, with the items read by then. Over
-  MCP, the window alone bounds it.
-- Each progress notification is sent within the window too: a client that reads them slowly gets fewer items.
+The window is the call's end, as [The time bound of a call](#the-time-bound-of-a-call) says: it starts with the
+call, and the route's head is in it.
 
 The app sets the ceiling of both, which the schema gives as their `maximum`. A larger argument is cut to it:
 
@@ -271,6 +266,34 @@ let tools = Tools::new(Api::openapi(), api)
 
 The ceiling is 100 items and 30 seconds by default. `max_items` 0 is read as 1, and a wait of more than 59 s is cut
 to 59 s.
+
+## The time bound of a call
+
+A call's end and its output's shape are each decided once, over MCP and through `call()` alike.
+
+1. **The end**, before anything is sent:
+   - a stream tool ends with its window, and in a handler by the handler's deadline too, the earlier wins;
+   - a tool that is no stream ends by the deadline of the caller's `server::timeout`, over MCP counted from the MCP
+     request's start;
+   - out of a request, a tool that is no stream has no end.
+
+   An end already past sends nothing. The call gives the end's own answer: the deadline's 503, or for
+   `max_seconds: 0` an empty window.
+2. **The shape**, from the route's head alone:
+   - a 204 is done, `{ "items": [], "ended": true }` for a stream tool;
+   - a 4xx or a 5xx is an error, with its body;
+   - a stream tool's success of its stream's type is a window. JSON Lines is read as the client reads it:
+     `application/jsonl`, `application/x-ndjson`, `application/x-jsonlines` or `application/json`;
+   - a stream tool's other answer is an error that says it is not its stream, and its body is not read;
+   - a tool that is no stream gives its answer.
+3. **The cut** only fills the shape:
+   - a window gives the items read, with `"ended": false`;
+   - an error gives its status and the body read by then;
+   - a call whose route has not answered yet gives the end's own answer: `{ "items": [], "ended": false }`, with no
+     `status()`, at a window's end, or the deadline's 503.
+
+A body that is always ready cannot hold a call past its end. Each progress notification is sent before the end too: a
+client that reads them slowly gets fewer items.
 
 ## The MCP endpoint
 
@@ -324,11 +347,11 @@ transport at `path`:
   of the server run once, on the MCP request.
 - **The body is bounded**: a message is read whole, up to the server's `server::body_limit` and 4 MiB at most, and a
   larger one is answered 413.
-- **The deadline holds**: a call that is not a stream is bounded by the server's `server::timeout`, counted from the
-  MCP request's start, and its 503 is an error of the tool. A stream tool's call is bounded by its window instead,
-  its head included.
-- **Paths**: the paths axum matched for the MCP request, and the path it is nested under, are left out, so that a
-  layer of the api sees the route's own, `/api/notes/{id}`.
+- **The deadline holds**: a call ends as [The time bound of a call](#the-time-bound-of-a-call) says. A tool that is
+  no stream ends by the server's `server::timeout`, counted from the MCP request's start, and its 503 is an error of
+  the tool. A stream tool ends with its window alone.
+- **Paths**: the paths and the path parameters axum matched for the MCP request, and the path it is nested under,
+  are left out, so that a layer of the api sees the route's own, `/api/notes/{id}`.
 - **Instructions**: `initialize` gives the api's doc, the document's `info.description`, as the endpoint's
   `instructions`, which a client gives its model. Write there what an agent should know of the api as a whole.
 - **Hints**: `GET` and `HEAD` are read only, `DELETE` destructive, and `GET`, `HEAD`, `PUT` and `DELETE` idempotent.
@@ -436,7 +459,8 @@ A `tools/call` of a route that takes the scheme, is not optional, and carries no
 is answered `401`, with
 `WWW-Authenticate: Bearer resource_metadata="https://notes.example.com/.well-known/oauth-protected-resource/mcp", scope="notes.read"`.
 The client then signs its user in and sends the call again with the token. Everything else passes without a
-credential: the handshake, the tool list and the public tools.
+credential: the handshake, the tool list and the public tools. A request whose `Accept` or `Content-Type` MCP
+refuses gets rmcp's `406` or `415` first: signing in would not change it.
 
 A call with a credential goes to the route, which answers it. A token the route refuses is the route's 401, as an
 error of the tool, with the same challenge in the result's `_meta["mcp/www_authenticate"]`, which ChatGPT reads. A

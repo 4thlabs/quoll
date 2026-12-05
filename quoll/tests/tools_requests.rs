@@ -211,8 +211,8 @@ async fn a_tool_call_sends_the_request_of_the_contracts_client() {
         ),
         ("items_note", json!({ "id": 4, "body": "a note" })),
         ("items_remove", json!({ "id": 5 })),
-        ("items_events", json!({ "max_seconds": 0 })),
-        ("items_lines", json!({ "max_seconds": 0 })),
+        ("items_events", json!({})),
+        ("items_lines", json!({})),
         ("items_keyed", json!({})),
     ];
 

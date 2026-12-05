@@ -337,6 +337,12 @@ impl From<NoContent> for StatusCode {
     }
 }
 
+/// Whether `status` is an error's, from 400 to 599.
+#[cfg(any(feature = "server", feature = "client"))]
+pub(crate) fn is_error(status: StatusCode) -> bool {
+    status.is_client_error() || status.is_server_error()
+}
+
 /// Whether `status` is one of no content, a 204 or a 205.
 pub(crate) fn no_content(status: StatusCode) -> bool {
     matches!(status, StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT)

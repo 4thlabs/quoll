@@ -338,7 +338,7 @@ impl Drop for Forgets<'_> {
 fn logged(mut response: Response) -> Response {
     let status = response.status();
 
-    if status.is_server_error() && response.extensions().get::<Logged>().is_none() {
+    if Logged::owed(&response) {
         tracing::error!(status = status.as_u16(), "a cached route's run failed");
         response.extensions_mut().insert(Logged);
     }

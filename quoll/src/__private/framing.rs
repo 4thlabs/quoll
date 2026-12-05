@@ -3,6 +3,8 @@
 
 use std::mem;
 
+use http::StatusCode;
+
 /// The most one item holds, 1 MiB: the `data` of an event, or a line of either body. A stream runs for long, and a
 /// server that never ends an item would have the client hold all it sends: past it, the stream ends with an error.
 pub(crate) const ITEM_LIMIT: usize = 1024 * 1024;
@@ -19,6 +21,14 @@ pub(crate) enum Piece {
     /// `event: problem`: the RFC 9457 problem the server ends the stream with, in JSON. Its data, when it is not a
     /// problem, is an item that does not read, after which the stream goes on.
     Problem,
+}
+
+/// The status of the error a stream's `event: problem` ends it with, whose problem names `status`: that status when
+/// it is an error's, 500 otherwise. The one rule of the client and of the tools bridge.
+pub(crate) fn problem_status(status: Option<StatusCode>) -> StatusCode {
+    status
+        .filter(|status| crate::is_error(*status))
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// How the body of a stream is split into the JSON of its items.

@@ -30,10 +30,29 @@
 //! - **A stream**, `Events<T>` or `JsonLines<T>`, gives the items sent within a window, `{"items": [...], "ended":
 //!   false}`, `ended` being whether the stream reached its end, as far as the call saw: a window its last item fills
 //!   before the end comes says `false`. The tool takes `max_items`, 20 by default, and `max_seconds`, 5 by default,
-//!   under a ceiling that [`Tools::stream_limits`] sets. The window bounds the whole call, the route's head included:
-//!   a route that has not answered by its end gives an empty window, and its 401 or its 403 only when it comes in
-//!   time.
+//!   under a ceiling that [`Tools::stream_limits`] sets.
 //! - **A route of bytes**, whose body is `Bytes` or whose result is `Bytes` or a `ByteStream`, is never a tool.
+//!
+//! # The time bound of a call
+//!
+//! A call's end and its output's shape are each decided once:
+//!
+//! 1. **The end**, before anything is sent: a stream tool's window, `max_seconds`, and in a handler its caller's
+//!    deadline too, the earlier wins; a tool that is no stream, its caller's deadline, over MCP counted from the MCP
+//!    request's start; out of a request, a tool that is no stream has none. An end already past sends nothing, and the
+//!    call gives the end's own answer: the deadline's 503, or for `max_seconds: 0` an empty window.
+//! 2. **The shape**, from the route's head alone: a 204 is done, a stream tool's `{"items": [], "ended": true}`; a 4xx
+//!    or a 5xx is an error, its body read; a stream tool's success of its stream's type is a window; a stream tool's
+//!    other answer is an error that says it is not its stream, its body unread; a tool that is no stream gives its
+//!    answer.
+//! 3. **The cut** only fills the shape: a window gives its items with `"ended": false`, an error its status and the
+//!    body read by then, and a call whose route has not answered yet gives the end's own answer, the window's
+//!    `{"items": [], "ended": false}` with no [`status`](Output::status), or the deadline's 503.
+//!
+//! A body always ready cannot hold a call past its end, and each progress notification is sent before it: a client of
+//! MCP that reads them slowly gets fewer items.
+//!
+//! # Exposing
 //!
 //! Nothing is exposed until the app says so: [`Tools::only`] names the routes or the groups to expose, and
 //! [`Tools::all`] exposes every one; [`Tools::without`] and [`Tools::read_only`] narrow either.
@@ -111,6 +130,7 @@ mod json;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod output;
+mod window;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -119,26 +139,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use http::Method;
 use serde::Serialize;
 
 use self::call::{Caller, Delivery, NoProgress};
-use self::catalog::{Catalog, Tool};
+use self::catalog::{Catalog, Exposed, Tool};
+use self::window::Limits;
 use crate::openapi::Document;
 
 pub use definitions::{Definitions, Format};
 pub use error::{Error, ErrorKind};
 pub use output::Output;
-
-/// The most items a stream tool reads by default, and the most it may be asked for.
-const MAX_ITEMS: usize = 100;
-
-/// The longest a stream tool waits by default, and the longest it may be asked to: under the 60 s that MCP clients
-/// wait for a first byte.
-const MAX_WAIT: Duration = Duration::from_secs(30);
-
-/// The longest wait of a stream tool's ceiling: anything longer is cut to it.
-const LONGEST_WAIT: Duration = Duration::from_secs(59);
 
 /// The routes of a contract as tools for LLM agents, read from its OpenAPI document and called on its router, as the
 /// [module](self) says.
@@ -167,13 +177,6 @@ struct Chosen {
     read_only: bool,
 }
 
-/// The ceiling of a stream tool's window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Limits {
-    max_items: usize,
-    max_wait: Duration,
-}
-
 impl Tools {
     /// The tools of `document`, `Api::openapi()`, each called on `router`, the router `Api::router` gives: none is
     /// exposed yet.
@@ -185,10 +188,7 @@ impl Tools {
             catalog: Arc::new(Catalog::read(&document)),
             router,
             chosen: Chosen::default(),
-            limits: Limits {
-                max_items: MAX_ITEMS,
-                max_wait: MAX_WAIT,
-            },
+            limits: Limits::default(),
             origins: None,
         }
     }
@@ -249,10 +249,7 @@ impl Tools {
     /// `max_items` has no ceiling of its own: the result, written once the window has ended, grows with it.
     #[must_use]
     pub fn stream_limits(mut self, max_items: usize, max_wait: Duration) -> Self {
-        self.limits = Limits {
-            max_items: max_items.max(1),
-            max_wait: max_wait.min(LONGEST_WAIT),
-        };
+        self.limits = Limits::new(max_items, max_wait);
         self
     }
 
@@ -291,13 +288,14 @@ impl Tools {
     /// # }
     /// ```
     pub fn definitions(&self, format: Format) -> Definitions {
-        Definitions::new(format, self.exposed(), self.limits)
+        Definitions::new(format, self.exposed().iter(), self.limits)
     }
 
     /// Calls the exposed tool `name` with `arguments`, its input, for the caller whose request's head is `caller`:
     /// the head of the caller's own request, as an axum handler takes it with `Parts`, or one made for it.
     ///
-    /// `arguments` is an object, `{"id": 3}`, or its JSON text, as OpenAI gives a call's `arguments`. The future it
+    /// `arguments` is an object, `{"id": 3}`, its JSON text, as OpenAI gives a call's `arguments`, or `null` for none,
+    /// as an MCP call with no arguments. The future it
     /// gives holds none of what it is given, and is `Send`.
     ///
     /// The call never fails: a tool that is not exposed answers as one that does not exist, and a mistake of the
@@ -308,14 +306,10 @@ impl Tools {
     ///
     /// The route reads `caller` as the MCP endpoint reads its request: the credentials of its own schemes, a query
     /// scheme's key from the URI's query included, its `Host`, or the URI's authority when it has none, as over
-    /// HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions but the paths axum matched and the span of
-    /// `server::trace`: the route is its own operation. A call made in a handler so gets the request's `RequestId`,
-    /// and ends at the deadline of its `server::timeout`, past which it answers its 503.
-    ///
-    /// A stream tool's call lasts `max_seconds` at most, its head included, and ends by the caller's deadline too,
-    /// with the items read by then: the handler's answer would be the deadline's 503. Over MCP, whose result goes in a
-    /// stream that `server::timeout` does not bound, the window alone bounds it. A stream route whose handler has not answered by then gives `{"items": [],
-    /// "ended": false}`, with no status.
+    /// HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions but the paths and the path parameters axum
+    /// matched and the span of `server::trace`: the route is its own operation. A call made in a handler so gets the request's `RequestId`,
+    /// and ends by the deadline of its `server::timeout`, as [the time bound of a call](self#the-time-bound-of-a-call)
+    /// says.
     ///
     /// Out of a request, as in a job or a test, the head of an empty request is the caller, with the credentials it
     /// needs. Build a fresh one for each call out of a request: a head kept after its request, as in a loop in the
@@ -337,7 +331,7 @@ impl Tools {
         arguments: impl Serialize,
         caller: &http::request::Parts,
     ) -> impl Future<Output = Output> + Send + 'static {
-        let tool = self.exposed_tool(name);
+        let tool = self.exposed().named(name).cloned();
         let arguments = serde_json::to_value(arguments);
         let caller = Caller::of(caller);
         let router = self.router.clone();
@@ -352,8 +346,9 @@ impl Tools {
                 Ok(arguments) => arguments,
                 Err(error) => return Output::not_written(&name, &error),
             };
-            let Some(arguments) = call::object(arguments) else {
-                return Output::not_an_object(&name);
+            let arguments = match call::arguments(&name, arguments) {
+                Ok(arguments) => arguments,
+                Err(mistake) => return mistake,
             };
 
             let delivery = Delivery::Answer;
@@ -372,41 +367,30 @@ impl Tools {
     }
 
     /// The exposed tools, in the order of the document.
-    fn exposed(&self) -> impl Iterator<Item = &Arc<Tool>> {
+    fn exposed(&self) -> Exposed {
         self.catalog
             .tools
             .iter()
             .enumerate()
             .filter(|(index, tool)| self.exposes(*index, tool))
             .map(|(_, tool)| tool)
-    }
-
-    /// The exposed tool named `name`.
-    fn exposed_tool(&self, name: &str) -> Option<Arc<Tool>> {
-        let (index, tool) = self
-            .catalog
-            .tools
-            .iter()
-            .enumerate()
-            .find(|(_, tool)| tool.name == name)?;
-
-        self.exposes(index, tool).then(|| Arc::clone(tool))
+            .collect()
     }
 
     /// Whether the steps expose `tool`, the `index`th of the document.
     fn exposes(&self, index: usize, tool: &Tool) -> bool {
         let chosen = &self.chosen;
-        let read_only = matches!(tool.method, Method::GET | Method::HEAD);
 
         (chosen.all || chosen.only.contains(&index))
             && !chosen.without.contains(&index)
-            && (read_only || !chosen.read_only)
+            && (tool.read_only() || !chosen.read_only)
     }
 }
 
 impl fmt::Debug for Tools {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let exposed: Vec<&str> = self.exposed().map(|tool| tool.name.as_str()).collect();
+        let exposed = self.exposed();
+        let exposed: Vec<&str> = exposed.iter().map(|tool| tool.name.as_str()).collect();
 
         f.debug_struct("Tools")
             .field("exposed", &exposed)

@@ -30,9 +30,9 @@ use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Map, Value, json};
 
-use super::call::{self, Caller, Delivery, Passed, Progress, passed};
-use super::catalog::{Catalog, Scheme, Tool};
-use super::output::unknown_tool;
+use super::call::{self, Caller, Credentials, Delivery, Progress};
+use super::catalog::{Catalog, Exposed, Scheme, Tool};
+use super::output::{Output, unknown_tool};
 use super::{Error, ErrorKind, Limits, Tools};
 use crate::__private::auth;
 use crate::server::InvalidOrigin;
@@ -78,11 +78,11 @@ impl Tools {
     /// - Each `tools/call` goes to the route, as [`call`](Self::call) does, with the MCP request's credentials of the
     ///   route's own schemes, a query scheme's key from its URL included, its `Host`, or its URI's authority when it
     ///   has none, as over HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions: the route reads the
-    ///   `RequestId` of `server::request_id`. A tool that is no stream is bounded by the deadline of
-    ///   `server::timeout`, counted from the MCP request's start, past which it answers its 503 as an error of the
-    ///   tool; a stream tool by its window alone, its head included.
-    /// - The paths axum matched for the MCP request, and the path it is nested under, are left out, so that a layer of
-    ///   the api sees the route's own.
+    ///   `RequestId` of `server::request_id`. A call ends as [the time bound of a
+    ///   call](super#the-time-bound-of-a-call) says: a tool that is no stream by the deadline of `server::timeout`,
+    ///   counted from the MCP request's start, a stream tool by its window alone.
+    /// - The paths axum matched for the MCP request, its path parameters and the path it is nested under are left
+    ///   out, so that a layer of the api sees the route's own.
     /// - A stream tool sends a progress notification per item, when the call asks for them.
     /// - `initialize` gives the api's doc, the document's `info.description`, as the endpoint's `instructions`, which a
     ///   client gives its model.
@@ -94,8 +94,9 @@ impl Tools {
     /// `/.well-known/oauth-protected-resource` and `path`, as RFC 9728 builds it from the resource: `/mcp/` keeps its
     /// slash, and `/` adds nothing. It names the scheme's issuer, and a `tools/call` of a route that requires it, sent
     /// with none of the route's credentials, answers a 401 whose `WWW-Authenticate` points at it: the sign-in of a
-    /// connector of Claude or ChatGPT starts there. Its URL is `https://` and the request's `Host`, `http://` for a
-    /// loopback host: a proxy keeps the `Host` and the path.
+    /// connector of Claude or ChatGPT starts there. rmcp's own 406 or 415, for a head it refuses, comes first. The
+    /// metadata's URL is `https://` and the request's `Host`, `http://` for a loopback host: a proxy keeps the `Host`
+    /// and the path.
     ///
     /// ```
     /// use quoll::tools::Tools;
@@ -136,13 +137,8 @@ impl Tools {
 
         check_path(path)?;
 
-        let exposed: Vec<Arc<Tool>> = self.exposed().cloned().collect();
+        let exposed = self.exposed();
         let signs_in = SignIn::of(&self.catalog, &exposed, path)?;
-        let protected = exposed
-            .iter()
-            .filter(|tool| signs_in.is_some() && takes_openid(tool) && !tool.public)
-            .map(|tool| (tool.name.clone(), Arc::clone(tool)))
-            .collect();
         let tools = exposed
             .iter()
             .map(|tool| definition(tool, self.limits))
@@ -151,13 +147,13 @@ impl Tools {
             catalog: Arc::clone(&self.catalog),
             router: self.router,
             limits: self.limits,
-            exposed,
+            exposed: exposed.clone(),
             tools,
             sign_in: signs_in.clone(),
         });
         let gate = Arc::new(Gate {
             origins: self.origins,
-            protected,
+            exposed,
             sign_in: signs_in.clone(),
         });
         let bridge = Bridge(shared);
@@ -249,7 +245,7 @@ struct SignIn {
 
 impl SignIn {
     /// The sign-in of the `openid` schemes of `exposed`, the tools of an endpoint at `path`: none when none takes one.
-    fn of(catalog: &Catalog, exposed: &[Arc<Tool>], path: &str) -> Result<Option<Self>, Error> {
+    fn of(catalog: &Catalog, exposed: &Exposed, path: &str) -> Result<Option<Self>, Error> {
         let openid: BTreeMap<&str, &str> = exposed
             .iter()
             .flat_map(|tool| &tool.schemes)
@@ -297,6 +293,12 @@ impl SignIn {
             scopes: scopes.into_iter().map(str::to_owned).collect(),
             name: catalog.info.title.clone(),
         }))
+    }
+
+    /// The challenge a 401 of `tool` carries, to `request`, when its route takes an `openid` scheme: the one rule of
+    /// the gate's 401 and of a tool result's `_meta`.
+    fn challenge_for(&self, tool: &Tool, request: &Parts) -> Option<String> {
+        takes_openid(tool).then(|| self.challenge(tool, request))
     }
 
     /// The challenge of a 401 to `request` for `tool`, which points at the metadata and names the route's scopes.
@@ -383,16 +385,16 @@ fn is_loopback(host: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-/// A request that holds `passed` alone, the credentials a route gets, which the readers of its schemes read as the route
+/// A request that holds `credentials` alone, those a route gets, which the readers of its schemes read as the route
 /// will.
-fn holding(passed: &Passed) -> Parts {
+fn holding(credentials: &Credentials<'_>) -> Parts {
     let (mut request, ()) = http::Request::new(()).into_parts();
 
-    if let Ok(uri) = format!("/?{}", passed.query.join("&")).parse() {
+    if let Ok(uri) = format!("/?{}", credentials.query.join("&")).parse() {
         request.uri = uri;
     }
 
-    request.headers = passed.headers.clone();
+    request.headers = credentials.headers.clone();
     request
 }
 
@@ -400,14 +402,15 @@ fn holding(passed: &Passed) -> Parts {
 struct Gate {
     /// The origins the app allows, or none when it checks no `Origin`.
     origins: Option<Origins>,
-    /// The exposed tools whose route requires an `openid` scheme, by name.
-    protected: BTreeMap<String, Arc<Tool>>,
+    /// The exposed tools, of which a `tools/call` names one.
+    exposed: Exposed,
     sign_in: Option<SignIn>,
 }
 
 /// Refuses a request of an `Origin` the app does not allow; reads the body of a `POST` whole, up to the request's
 /// `body_limit` and 4 MiB, before rmcp reads it; then refuses a `tools/call` of a protected tool sent with none of its
-/// route's credentials, with the 401 that starts a client's sign-in; passes any other to rmcp.
+/// route's credentials, with the 401 that starts a client's sign-in, unless rmcp refuses its head; passes any other to
+/// rmcp.
 async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> Response {
     if let (Some(origins), Some(origin)) = (&gate.origins, request.headers().get(ORIGIN))
         && !origins.allows(origin)
@@ -433,11 +436,20 @@ async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> R
         Err(refused) => return refused.into_response(),
     };
 
-    if let Some(sign_in) = &gate.sign_in
-        && !gate.protected.is_empty()
-        && let Some(tool) = gate.uncredited_call(&parts, &body)
-    {
-        let challenge = sign_in.challenge(tool, &parts);
+    if let Some((tool, challenge)) = gate.uncredited_call(&parts, &body) {
+        // rmcp's own refusal of the head, a 406 or a 415, comes first: signed in, the client would get it all the
+        // same. It is asked with no body, which it reads after the head.
+        let refused = next
+            .clone()
+            .run(Request::from_parts(parts.clone(), Body::empty()))
+            .await;
+
+        if matches!(
+            refused.status(),
+            StatusCode::NOT_ACCEPTABLE | StatusCode::UNSUPPORTED_MEDIA_TYPE
+        ) {
+            return refused;
+        }
 
         return crate::Error::unauthorized(format!(
             "the tool `{}` needs a credential, which the request does not carry: sign in",
@@ -451,10 +463,11 @@ async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> R
 }
 
 impl Gate {
-    /// The protected tool that `body`, the JSON-RPC of `request`, calls, when `request` carries no credential of its
-    /// route's schemes. The message is read as rmcp reads it: a batch, a notification or a message it refuses gets
-    /// rmcp's answer.
-    fn uncredited_call(&self, request: &Parts, body: &[u8]) -> Option<&Arc<Tool>> {
+    /// The protected tool that `body`, the JSON-RPC of `request`, calls, with the challenge of its 401, when its route
+    /// requires an `openid` scheme and `request` carries no credential of its schemes. The message is read as rmcp
+    /// reads it: a batch, a notification or a message it refuses gets rmcp's answer.
+    fn uncredited_call(&self, request: &Parts, body: &[u8]) -> Option<(&Arc<Tool>, String)> {
+        let sign_in = self.sign_in.as_ref()?;
         let message: ClientJsonRpcMessage = serde_json::from_slice(body).ok()?;
         let JsonRpcMessage::Request(request_message) = message else {
             return None;
@@ -462,32 +475,21 @@ impl Gate {
         let ClientRequest::CallToolRequest(call) = request_message.request else {
             return None;
         };
-        let tool = self.protected.get(call.params.name.as_ref())?;
+        let tool = self.exposed.named(call.params.name.as_ref())?;
+        let challenge = sign_in.challenge_for(tool, request)?;
 
-        (!carries_credential(request, tool)).then_some(tool)
+        (!tool.public && !carries_credential(request, tool)).then_some((tool, challenge))
     }
 }
 
-/// Whether `request` carries a credential of a scheme `tool`'s route takes, valid or not: what [`passed`] gives the
-/// route, read as each of its schemes reads it. The route checks it, and a credential it reads as none is none here
-/// too.
+/// Whether `request` carries a credential of a scheme `tool`'s route takes, valid or not: what the route gets of it,
+/// read as each of its schemes reads it.
 fn carries_credential(request: &Parts, tool: &Tool) -> bool {
-    let caller = Caller::of(request);
-    let passed = holding(&passed(tool, &caller));
+    let credentials = holding(&Credentials::of(tool, &Caller::of(request)));
 
-    tool.schemes.iter().any(|(_, scheme)| {
-        let read = match scheme {
-            Scheme::Http(scheme) => crate::auth::authorization(&passed, scheme)
-                .map(|credentials| credentials.map(|_| String::new())),
-            Scheme::OpenId(_) => auth::openid(&passed),
-            Scheme::Header(header) => auth::header(&passed, header.as_str()),
-            Scheme::Cookie(cookie) => auth::cookie(&passed, cookie),
-            Scheme::Query(key) => auth::query(&passed, key),
-        };
-
-        // A credential the scheme refuses, given twice or not well formed, is the route's to answer.
-        !matches!(read, Ok(None))
-    })
+    tool.schemes
+        .iter()
+        .any(|(_, scheme)| scheme.carried(&credentials))
 }
 
 /// What every call of the endpoint shares.
@@ -496,7 +498,7 @@ struct Shared {
     router: Router,
     limits: Limits,
     /// The exposed tools, in the order of the document.
-    exposed: Vec<Arc<Tool>>,
+    exposed: Exposed,
     /// Their definitions, as `tools/list` gives them.
     tools: Vec<McpTool>,
     sign_in: Option<SignIn>,
@@ -513,7 +515,7 @@ fn definition(tool: &Tool, limits: Limits) -> McpTool {
         unreachable!("a tool's input schema is an object");
     };
     let method = &tool.method;
-    let read_only = matches!(*method, Method::GET | Method::HEAD);
+    let read_only = tool.read_only();
     let mut annotations = ToolAnnotations::new()
         .read_only(read_only)
         .idempotent(matches!(
@@ -586,7 +588,7 @@ impl ServerHandler for Bridge {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let shared = &self.0;
-        let Some(tool) = shared.exposed.iter().find(|tool| tool.name == request.name) else {
+        let Some(tool) = shared.exposed.named(&request.name) else {
             return Err(ErrorData::invalid_params(unknown_tool(&request.name), None));
         };
         let parts = context.extensions.get::<Parts>();
@@ -598,7 +600,11 @@ impl ServerHandler for Bridge {
             peer: context.peer.clone(),
             token: context.meta.get_progress_token(),
         };
-        let arguments = request.arguments.unwrap_or_default();
+        let arguments = request.arguments.map_or(Value::Null, Value::Object);
+        let arguments = match call::arguments(&request.name, arguments) {
+            Ok(arguments) => arguments,
+            Err(mistake) => return Ok(result(&mistake).into()),
+        };
         let call = call::run(
             shared.router.clone(),
             tool,
@@ -616,18 +622,13 @@ impl ServerHandler for Bridge {
             }
         };
 
-        let content = vec![ContentBlock::text(output.text())];
-        let mut result = match output.is_error() {
-            true => CallToolResult::error(content),
-            false => CallToolResult::success(content),
-        };
+        let mut result = result(&output);
 
         // ChatGPT shows its sign-in for a tool whose result carries the route's challenge, as a token that expired.
         if let (Some(StatusCode::UNAUTHORIZED), Some(sign_in), Some(parts)) =
             (output.status(), &shared.sign_in, parts)
-            && takes_openid(tool)
+            && let Some(challenge) = sign_in.challenge_for(tool, parts)
         {
-            let challenge = sign_in.challenge(tool, parts);
             let mut meta = Map::new();
 
             meta.insert("mcp/www_authenticate".to_owned(), json!([challenge]));
@@ -635,6 +636,16 @@ impl ServerHandler for Bridge {
         }
 
         Ok(result.into())
+    }
+}
+
+/// The tool result of `output`.
+fn result(output: &Output) -> CallToolResult {
+    let content = vec![ContentBlock::text(output.text())];
+
+    match output.is_error() {
+        true => CallToolResult::error(content),
+        false => CallToolResult::success(content),
     }
 }
 
@@ -651,13 +662,7 @@ async fn whole_body(body: Body, limit: Option<BodyLimit>) -> Result<Vec<u8>, cra
         })?;
 
         if read.len() + chunk.len() > most {
-            return Err(match limit {
-                Some(BodyLimit(limit)) if limit < REQUEST_LIMIT => too_large(Some(limit)),
-                _ => crate::Error::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "an MCP request holds 4 MiB at most",
-                ),
-            });
+            return Err(too_large(Some(most)));
         }
 
         read.extend_from_slice(&chunk);

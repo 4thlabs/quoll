@@ -1299,6 +1299,14 @@ pub(crate) fn refusal_logged(error: &Error) {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Logged;
 
+impl Logged {
+    /// Whether `response` is a server error the crate has not logged yet, which its reader logs at `ERROR`: the one
+    /// rule of `server::trace`, of a cached route and of a tool call.
+    pub(crate) fn owed<B>(response: &http::Response<B>) -> bool {
+        response.status().is_server_error() && response.extensions().get::<Self>().is_none()
+    }
+}
+
 /// What `f` logs on this thread, and what it gives.
 ///
 /// One subscriber serves every unit test, set once as the global default, and writes each event into the log of the

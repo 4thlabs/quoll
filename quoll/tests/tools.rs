@@ -1288,3 +1288,62 @@ mod windows {
         assert_eq!(window, json!({ "items": [1, 2], "ended": false }));
     }
 }
+
+/// A call made in a handler of a route with path parameters of its own, to a route that reads its own with axum's
+/// `Path`.
+mod paths_of_the_caller {
+    use axum::extract::Path;
+    use http::request::Parts;
+    use quoll::tools::Tools;
+    use serde_json::json;
+
+    quoll::api! {
+        pub api Lab = "/lab";
+
+        pub group Echo {
+            GET "/echo/{word}" => echo(word: String) -> String;
+        }
+    }
+
+    /// The tools of a hand-written router whose route reads its parameter with `Path<String>`, which counts the
+    /// parameters a request holds.
+    fn tools() -> Tools {
+        let lab = axum::Router::new().route(
+            "/lab/echo/{word}",
+            axum::routing::get(|Path(word): Path<String>| async move { axum::Json(word) }),
+        );
+
+        Tools::new(Lab::openapi(), lab).all()
+    }
+
+    /// The text of the tool call a handler at `/chat/{case}` makes, called at `path`.
+    async fn called_from(path: &str) -> String {
+        let chat = axum::Router::new().route(
+            "/chat/{case}",
+            axum::routing::get(|parts: Parts| async move {
+                tools()
+                    .call("echo_echo", json!({ "word": "hi" }), &parts)
+                    .await
+                    .into_text()
+            }),
+        );
+        let url = quoll::test::spawn(chat).await;
+
+        reqwest::get(format!("{url}{path}"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_route_reads_its_own_path_parameters_alone() {
+        assert_eq!(called_from("/chat/first").await, r#""hi""#);
+    }
+
+    #[tokio::test]
+    async fn a_parameter_of_the_caller_that_is_no_utf_8_reaches_no_route() {
+        assert_eq!(called_from("/chat/%FF").await, r#""hi""#);
+    }
+}
