@@ -30,6 +30,12 @@ pub(crate) fn record_route(extensions: &Extensions, route: &Route) {
     }
 }
 
+/// Takes the span of a request out of `extensions`, so that a request made from them, as a tool's call, names its
+/// own operation and not the request's.
+pub(crate) fn remove_span(extensions: &mut Extensions) {
+    extensions.remove::<TraceSpan>();
+}
+
 /// Gives `id` to the span of the request whose `extensions` these are, when it has one.
 pub(crate) fn record_request_id(extensions: &Extensions, id: &RequestId) {
     if let Some(TraceSpan(span)) = extensions.get() {

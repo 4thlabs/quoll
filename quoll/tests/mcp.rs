@@ -5,6 +5,7 @@
 #![cfg(feature = "mcp")]
 
 mod support {
+    pub(crate) mod log;
     pub(crate) mod tools;
 }
 
@@ -790,6 +791,35 @@ async fn a_tools_deadline_counts_from_the_mcp_requests_start() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn a_tools_route_logs_in_the_mcp_requests_span() {
+    // rmcp spawns a task per stateless request, in a span made in the MCP request's: the route logs in it.
+    let (log, _capture) = support::log::capture(false);
+    let api = router()
+        .merge(tools().all().mcp("/mcp").expect("the endpoint is served"))
+        .layer(server::trace())
+        .layer(server::request_id());
+    let url = quoll::test::spawn(api).await;
+    let response = post_at(
+        &format!("{url}/mcp"),
+        &tools_call("schemes_upstream", json!({})),
+        &[(HeaderName::from_static("x-request-id"), "mcp-1")],
+    )
+    .await;
+    let result = answer(response).await;
+
+    assert_eq!(result["result"]["isError"], true, "{result}");
+
+    let text = log.text();
+    let logged = text
+        .lines()
+        .find(|line| line.contains("a tool's route answered a server error"))
+        .unwrap_or_else(|| panic!("the route's error is logged: {text}"));
+
+    assert!(logged.contains("path=\"/mcp\""), "{logged}");
+    assert!(logged.contains("request_id=mcp-1"), "{logged}");
 }
 
 #[tokio::test]

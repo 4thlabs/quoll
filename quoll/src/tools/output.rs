@@ -51,6 +51,13 @@ impl Output {
         Self::mistake(unknown_tool(name))
     }
 
+    /// The answer to a call whose arguments serde cannot write as JSON, with serde's reason: `error`.
+    pub(super) fn not_written(name: &str, error: &serde_json::Error) -> Self {
+        Self::mistake(format!(
+            "the arguments of the tool `{name}` cannot be written as JSON: {error}"
+        ))
+    }
+
     /// The answer to a call whose arguments are not an object.
     pub(super) fn not_an_object(name: &str) -> Self {
         Self::mistake(format!(
@@ -75,7 +82,8 @@ impl Output {
     }
 
     /// The status the route answered, which a stream that fails after its 200 replaces with its problem's; `None`
-    /// when the model erred and no route was called: an unknown tool, arguments that are not an object, a window that
+    /// when the model erred and no route was called: an unknown tool, arguments that serde cannot write as JSON, with
+    /// serde's reason, or that are not an object, a window that
     /// is not a number, a text body that is `null`, a list or an object, or a value the contract's client refuses to
     /// write. That is a path argument that is missing, `null`, empty, `.` or `..`; a header argument with a line break
     /// or a blank at either end; a query value or a form field that nests an object; or a joined value that holds its

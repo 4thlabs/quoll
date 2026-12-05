@@ -26,8 +26,8 @@ use crate::__private::framing::{EventStream, Framing, JsonLineStream, Piece, Too
 use crate::__private::server::Logged;
 use crate::__private::text::write::to_text;
 use crate::__private::write::{Parts, Writer};
-use crate::server::RequestId;
 use crate::server::timeout::{Deadline, Timeout, past_deadline};
+use crate::server::{RequestId, trace};
 
 /// The caller of a tool: what its request holds, of which a call passes on what the route reads.
 #[derive(Debug)]
@@ -45,8 +45,8 @@ pub(super) struct Caller {
 impl Caller {
     /// The caller whose request's head is `request`: its headers, its query, its host, the authority of its URI when
     /// it has no `Host`, as over HTTP/2, and its extensions, but the paths axum matched for it and the path it is
-    /// nested under, which would be joined to the route's. The one rule of [`Tools::call`](super::Tools::call), of the
-    /// MCP endpoint and of its gate.
+    /// nested under, which would be joined to the route's, and the span of `server::trace`, in which its own route
+    /// names its operation. The one rule of [`Tools::call`](super::Tools::call), of the MCP endpoint and of its gate.
     pub(super) fn of(request: &http::request::Parts) -> Self {
         let mut extensions = request.extensions.clone();
         let host =
@@ -57,6 +57,8 @@ impl Caller {
         extensions.remove::<MatchedPath>();
         extensions.remove::<OriginalUri>();
         extensions.remove::<NestedPath>();
+        // The caller's span, where its route names its operation: the tool's route is its own operation.
+        trace::remove_span(&mut extensions);
 
         Self {
             headers: request.headers.clone(),
@@ -465,13 +467,13 @@ fn written(tool: &Tool, arguments: &Map<String, Value>) -> crate::Result<Parts> 
     Ok(writer.into_parts())
 }
 
-/// The text of `error`, what the writer refused, which tells the model what to write instead.
 /// The error of a value of the argument `key` that the writer refuses, `error`: it names the argument the model wrote,
 /// whose key is not always the parameter's name, as `filter_name_` is `filter[name]`'s.
 fn of_argument(key: &str, error: &crate::Error) -> crate::Error {
     crate::Error::misuse(format!("the argument `{key}`: {}", mistake(error)), None)
 }
 
+/// The text of `error`, what the writer refused, which tells the model what to write instead.
 fn mistake(error: &crate::Error) -> String {
     match std::error::Error::source(error) {
         Some(source) => format!("{error}: {source}"),

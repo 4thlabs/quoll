@@ -193,13 +193,15 @@ impl Tools {
         }
     }
 
-    /// Exposes the routes `names` names: each an operation id, `notes_get`, or a group, `Notes`, all its routes.
+    /// Exposes the routes `names` names: each a tool's name or an operation id, `notes_get`, or a group, `Notes`, all
+    /// its routes. A name names one thing, the first that has it: a tool's name, then an operation id, then a group,
+    /// then a route of bytes. So `notes_cr_er` is the tool of that name, though another route's id, `notes_créer`,
+    /// is written so too.
     ///
     /// # Errors
     ///
     /// An [`Error`] of [`ErrorKind::UnknownTool`] that names every name of `names` that is neither an operation nor a
-    /// group of the document, with the closest one, and every route of bytes it names, which is never a tool. A name
-    /// that is a tool's names the tool, even when a route of bytes has it as its id.
+    /// group of the document, with the closest one, and every route of bytes it names, which is never a tool.
     pub fn only(mut self, names: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Self, Error> {
         let found = self.catalog.find(names, true)?;
 
@@ -305,9 +307,9 @@ impl Tools {
     ///
     /// The route reads `caller` as the MCP endpoint reads its request: the credentials of its own schemes, a query
     /// scheme's key from the URI's query included, its `Host`, or the URI's authority when it has none, as over
-    /// HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions but the paths axum matched. A call made in a
-    /// handler so gets the request's `RequestId`, and ends at the deadline of its `server::timeout`, past which it
-    /// answers its 503. A stream tool's call lasts `max_seconds` at most, its head included: a stream route whose
+    /// HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions but the paths axum matched and the span of
+    /// `server::trace`: the route is its own operation. A call made in a handler so gets the request's `RequestId`,
+    /// and ends at the deadline of its `server::timeout`, past which it answers its 503. A stream tool's call lasts `max_seconds` at most, its head included: a stream route whose
     /// handler has not answered by then gives `{"items": [], "ended": false}`.
     ///
     /// Out of a request, as in a job or a test, the head of an empty request is the caller, with the credentials it
@@ -340,7 +342,11 @@ impl Tools {
             let Some(tool) = tool else {
                 return Output::unknown_tool(&name);
             };
-            let Some(arguments) = arguments.ok().and_then(call::object) else {
+            let arguments = match arguments {
+                Ok(arguments) => arguments,
+                Err(error) => return Output::not_written(&name, &error),
+            };
+            let Some(arguments) = call::object(arguments) else {
                 return Output::not_an_object(&name);
             };
 
