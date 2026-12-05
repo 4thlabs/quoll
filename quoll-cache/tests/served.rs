@@ -4,6 +4,9 @@
 //!
 //! A long follower follows the key from the start, and is read without waiting, so the states it was not polled for
 //! merge (rule F). An opening follower is made at the moment checked, and gives its first `next()` at once or not.
+//!
+//! A test awaits what it checks: a follower's items, a load's start. What must not come is checked once every task is
+//! idle, which a timeout on the paused clock gives: that clock moves only when nothing else can run.
 
 use std::panic;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,7 +17,8 @@ use std::time::Duration;
 
 use futures_util::FutureExt;
 use quoll_cache::{Cache, Changes, Policy};
-use tokio::time::{Instant, sleep};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep, timeout};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -32,7 +36,8 @@ const COALESCE: Policy = Policy::fresh(Duration::ZERO);
 struct Source {
     value: Mutex<Option<&'static str>>,
     delay: Mutex<Duration>,
-    loads: AtomicUsize,
+    /// The loads started.
+    loads: watch::Sender<usize>,
 }
 
 impl Source {
@@ -45,7 +50,20 @@ impl Source {
     }
 
     fn loads(&self) -> usize {
-        self.loads.load(Ordering::SeqCst)
+        *self.loads.borrow()
+    }
+
+    /// The loads started since `before`: one once it starts, or none once every task is idle with none started. The
+    /// bound is short, so that no reload falls due meanwhile.
+    async fn started_since(&self, before: usize) -> usize {
+        let mut loads = self.loads.subscribe();
+        let _ = timeout(
+            Duration::from_millis(50),
+            loads.wait_for(|loads| *loads > before),
+        )
+        .await;
+
+        self.loads() - before
     }
 }
 
@@ -57,7 +75,7 @@ fn make(source: &Arc<Source>, policy: Policy, capacity: usize) -> Values {
         .expire_after(policy)
         .max_capacity(capacity)
         .build(|source: Arc<Source>, _key: u32| async move {
-            source.loads.fetch_add(1, Ordering::SeqCst);
+            source.loads.send_modify(|loads| *loads += 1);
 
             let delay = *source.delay.lock().unwrap();
 
@@ -95,10 +113,6 @@ fn ready(follower: &mut Changes<String>) -> Vec<String> {
     items
 }
 
-async fn settle() {
-    sleep(Duration::from_millis(50)).await;
-}
-
 /// What a moment shows: an opening follower's first item, a read at once, the loads it asked, and the read's answer.
 #[derive(Debug, PartialEq)]
 struct Moment {
@@ -128,9 +142,7 @@ async fn moment(cache: &Values, source: &Source) -> Moment {
     let before = source.loads();
     let at_once = cache.get(0).now_or_never().map(|read| show(Some(read)));
 
-    settle().await;
-
-    let asked = source.loads() - before;
+    let asked = source.started_since(before).await;
     let route = show(Some(cache.get(0).await));
 
     Moment {
@@ -142,18 +154,16 @@ async fn moment(cache: &Values, source: &Source) -> Moment {
 }
 
 /// A follower read in a task of its own, which logs each item with the time since `start`.
-struct Logged(Arc<Mutex<Vec<(Duration, String)>>>);
+struct Logged(watch::Sender<Vec<(Duration, String)>>);
 
 impl Logged {
     fn new(mut follower: Changes<String>, start: Instant) -> Self {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let into = Arc::clone(&log);
+        let log = watch::Sender::new(Vec::new());
+        let into = log.clone();
 
         tokio::spawn(async move {
             while let Some(item) = follower.next().await {
-                into.lock()
-                    .unwrap()
-                    .push((start.elapsed(), show(Some(item))));
+                into.send_modify(|log| log.push((start.elapsed(), show(Some(item)))));
             }
         });
 
@@ -162,11 +172,19 @@ impl Logged {
 
     fn told(&self) -> Vec<(u64, String)> {
         self.0
-            .lock()
-            .unwrap()
+            .borrow()
             .iter()
             .map(|(at, item)| (at.as_secs(), item.clone()))
             .collect()
+    }
+
+    /// Waits until the follower was told `count` items.
+    async fn told_at_least(&self, count: usize) {
+        self.0
+            .subscribe()
+            .wait_for(|log| log.len() >= count)
+            .await
+            .expect("the log lives as long as this handle");
     }
 }
 
@@ -266,7 +284,7 @@ async fn a_failing_keys_value_that_expires_tells_the_failure_as_it_expires() {
     let loaded = Instant::now();
     let long = Logged::new(cache.changes(0), loaded);
 
-    settle().await;
+    long.told_at_least(1).await;
     source.set(None);
     assert!(cache.refresh(0).await.is_err());
     sleep(179 * SECOND).await;
@@ -303,7 +321,7 @@ async fn a_failing_keys_value_that_expires_during_a_load_tells_the_failure_as_it
     let loaded = Instant::now();
     let long = Logged::new(cache.changes(0), loaded);
 
-    settle().await;
+    long.told_at_least(1).await;
     source.set(None);
     source.slow(100 * SECOND);
     // Fails at 100 s; its retry starts 2 s later and runs until 202 s, past the expiry at 180 s.
@@ -465,7 +483,7 @@ async fn a_follower_made_during_a_stalled_load_started_unfollowed_is_told_the_ex
 
     let after = Logged::new(cache.changes(0), start);
 
-    settle().await;
+    after.told_at_least(1).await;
     assert_eq!(
         during.told(),
         [(15, "Ok(Y)".to_owned()), (20, "Err(down)".to_owned())]
@@ -561,8 +579,8 @@ async fn a_key_failing_with_nothing_kept_tells_the_failure() {
     let cache = make(&source, CARD, 100);
     let mut long = cache.changes(0);
 
-    settle().await;
-    assert_eq!(ready(&mut long), ["Err(down)"]);
+    assert_eq!(show(long.next().await), "Err(down)");
+    assert_eq!(ready(&mut long), [] as [&str; 0]);
     assert_eq!(
         moment(&cache, &source).await,
         Moment::new(Some("Err(down)"), None, 1, "Err(down)")
