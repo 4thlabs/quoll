@@ -205,6 +205,16 @@ impl Place {
         }
     }
 
+    /// The suffix of a key taken `count` times already: none, then the place, `__query`, then the place and a number
+    /// from 2, `__query_2`, as a tool's name gets `_2`, so that a key keeps 64 characters however often it is taken.
+    fn key_suffix(self, count: usize) -> String {
+        match count {
+            0 => String::new(),
+            1 => self.suffix().to_owned(),
+            count => format!("{}_{count}", self.suffix()),
+        }
+    }
+
     /// The rank of the place among the arguments: a path parameter keeps its key first, then the query, then the
     /// headers.
     fn rank(self) -> u8 {
@@ -297,8 +307,8 @@ impl Catalog {
     }
 
     /// The indices of the tools `names` names. Each name names one kind, the first that has it: a tool's name, then an
-    /// operation id, then a group, the routes of bytes' included, then a route of bytes's id, an error when `for_only`
-    /// is set, as it is never a tool.
+    /// operation id, then a group, then a route of bytes's id. A route of bytes, or a group of them alone, is an error
+    /// when `for_only` is set, as it is never a tool.
     pub(super) fn find(
         &self,
         names: impl IntoIterator<Item = impl AsRef<str>>,
@@ -329,7 +339,11 @@ impl Catalog {
 
             match (named, bytes) {
                 (Some(indices), _) => found.extend(indices),
-                // A group whose routes are all of bytes: it names nothing to expose.
+                // A group whose routes are all of bytes, which names nothing to expose.
+                (None, _) if group_of_bytes && for_only => binary.push((
+                    name.to_owned(),
+                    "holds routes of bytes alone, which are never tools",
+                )),
                 (None, _) if group_of_bytes => {}
                 (None, Some(route)) if for_only => binary.push((name.to_owned(), route.reason)),
                 (None, Some(_)) => {}
@@ -497,7 +511,7 @@ impl Tool {
                 continue;
             }
 
-            let key = free_name(&wire, &['.'], |count| place.suffix().repeat(count), &taken);
+            let key = free_name(&wire, &['.'], |count| place.key_suffix(count), &taken);
             let mut schema = parameter["schema"].clone();
 
             if let (Some(description), Some(object)) =
@@ -738,7 +752,7 @@ mod tests {
     fn key(wire: &str, place: Place, taken: &[&str]) -> String {
         let taken = taken.iter().map(|&key| key.to_owned()).collect();
 
-        free_name(wire, &['.'], |count| place.suffix().repeat(count), &taken)
+        free_name(wire, &['.'], |count| place.key_suffix(count), &taken)
     }
 
     fn name(id: &str, taken: &[&str]) -> String {
@@ -760,10 +774,23 @@ mod tests {
         assert_eq!(key("id", Place::Path, &[]), "id");
         assert_eq!(key("id", Place::Query, &["id"]), "id__query");
         assert_eq!(key("body", Place::Header, &["body"]), "body__header");
-        assert_eq!(
-            key("id", Place::Field, &["id", "id__query"]),
-            "id__query__query"
-        );
+        assert_eq!(key("id", Place::Field, &["id", "id__query"]), "id__query_2");
+    }
+
+    #[test]
+    fn a_key_taken_many_times_keeps_64_characters_at_most() {
+        let mut taken = vec!["id".to_owned()];
+
+        for _ in 0..20 {
+            let next = key(
+                "id",
+                Place::Query,
+                &taken.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+
+            assert!(next.len() <= 64, "{next}");
+            taken.push(next);
+        }
     }
 
     #[test]

@@ -10,6 +10,11 @@ use tower_service::Service;
 use super::skeleton::layer_and_service;
 use crate::Error;
 
+/// The limit of the request's `body_limit`, in bytes, which the layer leaves in its extensions for what reads a body
+/// apart from axum's extractors.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BodyLimit(pub(crate) usize);
+
 /// The 413 of a body larger than `limit`, the one enforced, or than a limit the router cannot name: axum's, which
 /// `body_limit` sets or a route may set lower.
 pub(crate) fn too_large(limit: Option<usize>) -> Error {
@@ -77,8 +82,16 @@ layer_and_service! {
             return Box::pin(async move { Ok(response) });
         }
 
-        // axum's extractors, through which the router reads every body, stop at this limit.
+        // axum's extractors, through which the router reads every body, stop at this limit, and so does what reads a
+        // body apart from them, as the MCP endpoint's gate: the smallest of two layers holds.
         DefaultBodyLimit::max(self.limit).apply(&mut request);
+
+        let limit = match request.extensions().get::<BodyLimit>() {
+            Some(BodyLimit(other)) => self.limit.min(*other),
+            None => self.limit,
+        };
+
+        request.extensions_mut().insert(BodyLimit(limit));
 
         let answer = self.inner.call(request);
 

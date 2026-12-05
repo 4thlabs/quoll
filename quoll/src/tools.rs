@@ -13,7 +13,7 @@
 //!   reads, which the call takes from the caller. A name's characters outside `[A-Za-z0-9_.-]` are written `_`, 64
 //!   at most, as the Messages API takes a key: `filter[name]` is `filter_name_`. A parameter whose name is taken, as
 //!   `body` on a route with a body, or by another parameter, is named with its place after two underscores:
-//!   `id__query`.
+//!   `id__query`, then `id__query_2`.
 //! - **Its hints**, over MCP, come from the method: `GET` and `HEAD` read only, `DELETE` destructive, and `GET`,
 //!   `HEAD`, `PUT` and `DELETE` idempotent. A `POST`, a `PUT` or a `PATCH` says nothing of what it destroys, which MCP
 //!   reads as destructive.
@@ -122,7 +122,7 @@ use axum::Router;
 use http::Method;
 use serde::Serialize;
 
-use self::call::{Caller, NoProgress};
+use self::call::{Caller, Delivery, NoProgress};
 use self::catalog::{Catalog, Tool};
 use crate::openapi::Document;
 
@@ -201,7 +201,8 @@ impl Tools {
     /// # Errors
     ///
     /// An [`Error`] of [`ErrorKind::UnknownTool`] that names every name of `names` that is neither an operation nor a
-    /// group of the document, with the closest one, and every route of bytes it names, which is never a tool.
+    /// group of the document, with the closest one, and every route of bytes it names, which is never a tool, or
+    /// group of routes of bytes alone.
     pub fn only(mut self, names: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Self, Error> {
         let found = self.catalog.find(names, true)?;
 
@@ -309,11 +310,16 @@ impl Tools {
     /// scheme's key from the URI's query included, its `Host`, or the URI's authority when it has none, as over
     /// HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions but the paths axum matched and the span of
     /// `server::trace`: the route is its own operation. A call made in a handler so gets the request's `RequestId`,
-    /// and ends at the deadline of its `server::timeout`, past which it answers its 503. A stream tool's call lasts `max_seconds` at most, its head included: a stream route whose
-    /// handler has not answered by then gives `{"items": [], "ended": false}`.
+    /// and ends at the deadline of its `server::timeout`, past which it answers its 503.
+    ///
+    /// A stream tool's call lasts `max_seconds` at most, its head included, and ends by the caller's deadline too,
+    /// with the items read by then: the handler's answer would be the deadline's 503. Over MCP, whose result goes in a
+    /// stream that `server::timeout` does not bound, the window alone bounds it. A stream route whose handler has not answered by then gives `{"items": [],
+    /// "ended": false}`, with no status.
     ///
     /// Out of a request, as in a job or a test, the head of an empty request is the caller, with the credentials it
-    /// needs:
+    /// needs. Build a fresh one for each call out of a request: a head kept after its request, as in a loop in the
+    /// background, keeps its deadline, which has passed, so that each later call answers a 503 at once.
     ///
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -350,7 +356,18 @@ impl Tools {
                 return Output::not_an_object(&name);
             };
 
-            call::run(router, &tool, arguments, caller, limits, &mut NoProgress).await
+            let delivery = Delivery::Answer;
+
+            call::run(
+                router,
+                &tool,
+                arguments,
+                caller,
+                limits,
+                delivery,
+                &mut NoProgress,
+            )
+            .await
         }
     }
 

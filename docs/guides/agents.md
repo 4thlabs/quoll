@@ -133,7 +133,7 @@ assert_eq!(
 ```
 
 A route that takes or returns bytes, `Bytes` or `ByteStream`, is never a tool: `.all()` leaves it out, and `.only`
-naming it is the same error, with the reason.
+naming it, or a group of such routes alone, is the same error, with the reason.
 
 ## What a tool is
 
@@ -153,8 +153,8 @@ naming it is the same error, with the reason.
   outside `A-Z`, `a-z`, `0-9`, `_`, `.` and `-` is `_`, and 64 characters at most. `filter[name]` is the argument
   `filter_name_`, and the request still sends `filter[name]`.
 - **A name taken twice** gets the suffix of its place: `__path`, `__query` or `__header`. A query struct with a field
-  `id`, on a route with a path parameter `id`, gives `id` and `id__query`. `body` and the window of a stream keep
-  their names, and the other argument gets the suffix.
+  `id`, on a route with a path parameter `id`, gives `id` and `id__query`, and a third `id` in the query
+  `id__query_2`. `body` and the window of a stream keep their names, and the other argument gets the suffix.
 
 The tools of a model's API take the same arguments, written as their JSON text or as a value: `call()` reads a string
 as the object it holds.
@@ -218,6 +218,8 @@ the route reads is no argument of its tool.
 
 A call made in a handler so gets the handler's `RequestId`, and ends at the deadline of its `server::timeout`: past
 it, the call answers that 503 as an error of the tool. A call made out of a request is bounded by what awaits it.
+Build a fresh head for each call out of a request: a head kept after its request keeps its deadline, which has
+passed, and each later call answers a 503 at once.
 
 The future that `call()` returns is `Send` and `'static`: it holds nothing it was given, so it can be spawned.
 
@@ -236,7 +238,8 @@ goes on.
 
 The window bounds the whole call, over MCP and through `call()` alike, and starts with the call. The route's head
 is in it: a 401 or a 403 that comes in time is the call's answer, and a route that has not answered by the window's
-end gives `{ "items": [], "ended": false }`. Each progress notification is sent within the window too: a client that
+end gives `{ "items": [], "ended": false }`, with no `status()`. Through `call()`, a call made in a handler ends by the handler's
+deadline too, with the items read by then; over MCP, the window alone bounds it. Each progress notification is sent within the window too: a client that
 reads them slowly gets fewer items.
 
 The app sets the ceiling of both, which the schema gives as their `maximum`. A larger argument is cut to it:

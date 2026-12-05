@@ -168,9 +168,18 @@ fn a_route_of_bytes_named_by_only_is_an_error_with_its_reason() {
         "`covers_upload` takes bytes, which is never a tool; `covers_cover` returns bytes, which is never a tool"
     );
 
-    // Its group, and `without`, still name it.
-    assert!(names(&tools().only(["Covers"]).unwrap()).is_empty());
+    // A group of routes of bytes alone exposes nothing: the same error.
+    let error = tools().only(["Covers"]).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::UnknownTool);
+    assert_eq!(
+        error.to_string(),
+        "`Covers` holds routes of bytes alone, which are never tools"
+    );
+
+    // `without` still names them.
     assert!(tools().all().without(["covers_cover"]).is_ok());
+    assert!(tools().all().without(["Covers"]).is_ok());
 }
 
 #[test]
@@ -622,7 +631,9 @@ async fn a_streams_window_bounds_its_head() {
             .await
             .unwrap_or_else(|_| panic!("{name} holds the call past its window"));
 
-        assert_eq!(output.status(), Some(StatusCode::OK), "{name}");
+        // No head came: no status, as no route answered.
+        assert_eq!(output.status(), None, "{name}");
+        assert!(!output.is_error(), "{name}");
         assert_eq!(json_of(&output), json!({ "items": [], "ended": false }));
         assert_eq!(started.elapsed(), Duration::from_millis(30), "{name}");
     }
@@ -1120,5 +1131,98 @@ mod names_and_ids {
             super::names(&tools().all().without(["notes_cr_er"]).unwrap()),
             ["notes_cr_er_2"]
         );
+    }
+}
+
+mod windows {
+    use std::time::Duration;
+
+    use futures_util::StreamExt;
+    use http::StatusCode;
+    use http::request::Parts;
+    use quoll::tools::Tools;
+    use quoll::{Events, Response, Result};
+    use serde_json::{Value, json};
+
+    quoll::api! {
+        pub api Board = "/board";
+
+        pub group Ticks {
+            GET "/empty" => empty() -> Events<u32>;
+            GET "/held" => held() -> Events<u32>;
+        }
+    }
+
+    #[derive(Clone)]
+    struct App;
+
+    impl TicksServer for App {
+        async fn empty(&self) -> Result<Response<Events<u32>>> {
+            let ticks = futures_util::stream::empty();
+
+            Ok(Response::new(Events::new(ticks)).with_status(quoll::Status::NO_CONTENT))
+        }
+
+        /// Two ticks, then nothing more.
+        async fn held(&self) -> Result<Response<Events<u32>>> {
+            let ticks = futures_util::stream::iter([1, 2]).chain(futures_util::stream::pending());
+
+            Ok(Response::new(Events::new(ticks)))
+        }
+    }
+
+    fn tools() -> Tools {
+        Tools::new(
+            Board::openapi(),
+            Board::router(BoardServices { ticks: App }),
+        )
+        .all()
+    }
+
+    #[tokio::test]
+    async fn a_window_gives_the_routes_status() {
+        let output = tools()
+            .call("ticks_empty", json!({}), &super::nobody())
+            .await;
+
+        assert_eq!(output.status(), Some(StatusCode::NO_CONTENT));
+        assert!(!output.is_error());
+    }
+
+    #[tokio::test]
+    async fn a_window_in_a_handler_ends_at_its_deadline() {
+        let tools = tools();
+        // An app's own route, under a deadline of 300 ms, which reads a stream for up to 5 s.
+        let chat = axum::Router::new()
+            .route(
+                "/chat",
+                axum::routing::post(move |caller: Parts| async move {
+                    tools
+                        .call("ticks_held", json!({ "max_seconds": 5 }), &caller)
+                        .await
+                        .text()
+                        .to_owned()
+                }),
+            )
+            .layer(quoll::server::timeout(Duration::from_millis(300)));
+        let url = quoll::test::spawn(chat).await;
+        let started = std::time::Instant::now();
+
+        let answer = reqwest::Client::new()
+            .post(format!("{url}/chat"))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let window: Value = serde_json::from_str(&answer.text().await.unwrap()).unwrap();
+
+        assert_eq!(window, json!({ "items": [1, 2], "ended": false }));
     }
 }
