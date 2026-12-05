@@ -2,9 +2,9 @@
 //! evictions on many threads. Each test makes its own runtimes.
 
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -582,15 +582,37 @@ fn down_after_one(policy: Policy) -> (Arc<AtomicU32>, Cache<u32>) {
     (count, value)
 }
 
+/// A source that gives 1 until it is switched down, then fails, and keeps when its last success started.
+#[derive(Default)]
+struct Switch {
+    down: AtomicBool,
+    last_ok: Mutex<Option<Instant>>,
+}
+
+fn switched(switch: &Arc<Switch>, policy: Policy) -> Cache<u32> {
+    Cache::builder().source(switch).expire_after(policy).build(
+        |switch: Arc<Switch>, _| async move {
+            if switch.down.load(Ordering::SeqCst) {
+                return Err("down".to_owned());
+            }
+
+            *switch.last_ok.lock().unwrap() = Some(Instant::now());
+            Ok(1)
+        },
+    )
+}
+
 // A follower that waits in `next()` on a thread with no runtime, on real time: its key fails while its value is
-// usable, and the value expires 2 s after its load while every reload fails. The key's worker tells the expiry. The
-// time counts from before the load, so that the expiry is 2 s after it at least, whenever this thread resumes.
+// usable, and the value expires 2 s after its last load while every reload fails. The key's worker tells the expiry.
+// The source fails only once the follower gave the value, so that it is told the value first whenever its thread runs,
+// and the expiry is counted from the start of the last load that succeeded.
 // Model: rows 16 and 22, rule F.
 #[test]
 fn a_follower_waiting_with_no_runtime_is_told_the_expiry_of_its_failing_keys_value() {
     let runtime = threads(1);
-    let (_count, value) = down_after_one(Policy::fresh(SECOND).stale(SECOND).warm());
-    let start = Instant::now();
+    let switch = Arc::new(Switch::default());
+    // Warm: the key's worker stays on the runtime, and reloads it with no call.
+    let value = switched(&switch, Policy::fresh(SECOND).stale(SECOND).warm());
 
     runtime.block_on(async {
         assert_eq!(value.get().await.ok(), Some(1));
@@ -603,20 +625,26 @@ fn a_follower_waiting_with_no_runtime_is_told_the_expiry_of_its_failing_keys_val
         while let Some(item) = block_on(changes.next()) {
             let item = item.map_err(|error| error.to_string());
 
-            if send.send((start.elapsed(), item)).is_err() {
+            if send.send((Instant::now(), item)).is_err() {
                 return;
             }
         }
     });
 
-    let first = told.recv_timeout(6 * SECOND).expect("the value");
+    let (_, first) = told.recv_timeout(6 * SECOND).expect("the value");
 
-    assert_eq!(first.1, Ok(1));
+    assert_eq!(first, Ok(1));
+    switch.down.store(true, Ordering::SeqCst);
 
-    let (at, second) = told.recv_timeout(6 * SECOND).expect("the expiry is told");
+    let (at, second) = told.recv_timeout(10 * SECOND).expect("the expiry is told");
+    let last_ok = switch.last_ok.lock().unwrap().expect("a load succeeded");
 
     assert_eq!(second, Err("down".to_owned()));
-    assert!(at >= 2 * SECOND, "not before the expiry: {at:?}");
+    assert!(
+        at >= last_ok + 2 * SECOND,
+        "not before the expiry: {:?} after the last success",
+        at - last_ok
+    );
     assert_eq!(
         runtime
             .block_on(value.get())
@@ -626,8 +654,8 @@ fn a_follower_waiting_with_no_runtime_is_told_the_expiry_of_its_failing_keys_val
     );
 }
 
-// A follower polled on a runtime built without timers, while its failing key serves a value that expires: `next()`
-// sets no timer, and waits. The key's worker, which sleeps, panics in tokio as documented.
+// A follower polled on a runtime built without timers, while its failing key serves a value: its `next()` gives the
+// value, then waits with no panic, as it sets no timer of its own. The key's worker is not run here.
 // Model: rows 10 and 16, rule F.
 #[test]
 fn a_follower_on_a_runtime_without_timers_does_not_panic() {
@@ -658,51 +686,61 @@ fn a_follower_on_a_runtime_without_timers_does_not_panic() {
 }
 
 // A key nobody follows, on a runtime built without timers, that fails while it keeps a value: its stale read asks a
-// reload, which runs. The expiry of a failing key sets a timer for a followed key alone.
+// reload, which runs. The expiry of a failing key sets a timer for a followed key alone. The value is stale at once, a
+// `fresh` of zero, and the test awaits the reload's end.
 // Model: rows 2 and 16, rule F.
 #[test]
 fn a_key_nobody_follows_that_fails_reloads_on_a_runtime_without_timers() {
     let runtime = Builder::new_current_thread().build().unwrap();
-    let count = Arc::new(AtomicU32::new(0));
+    let ended = Arc::new(watch::Sender::new(0_u32));
     let value: Cache<u32> = Cache::builder()
-        .source(&count)
+        .source(&ended)
         .expire_after(
-            Policy::fresh(100 * MILLISECOND)
+            Policy::fresh(Duration::ZERO)
                 .stale(60 * SECOND)
                 .retry(Duration::ZERO),
         )
-        .build(|count: Arc<AtomicU32>, _| async move {
-            match count.fetch_add(1, Ordering::SeqCst) {
+        .build(|ended: Arc<watch::Sender<u32>>, _| async move {
+            let loaded = match *ended.borrow() {
                 0 => Ok(1),
                 1 => Err("down".to_owned()),
                 _ => Ok(2),
-            }
+            };
+
+            ended.send_modify(|ended| *ended += 1);
+            loaded
         });
 
     runtime.block_on(async {
         assert_eq!(value.get().await.ok(), Some(1));
         assert!(value.refresh().await.is_err());
-        thread::sleep(150 * MILLISECOND);
         assert_eq!(value.get().await.ok(), Some(1), "stale, and a reload asked");
 
-        for _ in 0..50 {
-            tokio::task::yield_now().await;
-        }
+        ended
+            .subscribe()
+            .wait_for(|ended| *ended >= 3)
+            .await
+            .unwrap();
 
         assert_eq!(value.get().await.ok(), Some(2), "the reload ran");
-        assert_eq!(count.load(Ordering::SeqCst), 3);
     });
 }
 
 // A limit: a follower made and polled on a thread with no runtime, on a key with no worker, as the key is not warm and
-// its last load ended and its worker exited. Its value expires at 2 s while the key fails: the follower is told at the
-// key's next call from a runtime, as its loads wait for one. The value is usable long enough for a loaded machine to
-// give it first.
+// its last load ended and its worker exited. Its value expires 2 s after its load while the key fails: a follower
+// that waits is told at the key's next call from a runtime, as its loads wait for one, and a `next()` that runs past
+// the expiry tells it on its own.
+//
+// The order cannot be forced: the key fails only through a load, so a worker ran then, and the follower must come once
+// it exited, while the value is usable. The test checks the rule on each side of that race: a follower that gave the
+// value is told nothing until a read, and one whose first `next()` came past the expiry gave the failure.
 // Model: rows 5, 10 and 22, rule F.
 #[test]
 fn a_follower_with_no_runtime_on_a_key_with_no_worker_is_told_the_expiry_at_its_next_call() {
     let runtime = threads(1);
     let (_count, value) = down_after_one(Policy::fresh(SECOND).stale(SECOND));
+    // Before the load: its value expires 2 s after this at least.
+    let start = Instant::now();
 
     runtime.block_on(async {
         assert_eq!(value.get().await.ok(), Some(1));
@@ -720,33 +758,50 @@ fn a_follower_with_no_runtime_on_a_key_with_no_worker_is_told_the_expiry_at_its_
         assert!(exited.is_ok(), "the key's worker exits");
     });
 
+    // After the load: its value expires 2 s after this at most.
+    let loaded = Instant::now();
     let mut changes = value.changes();
     let (send, told) = mpsc::channel();
 
     thread::spawn(move || {
         while let Some(item) = block_on(changes.next()) {
-            if send.send(item.map_err(|error| error.to_string())).is_err() {
+            if send
+                .send((Instant::now(), item.map_err(|error| error.to_string())))
+                .is_err()
+            {
                 return;
             }
         }
     });
 
-    assert_eq!(told.recv_timeout(6 * SECOND), Ok(Ok(1)), "the value served");
-    assert!(
-        told.recv_timeout(3 * SECOND).is_err(),
-        "nothing told at the expiry, with no worker"
-    );
+    let (at, first) = told.recv_timeout(6 * SECOND).expect("the state as it is");
+    let waited = first == Ok(1);
+
+    if waited {
+        let past_the_expiry = (loaded + 3 * SECOND).saturating_duration_since(Instant::now());
+
+        assert!(
+            told.recv_timeout(past_the_expiry).is_err(),
+            "nothing told at the expiry, with no worker"
+        );
+    } else {
+        assert_eq!(first, Err("down".to_owned()));
+        assert!(at >= start + 2 * SECOND, "not before the expiry");
+    }
 
     let read = runtime
         .block_on(value.get())
         .map_err(|error| error.to_string());
 
     assert_eq!(read, Err("down".to_owned()), "what a read gets");
-    assert_eq!(
-        told.recv_timeout(6 * SECOND),
-        Ok(Err("down".to_owned())),
-        "told at the key's next call"
-    );
+
+    if waited {
+        assert_eq!(
+            told.recv_timeout(6 * SECOND).map(|(_, item)| item),
+            Ok(Err("down".to_owned())),
+            "told at the key's next call"
+        );
+    }
 }
 
 // A limit: on a runtime built without timers, a follower made during a load that started with nobody following its

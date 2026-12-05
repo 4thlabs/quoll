@@ -177,7 +177,7 @@ A key with nothing in any part is **absent**: the cache holds no entry for it.
 | 9 | `changes` | any, absent included | one more follower; a key made evicts nothing | its first `next()`: the value served (rule F), else the error if the key is failing, else nothing yet | while followed, warm reloads (see Warm): with no value, a load at its reload time, at once when none of its loads has ended |
 | 10 | `next()` | any | as it was: a call of the key | the follower: the next state it did not give, as the state changes or as a failing key's value expires (rule F) | nothing more |
 | 11 | a `Changes` dropped | the last follower | no followers, the key read last, with no value in a cache of capacity zero, and absent if nothing is left; then row 19; while the follower's thread unwinds, neither the value goes nor row 19 runs, and a key with no worker keeps its entry, empty or with its value in a cache of capacity zero, until row 19 picks it | nobody | the reloads its following made stop |
-| 12 | `invalidate`, a tag, a predicate | any | no value, no policy of no value (Warm) and no window; the failure, the wait and when the last load ended stay, as the key's; the asked load, the worker and the followers stay, with the running load as an orphan; absent if none of them is left | the followers: no value, which tells them nothing unless the key is failing, then its error (rule F); the readers of the orphan: its outcome | once the orphan ends, the asked load, else the reload of a followed key (Reload time) |
+| 12 | `invalidate`, a tag, a predicate | any | no value, no policy of no value (Warm) and no window; the failure, the wait and when the last load ended stay, as the key's; the asked load, the worker and the followers stay, with the running load as an orphan; absent if none of them is left | the followers: no value, which tells them nothing unless the key is failing, then its error at once (rule F); the readers of the orphan: its outcome | once the orphan ends, the asked load, else the reload of a followed key (Reload time) |
 | 13 | the last `Cache` dropped | any | absent | the followers: `None`; the readers of an asked load: an `Error`, "dropped" | the running loads end, for their readers |
 | 14 | the key is due | a worker, idle | the load runs: the asked one, else the window's, else the warm reload; a window that has ended joins the asked load | nobody | that load: the asked load's own load if it has one, else the cache's, given the key as the entry stores it |
 | 15 | a load ends with a value | its key's load | the value kept (see Kept), not failing, its last load ended now; then row 19 | its readers: the value; the followers: rule F | what is due next |
@@ -207,10 +207,11 @@ soon as it changes, or as a failing key's value expires (row 22), and only the l
    outcome, or an `Error`, "dropped", when the load ends before it starts. A reader waits longer only for a load that
    stalls, or for one asked with no runtime to run it.
 3. **A follower is told the latest state.** Once it waits, a follower has been told the latest state, on any
-   executor. The key's worker tells the expiry of a failing key's value, during a load too. The expiry waits for that
-   worker, as the key's loads do. A key with no worker, made where no runtime runs or after its worker's runtime
-   stopped, tells it at its next call from a runtime (row 20). A worker on a `current_thread` runtime that nothing
-   drives tells it once that runtime runs again or stops.
+   executor. A `next()` reads what is served when it runs, so one that runs past the expiry of a failing key's value
+   tells it on its own. A follower that waits is woken at the expiry by the key's worker, during a load too. That
+   wake waits for the worker, as the key's loads do. With no worker, made where no runtime runs or after its worker's
+   runtime stopped, it comes at the key's next call from a runtime (row 20). With a worker on a `current_thread`
+   runtime that nothing drives, it comes once that runtime runs again or stops.
 4. **No user code under the lock**, but a key's `Eq`, which runs before any change. The cache catches a panic in the
    user's code it calls, and the panic changes nothing but the answer of the call that ran it. It never catches a
    `Drop` (see [Errors and panics](#errors-and-panics)).
@@ -492,10 +493,11 @@ async fn main() -> Result<(), quoll_cache::Error> {
   included. A card stale for ever whose source is down for 2 h tells nothing. The containers, usable for 180 s, give
   one `Err` 180 s after their last load, whatever the number of failed loads, and one `Ok` when the source is back.
 - Three limits come from the worker:
-  - The expiry waits for the key's worker, as its loads do. A key with no worker tells it at its next call from a
-    runtime: a follower made and polled where no runtime runs, on a key with no worker, or a key whose worker's
-    runtime has stopped (row 20). A worker on a `current_thread` runtime that nothing drives tells it once that
-    runtime runs again or stops.
+  - A follower that waits in `next()` is woken at the expiry by the key's worker, as the key's loads wait for it.
+    With no worker, it is woken at the key's next call from a runtime: a follower made and polled where no runtime
+    runs, on a key with no worker, or a key whose worker's runtime has stopped (row 20). With a worker on a
+    `current_thread` runtime that nothing drives, it is woken once that runtime runs again or stops. A `next()` that
+    runs past the expiry tells it on its own.
   - A followed, failing key whose `retry` is 100 years or more keeps its worker, asleep, until its value expires.
   - On a runtime without timers, the worker that waits for the expiry panics, during a load too. A follower made
     during a load that started with nobody following the key panics it then, and that load's readers get "dropped"
@@ -542,7 +544,8 @@ fn main() {
 - `invalidate()`, or `invalidate(&key)`, drops the key's value, and makes it absent unless a load is asked or a follower
   stays (row 12). The next read waits for a new load. A followed key reloads 100 ms or more after its last load, and its
   followers stay. The key keeps its failure and its wait: a followed key that is failing reloads at the end of its wait,
-  as its retry would. A key nobody follows loses the demand of its warm policy with its value, and stops its reloads.
+  as its retry would. Its followers are told the failure at once, as a read gets it: no value is served any more. A
+  key nobody follows loses the demand of its warm policy with its value, and stops its reloads.
 - A load running then still answers its readers, and keeps nothing (row 18). Its end and its failure are still the
   key's: the 100 ms after the last load and the wait hold, however often the key is invalidated, and its success ends
   the wait. The orphan's failure is not a demand: a warm key nobody follows is not loaded again after it. A refresh
