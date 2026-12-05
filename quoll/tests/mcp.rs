@@ -538,6 +538,13 @@ async fn the_route_sees_its_own_matched_path() {
                         matched.lock().unwrap().push(uri.path().to_owned());
                     }
 
+                    if let Some(nested) = request.extensions().get::<axum::extract::NestedPath>() {
+                        matched
+                            .lock()
+                            .unwrap()
+                            .push(format!("nested {}", nested.as_str()));
+                    }
+
                     next.run(request).await
                 }
             },
@@ -545,8 +552,10 @@ async fn the_route_sees_its_own_matched_path() {
     };
     let api = router().layer(probe);
     let tools = Tools::new(Api::openapi(), api.clone()).all();
-    let url = quoll::test::spawn(api.merge(tools.mcp("/mcp").unwrap())).await;
-    let (client, _) = client(&format!("{url}/mcp"), None, &[]).await;
+    // The app nests the endpoint: the route's request is not nested, whatever the MCP request was.
+    let app = axum::Router::new().nest("/{tenant}", api.merge(tools.mcp("/mcp").unwrap()));
+    let url = quoll::test::spawn(app).await;
+    let (client, _) = client(&format!("{url}/acme/mcp"), None, &[]).await;
 
     call(&client, "schemes_request_id", json!({}))
         .await
@@ -736,6 +745,72 @@ async fn a_slow_route_answers_the_503_of_the_deadline_as_an_error_of_the_tool() 
     assert_eq!(
         problem["detail"],
         "the server took longer than 300ms to answer"
+    );
+}
+
+#[tokio::test]
+async fn a_tools_deadline_counts_from_the_mcp_requests_start() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let api = router().merge(tools().all().mcp("/mcp").expect("the endpoint is served"));
+    let served = server::builder()
+        .with(server::timeout(Duration::from_secs(1)))
+        .into_router(api);
+    let url = quoll::test::spawn(served).await;
+    let address = url.trim_start_matches("http://");
+    let body = tools_call("schemes_slow", json!({})).to_string();
+    let started = std::time::Instant::now();
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+
+    // The client sends its body 600 ms after its head, which the endpoint reads whole before the call.
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAccept: application/json, text/event-stream\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+
+    stream.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    stream.write_all(body.as_bytes()).await.unwrap();
+
+    let mut answer = Vec::new();
+    let mut buffer = [0; 4096];
+
+    while !String::from_utf8_lossy(&answer).contains("isError") {
+        let read = stream.read(&mut buffer).await.unwrap();
+
+        assert!(read > 0, "{}", String::from_utf8_lossy(&answer));
+        answer.extend_from_slice(&buffer[..read]);
+    }
+
+    // The route's 503 comes at the request's deadline, 1 s from its start, not 1 s from the call's.
+    assert!(String::from_utf8_lossy(&answer).contains("503"));
+    assert!(
+        started.elapsed() < Duration::from_millis(1300),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn an_endpoint_nested_under_a_parameter_gives_the_route_its_own_path() {
+    // The app nests its api and the endpoint under `/{id}`: the route of `books_get` reads its own `id`, not the
+    // nest's, though axum adds the nest's parameters to the route's.
+    let api = router().merge(tools().all().mcp("/mcp").expect("the endpoint is served"));
+    let url = quoll::test::spawn(axum::Router::new().nest("/{id}", api)).await;
+    let response = post_at(
+        &format!("{url}/7/mcp"),
+        &tools_call("books_get", json!({ "id": 1 })),
+        &[(http::header::AUTHORIZATION, "Bearer secret")],
+    )
+    .await;
+    let result = answer(response).await;
+
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    assert_eq!(
+        serde_json::from_str::<Value>(result["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()["id"],
+        1
     );
 }
 

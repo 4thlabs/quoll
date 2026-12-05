@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{MatchedPath, OriginalUri};
+use axum::extract::{MatchedPath, NestedPath, OriginalUri};
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -77,10 +77,12 @@ impl Tools {
     ///
     /// - Each `tools/call` goes to the route, as [`call`](Self::call) does, with the MCP request's credentials of the
     ///   route's own schemes, a query scheme's key from its URL included, its `Host`, or its URI's authority when it
-    ///   has none, as over HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions:
-    ///   the route reads the `RequestId` of `server::request_id`, and is bounded by the deadline of
-    ///   `server::timeout`, past which it answers its 503 as an error of the tool.
-    /// - The paths axum matched for the MCP request are left out, so that a layer of the api sees the route's own.
+    ///   has none, as over HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions: the route reads the
+    ///   `RequestId` of `server::request_id`. A tool that is no stream is bounded by the deadline of
+    ///   `server::timeout`, counted from the MCP request's start, past which it answers its 503 as an error of the
+    ///   tool; a stream tool by its window alone, its head included.
+    /// - The paths axum matched for the MCP request, and the path it is nested under, are left out, so that a layer of
+    ///   the api sees the route's own.
     /// - A stream tool sends a progress notification per item, when the call asks for them.
     /// - `initialize` gives the api's doc, the document's `info.description`, as the endpoint's `instructions`, which a
     ///   client gives its model.
@@ -128,7 +130,10 @@ impl Tools {
     /// that holds a character a request's path does not name as it is, a space, a `?`, a `#`, a `%` or a `"`,
     /// and of [`ErrorKind::NoIssuer`] for an `openid` scheme of an exposed route whose URL does not end in
     /// `/.well-known/openid-configuration`, from which no issuer is read.
-    pub fn mcp(self, path: &str) -> Result<Router, Error> {
+    pub fn mcp(self, path: impl Into<String>) -> Result<Router, Error> {
+        let path = path.into();
+        let path = path.as_str();
+
         check_path(path)?;
 
         let exposed: Vec<Arc<Tool>> = self.exposed().cloned().collect();
@@ -636,14 +641,17 @@ impl ServerHandler for Bridge {
 }
 
 /// The caller of a call made through `request`, the MCP request: its headers, its query, its host, the authority of
-/// its URI when it has no `Host`, as over HTTP/2, and its extensions, but the paths axum matched for it, which would be
-/// joined to the route's.
+/// its URI when it has no `Host`, as over HTTP/2, and its extensions, but the paths axum matched for it and the path it
+/// is nested under, which would be joined to the route's.
 fn caller(request: &Parts) -> Caller {
     let mut extensions = request.extensions.clone();
     let host = auth::authority(request).and_then(|host| HeaderValue::from_str(host.as_str()).ok());
 
+    // What axum wrote of the MCP request's own path: the route's request has its own, and is not nested. The nest's
+    // path parameters stay, as axum does not name their type, but a route reads its own by name.
     extensions.remove::<MatchedPath>();
     extensions.remove::<OriginalUri>();
+    extensions.remove::<NestedPath>();
     Caller::new(
         request.headers.clone(),
         request.uri.query().unwrap_or_default().to_owned(),

@@ -144,18 +144,12 @@ pub(super) async fn run(
         Err(mistake) => return Output::mistake(mistake),
     };
     // The deadline of the caller's request bounds a route that does not stream as `server::timeout` bounds it over
-    // HTTP: an MCP call answers its head at once, so that the layer never bounds what the route does. A stream's
-    // window bounds its whole call instead.
-    let deadline = request
-        .extensions()
-        .get::<Timeout>()
-        .map(|&Timeout(duration)| duration);
+    // HTTP, from the request's start: an MCP call answers its head at once, so that the layer never bounds what the
+    // route does. A stream's window bounds its whole call instead.
+    let deadline = request.extensions().get::<Timeout>().copied();
 
     let (Some(stream), Some((most, wait))) = (tool.stream, window) else {
-        return match bounded(deadline, async { read(send(router, request).await).await }).await {
-            Ok(output) => output,
-            Err(deadline) => read(past_deadline(deadline)).await,
-        };
+        return read_answer(send(router, request), deadline).await;
     };
 
     // The window starts with the call.
@@ -196,10 +190,10 @@ async fn read_window(
         }
 
         if !status.is_success() || !streams {
-            return read(response).await;
+            return read(response, Some(until)).await;
         }
 
-        let chunks = chunks_until(response.into_body(), until);
+        let chunks = chunks_until(response.into_body(), Some(until));
 
         match stream {
             Stream::Events => {
@@ -224,18 +218,20 @@ async fn read_window(
     }
 }
 
-/// The chunks of `body` that come before `until`; after it, none, and the stream stays pending, so that the window's
-/// deadline ends the call. tokio's `Timeout` polls its future before its clock: a source that is always ready would
-/// hold the call past the window.
+/// The chunks of `body` that come before `until`, when it is given; after it, none, and the stream stays pending, so
+/// that the deadline around the read ends the call. tokio's `Timeout` polls its future before its clock: a source that
+/// is always ready would hold the call past its deadline.
 fn chunks_until(
     body: Body,
-    until: Instant,
+    until: Option<Instant>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, axum::Error>> + Unpin {
     let mut chunks = body.into_data_stream();
 
-    futures_util::stream::poll_fn(move |cx| match Instant::now() >= until {
-        true => Poll::Pending,
-        false => chunks.poll_next_unpin(cx),
+    futures_util::stream::poll_fn(move |cx| {
+        match until.is_some_and(|until| Instant::now() >= until) {
+            true => Poll::Pending,
+            false => chunks.poll_next_unpin(cx),
+        }
     })
 }
 
@@ -474,23 +470,28 @@ async fn send(mut router: Router, request: Request<Body>) -> Response {
     response
 }
 
-/// What `answer` gives, or the `deadline` it passed when there is one and `answer` comes later.
-async fn bounded<T>(
-    deadline: Option<Duration>,
-    answer: impl Future<Output = T>,
-) -> Result<T, Duration> {
-    let Some(deadline) = deadline else {
-        return Ok(answer.await);
+/// The output of a call that is no stream: `head`, the route's answer, and its body, by the `deadline` of the caller's
+/// request when it has one, past which the call answers the deadline's 503. The body is read through a source that
+/// stops at the deadline, so that a body always ready cannot hold the call.
+async fn read_answer(head: impl Future<Output = Response>, deadline: Option<Timeout>) -> Output {
+    let Some(Timeout {
+        duration,
+        until: Some(until),
+    }) = deadline
+    else {
+        return read(head.await, None).await;
     };
 
-    tokio::time::timeout(deadline, answer)
-        .await
-        .map_err(|_| deadline)
+    match tokio::time::timeout_at(until, async { read(head.await, Some(until)).await }).await {
+        Ok(output) => output,
+        Err(_) => read(past_deadline(duration), None).await,
+    }
 }
 
-/// The output of `response`, its body read whole. A server error the crate has not logged is logged here, as
-/// `server::trace` would log it over HTTP: the MCP request it comes in answers 200.
-async fn read(response: Response) -> Output {
+/// The output of `response`, its body read whole, the chunks that come before `until` when it is given: the deadline
+/// around the read ends it after. A server error the crate has not logged is logged here, as `server::trace` would
+/// log it over HTTP: the MCP request it comes in answers 200.
+async fn read(response: Response, until: Option<Instant>) -> Output {
     let status = response.status();
 
     if status.is_server_error() && response.extensions().get::<Logged>().is_none() {
@@ -500,10 +501,17 @@ async fn read(response: Response) -> Output {
         );
     }
 
-    let bytes = match axum::body::to_bytes(response.into_body(), usize::MAX).await {
-        Ok(bytes) => bytes,
-        Err(error) => return Output::failed_after(status, format!("the answer was cut: {error}")),
-    };
+    let mut chunks = chunks_until(response.into_body(), until);
+    let mut bytes = Vec::new();
+
+    while let Some(chunk) = chunks.next().await {
+        match chunk {
+            Ok(chunk) => bytes.extend_from_slice(&chunk),
+            Err(error) => {
+                return Output::failed_after(status, format!("the answer was cut: {error}"));
+            }
+        }
+    }
 
     match bytes.is_empty() {
         true => Output::answered(status, status_text(status)),
@@ -715,6 +723,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_answer_that_is_no_stream_is_read_within_the_window() {
+        // A 500, and a 200 of another type, whose body is always ready: read whole, it would never yield.
+        let (sent, received) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime");
+
+            runtime.block_on(async {
+                let error = async {
+                    Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(always(b"x"))
+                        .expect("a response")
+                };
+                let other = async {
+                    Response::builder()
+                        .header(CONTENT_TYPE, "text/plain")
+                        .body(always(b"x"))
+                        .expect("a response")
+                };
+                let wait = Duration::from_millis(100);
+                let error = window_of(error, Stream::Events, 5, wait, &mut NoProgress).await;
+                let other = window_of(other, Stream::Events, 5, wait, &mut NoProgress).await;
+
+                let _ = sent.send((json_of(&error), json_of(&other)));
+            });
+        });
+
+        let (error, other) = received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the windows end on time");
+
+        assert_eq!(error, json!({ "items": [], "ended": false }));
+        assert_eq!(other, json!({ "items": [], "ended": false }));
+    }
+
+    #[test]
+    fn an_answer_always_ready_is_read_within_the_deadline() {
+        // A call that is no stream, under a deadline of 100 ms, whose body is always ready.
+        let (sent, received) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime");
+
+            runtime.block_on(async {
+                let duration = Duration::from_millis(100);
+                let deadline = Timeout {
+                    duration,
+                    until: Some(Instant::now() + duration),
+                };
+                let head = async { Response::new(always(b"x")) };
+                let output = read_answer(head, Some(deadline)).await;
+
+                let _ = sent.send(output.status());
+            });
+        });
+
+        let status = received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the call ends at its deadline");
+
+        assert_eq!(status, Some(StatusCode::SERVICE_UNAVAILABLE));
+    }
+
     #[tokio::test]
     async fn a_head_that_comes_after_the_window_gives_an_empty_window() {
         let late = async {
@@ -767,12 +846,13 @@ mod tests {
             let wait = Duration::from_millis(100);
 
             runtime.block_on(async {
-                // Blank lines, which hold no item, and items under a `max_items` that is never reached.
+                // Blank lines, which hold no item, and items always ready, 10 000 at most, so that the memory of the
+                // test does not depend on the runner: the window or `max_items` ends it, never the stream.
                 let blank = answered(Stream::JsonLines, always(b"\n"));
                 let blank = window_of(blank, Stream::JsonLines, 5, wait, &mut NoProgress).await;
                 let items = answered(Stream::JsonLines, always(b"{\"id\":1}\n"));
                 let items =
-                    window_of(items, Stream::JsonLines, usize::MAX, wait, &mut NoProgress).await;
+                    window_of(items, Stream::JsonLines, 10_000, wait, &mut NoProgress).await;
 
                 // A window already over reads none of the items ready at once.
                 let ready = answered(Stream::JsonLines, always(b"{\"id\":1}\n"));

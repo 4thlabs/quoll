@@ -127,7 +127,7 @@ impl Detached {
             bound: parts
                 .extensions
                 .get::<Timeout>()
-                .map_or(BOUND, |timeout| timeout.0),
+                .map_or(BOUND, |timeout| timeout.duration),
         }
     }
 

@@ -149,7 +149,11 @@ pub struct Tools {
     router: Router,
     chosen: Chosen,
     limits: Limits,
-    #[cfg(feature = "mcp")]
+    /// The origins the MCP endpoint allows, which [`Tools::allowed_origins`] sets.
+    #[cfg_attr(
+        not(feature = "mcp"),
+        expect(dead_code, reason = "only the MCP endpoint checks an `Origin`")
+    )]
     origins: Option<crate::server::Origins>,
 }
 
@@ -184,7 +188,6 @@ impl Tools {
                 max_items: MAX_ITEMS,
                 max_wait: MAX_WAIT,
             },
-            #[cfg(feature = "mcp")]
             origins: None,
         }
     }
