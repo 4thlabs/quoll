@@ -21,6 +21,8 @@ tracing-subscriber = "0.3"
 notes-api = { path = "../api", features = ["client"] }
 reqwest = { version = "0.13", default-features = false }
 serde_json = "1"
+# The server run on its pipes, as an agent runs it with `--stdio`.
+tokio = { version = "1", features = ["io-util", "process"] }
 
 [lints]
 workspace = true

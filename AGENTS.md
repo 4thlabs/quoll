@@ -60,8 +60,10 @@ cargo quoll dev                                                    # the notes s
 ## Layout
 
 - `quoll/`: the crate users depend on. Its features `server` (axum), `client` (reqwest) and `mcp` (`server` and rmcp)
-  are each off by default. `quoll::tools`, with `server`, gives the routes to agents as tools, and its MCP endpoint
-  needs `mcp`: its spec is the section "Tools for agents" of `docs/spec.md`.
+  are each off by default. `quoll::tools`, with `server`, gives the routes to agents as tools, and its MCP server,
+  over HTTP or stdio, needs `mcp`: its spec is the section "Tools for agents" of `docs/spec.md`. Its test of stdio,
+  `tests/stdio.rs`, runs its own binary as the child whose stdout carries MCP, so it has no libtest harness: a new
+  test goes in the list of its `main`.
 - `quoll-macros/`: the proc macro behind `quoll::api!`. `quoll` re-exports it, and users never name it.
 - `quoll-cache/`: values kept in memory, `Cache` and its builder, with no dependency on `quoll`. Users depend on it
   from git, at the same tag as `quoll`. `quoll`'s feature `server` depends on it, for `From<quoll_cache::Error>`. Its

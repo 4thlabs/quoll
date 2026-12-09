@@ -52,7 +52,8 @@ client = [
     "dep:tracing",
     "dep:url",
 ]
-# `tools::Tools::mcp`: the tools of a contract served as MCP, over streamable HTTP, on the server's own router.
+# `tools::Tools::mcp` and `stdio`: the tools of a contract served as MCP, over streamable HTTP on the server's own
+# router, or on stdin and stdout.
 mcp = [
     "server",
     "dep:rmcp",
@@ -91,9 +92,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "s
 reqwest-middleware = { version = "0.5", optional = true }
 # What `client::trace` is built on, out of every public signature.
 reqwest-tracing = { version = "0.7", optional = true }
-# The MCP endpoint of `tools`, its protocol and its transport, out of every public signature.
+# The MCP server of `tools`, its protocol and its two transports, out of every public signature.
 rmcp = { version = "3.12", default-features = false, features = [
     "server",
+    "transport-io",
     "transport-streamable-http-server",
 ], optional = true }
 # The schemas of the OpenAPI document, which every type of a contract has, whatever the features.
@@ -137,9 +139,11 @@ hyper = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "json"] }
 reqwest-middleware = "0.5"
-# The real client of MCP, which the tests of `tools::Tools::mcp` call the endpoint with.
+# The real client of MCP, which the tests of `tools::Tools::mcp` call the endpoint with, and those of `stdio` a child
+# process's pipes.
 rmcp = { version = "3.12", default-features = false, features = [
     "client",
+    "transport-async-rw",
     "transport-streamable-http-client-reqwest",
 ] }
 # A format that writes the length of a map, which the fixed fields of a body keep exact.
@@ -149,7 +153,17 @@ serde_json = "1"
 # The directories of a page, made for a test and removed after it.
 tempfile = "3"
 # `test-util` pauses the time of the tests that wait, those of `client::follow` among them.
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
+# `process` runs the server of `tests/stdio.rs` as a child process, on its pipes.
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "sync",
+    "test-util",
+    "time",
+] }
 # The logs the tests read through `log::Scrubbed`, in each format of the fmt layer, and the events they write.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt", "json", "std"] }
@@ -157,3 +171,10 @@ trybuild = "1"
 
 [lints]
 workspace = true
+
+# The server of MCP on stdio runs in a child process, this test's own binary, whose stdout carries the protocol
+# alone: libtest's harness would write there first.
+[[test]]
+name = "stdio"
+harness = false
+required-features = ["mcp"]

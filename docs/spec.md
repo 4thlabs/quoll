@@ -2,7 +2,7 @@
 # The REST contract
 
 > [!NOTE]
-> **Validated** by the maintainer on 2026-12-05.
+> **Validated** by the maintainer on 2026-12-09.
 
 A modern, type-safe REST toolkit for Rust: from a client for any API to the server behind your frontend. A REST contract written once in Rust, from which a macro generates a server on axum, a client on reqwest and an OpenAPI 3.1 document; the document feeds whatever generator of OpenAPI the frontend chooses, orval, openapi-typescript, hey-api, Kiota..., which `cargo quoll` runs. No UI. It takes the REST spec of the C++ Quoll, now [quoll-http](https://github.com/4thlabs/quoll-http), as its model.
 
@@ -169,6 +169,7 @@ Decided by the maintainer:
 - **2026-12-05**, a stream tool's window bounds the whole call ([#160](https://github.com/4thlabs/quoll/issues/160), option A of its window study): the route's head, the body and each progress notification run under one `timeout_at(until, ..)`, over MCP and through `call()` alike, the items in a list outside it, so that the deadline keeps them; the chunks stop at `until`, as tokio's timeout polls its future before its clock; a head that has not come by the window's end gives an empty window; notifications stay awaited, a slow client reading fewer items; `max_items` keeps no ceiling; rejected: a bound per await, which four rounds of review found one more of each time, and a notification sent without waiting, which rmcp has no public way to do.
 - **2026-12-05**, what `Tools::call` takes from its caller ([#160](https://github.com/4thlabs/quoll/issues/160), option A of its caller study): `call(name, arguments: impl Serialize, caller: &http::request::Parts) -> Output`, read by the rule of the MCP endpoint, one `Caller::of`: the headers, the URI's query, `Host` or else the URI's authority, as HTTP/2 sends it, and the extensions but the paths axum matched and the path the request is nested under, so that a call made in a handler gets its `RequestId` and ends at its deadline; a call outside a request passes `Request::new(()).into_parts()`; a contract's fixed header that a scheme of the route reads is dropped for the caller's, as the macro refuses it for the schemes it knows, and the macro still takes a fixed `Origin` or `Sec-Fetch-*` on a cookie route, which the bridge drops; rejected: `&HeaderMap`, whose HTTP/2 caller has no host and whose query key and extensions cannot be passed; filling `Host` from a setting, one host for every request; a `Caller` type from both, which keeps the hole; the fixed value as the caller's fallback, which breaks a cookie scheme's origin check header by header. Supersedes the `caller: &HeaderMap` of the 2026-12-04 entry.
 - **2026-12-05**, a tool call's end and its output's shape are each computed once ([#160](https://github.com/4thlabs/quoll/issues/160), option A of its time study): the end before anything is sent, from the stream's window and, in a handler or for a tool that is no stream, the caller's deadline, the earlier winning, an end already past sending nothing and giving the end's own answer; the shape from the route's head alone, every 4xx and 5xx an error with its body read, a stream route's 2xx of a type the client does not read as its stream an error, its body unread; the cut filling the shape, a call with no head yet giving the end's own answer, the deadline's 503 for a stream tool in a handler too; the end polled before the call, as tower-http and reqwest poll their deadline, and one reader for every body; a call's arguments of `null` are `{}`, as an MCP call with no arguments; rejected: the per-path bound, whose copies four reviews in a row found disagreeing, and letting the route's own `server::timeout` cut it, gRPC's way, which bounds the head alone and polls the route past an end already passed; it supersedes the one `timeout_at` of the window's entry above, as tokio's timeout polls the call before its clock. The same day, each rule of the bridge is written once (`docs/CODING_RULES.md`): the window's arguments, the exposed tool by name, a caller's credentials, a scheme's places and reads, read-only, the challenge of a 401, the 413 of a body, the stream types the client reads and the status of a stream's problem each have one owner.
+- **2026-12-09**, the tools are served as MCP on stdin and stdout too, `Tools::stdio(self, caller: http::request::Parts)`, under the feature `mcp`, with rmcp's `transport-io` ([#203](https://github.com/4thlabs/quoll/issues/203)), as [Tools for agents](#tools-for-agents) says: an app's own command line is the MCP server of an agent that runs it as a child process, which alone reaches it, through its pipes, where a port on localhost is reachable by every process of the user, a token included; the caller is given once, as `Tools::call` takes one, and every call is made as it, the routes' own authentication applying; the same bridge as `.mcp(path)`, so that the handshake, the tool list, the hints, progress, the window and cancellation are the same, and what only HTTP has does not apply; one feature for MCP whatever the transport, with no new feature and no new row of CI. The entry of 2026-12-02 rejected orval's generated server, which calls the API with one key for every user, not this transport.
 
 ## Stack and crates
 
@@ -846,7 +847,7 @@ The JavaScript side follows conventions, with no plugin of quoll for now:
 
 ## Tools for agents
 
-`quoll::tools` gives the routes of a contract to an LLM agent, as tools. It reads them from `Api::openapi()`, the document orval reads, and calls them on the server's own router, in process: a tool cannot drift from its route, and the route's own authentication, scopes, validation and errors apply. It is written with the feature `server`; the MCP endpoint needs `mcp`.
+`quoll::tools` gives the routes of a contract to an LLM agent, as tools. It reads them from `Api::openapi()`, the document orval reads, and calls them on the server's own router, in process: a tool cannot drift from its route, and the route's own authentication, scopes, validation and errors apply. It is written with the feature `server`; MCP, over HTTP or stdio, needs `mcp`.
 
 ```rust,ignore
 let api = notes_server::router(app);
@@ -866,6 +867,7 @@ server.serve("0.0.0.0:8080", api.merge(tools.mcp("/mcp")?)).await?;
 - **What is passed on** to the route: the caller's credentials of the route's own schemes, each once, by one function, `Credentials::of`, which the MCP gate reads too: `Authorization`, a header scheme's header, the whole `Cookie` as written, and the pairs of a query scheme; then `Host`, or the authority of the URI of an HTTP/2 request, `Origin` and `Sec-Fetch-Site`, so that a cookie route's origin check holds; a header argument wins over the caller's header of its name, except on a route of a cookie scheme, where `Origin` and `Sec-Fetch-Site` are places its scheme reads. The places the route's schemes read hold the caller's credentials alone: the bridge empties them in the request the arguments wrote, then adds what `Credentials::of` gives, so that a key the model writes there, as a query struct written whole can, never reaches the scheme. `call()` and the MCP endpoint read their caller by one rule, `Caller::of`, from the head of its request: the route gets the pairs of the caller's URL whose key is one of its query schemes', as they are written, so that its scheme reads and refuses them, and a clone of every extension of the caller's request, its `RequestId` included, but the paths axum matched for it, its path parameters and the path it is nested under, so that the route reads its own parameters alone; out of a request, the caller is the head of an empty one, `Request::new(()).into_parts()`. A header a scheme of the route reads is never fixed: the macro refuses it for quoll's and the contract's schemes, and for an app's own scheme the bridge drops the contract's value and passes the caller's, never falling back on it. A call is bounded as the time bound of a call says; a server error the route answers is logged at `ERROR`, as `server::trace` logs it over HTTP.
 - **The MCP endpoint**, `.mcp(path)`, is a router to merge at the root: stateless, its answers in server-sent events, one progress notification per item of a stream, and the document's `info.description` as the `instructions` of `initialize`. Its hints come from the method: `GET` and `HEAD` read only, `DELETE` destructive, `GET`, `HEAD`, `PUT` and `DELETE` idempotent, and no `destructiveHint` for a `POST`, a `PUT` or a `PATCH`, which MCP reads as destructive. It checks no `Host`, as a public server is called by its own name, and no `Origin` by default, against the MUST of MCP's transport: Claude's testing page warns that a strict check refuses Anthropic's requests, the origins of Claude.ai and ChatGPT are not known, and after a DNS rebinding the attacker's page holds no token and gets no cookie of the victim's, so it reaches only the routes that need no credential, as it does on the API itself. `.allowed_origins(origins)` lists the pages that may call it, as `server::cors` parses them, `https://*.example.com` included: any other `Origin` gets a 403 problem, before anything else, and an empty list refuses every browser.
 - **OAuth.** When an exposed route takes an `openid` scheme, the endpoint serves RFC 9728's metadata at `/.well-known/oauth-protected-resource<path>`, built from the resource as section 3.1 says, a path's final slash kept and the path `/` adding nothing, its issuer the discovery URL less `/.well-known/openid-configuration` and its scopes those of the exposed routes. A `tools/call` request of such a route, read as rmcp reads a message, that is not public and carries no credential of its schemes, what `Credentials::of` gives the route read as each scheme reads it, an openid one a `Bearer` alone, is answered 401, unless rmcp refuses its head with its 406 or its 415, which come first, with `WWW-Authenticate: Bearer resource_metadata="…", scope="…"`, so that a client signs its user in; every other message passes. The URL is `https://` and the `Host`, `http://` for a loopback host. Each tool carries its `securitySchemes` in `_meta`, and a 401 of an openid route the challenge in `_meta["mcp/www_authenticate"]`, which ChatGPT reads. `.mcp` refuses a path axum cannot serve, with a parameter or with a character a request does not name as it is, and an openid scheme whose URL is not a discovery URL. The Origin check does not apply to the metadata, which a page reads only when `server::cors` lists it.
+- **Over stdio**, `.stdio(caller)` serves the same bridge on stdin and stdout, until stdin closes, when its future ends with `Ok(())`: the server of an agent that runs the app's command line as a child process. Every call is made as `caller`, the head of a request holding the user's credentials, read by `Caller::of` as `call()` reads its own, and a route it cannot reach answers its 401 or 403 as an error of the tool. `initialize`, the tool list, the hints, the progress of a stream, the window and cancellation are those of `.mcp(path)`; the `Origin` check, the 401 of the gate, the metadata of RFC 9728 and the challenge in `_meta` are HTTP's alone and do not apply. A tool that is no stream has no end, as out of a request: the client cancels a call it gives up on. stdout carries the protocol alone while it serves, and the app writes its logs to stderr. Its error is an `io::Error`: a first message that is not `initialize`, an answer that cannot be written, or the server's task failing.
 
 ## A complete example
 
@@ -1255,8 +1257,16 @@ impl AdminServer for App {
 `server/src/main.rs`
 
 ```rust
+use axum::http::Request;
+use axum::http::header::AUTHORIZATION;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // An agent that runs this binary as its MCP server, `notes-server --stdio`, gets the tools on its pipes alone.
+    if std::env::args().nth(1).as_deref() == Some("--stdio") {
+        return stdio().await;
+    }
+
     // Every line the subscriber writes goes through `Scrubbed`, which takes the secrets out of it.
     tracing_subscriber::fmt()
         .with_writer(|| quoll::log::Scrubbed::new(std::io::stdout()))
@@ -1290,6 +1300,33 @@ async fn main() -> anyhow::Result<()> {
 
     // Until Ctrl-C or SIGTERM, then up to 5 s for the requests it serves.
     server.serve("0.0.0.0:8080", api.merge(mcp)).await?;
+    Ok(())
+}
+
+/// The tools on stdin and stdout, every call made as a demo user, until the agent closes stdin. stdout carries MCP
+/// alone: the logs go to stderr, and nothing is printed.
+async fn stdio() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(|| quoll::log::Scrubbed::new(std::io::stderr()))
+        .init();
+
+    let app = notes_server::App::in_memory();
+    let user = app
+        .store
+        .add_user("demo", notes_server::random_hex())
+        .await?;
+
+    // An app's own command line gives the token of its signed-in user, which it keeps: this one opens a session.
+    let token = app.sessions.open(user);
+    let (mut caller, ()) = Request::new(()).into_parts();
+
+    caller
+        .headers
+        .insert(AUTHORIZATION, format!("Bearer {token}").parse()?);
+
+    let api = notes_server::router(app);
+
+    notes_server::tools(&api)?.stdio(caller).await?;
     Ok(())
 }
 ```

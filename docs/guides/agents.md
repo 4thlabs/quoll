@@ -9,7 +9,8 @@ Two ways to use it:
 - **An LLM API**: `definitions()` writes the tool list for the Messages API or OpenAI's, and `call()` runs the tool
   calls the model asks for.
 - **MCP**: `.mcp("/mcp")` serves the tools on the server, for ChatGPT, Claude.ai, Claude Code or the Messages API's
-  MCP connector. It needs the feature `mcp`.
+  MCP connector. `.stdio(caller)` serves them on stdin and stdout, for an agent that runs the app's command line.
+  Both need the feature `mcp`.
 
 ```toml
 [dependencies]
@@ -516,3 +517,76 @@ the metadata of OAuth, which a page reads only when `server::cors` lists it.
 
 A cookie route keeps its own origin check, whatever the list: a call that sends a cookie from another site is the
 route's 403.
+
+## MCP over stdio
+
+An agent on the user's machine, as Claude Code, can run the app's own command line as its MCP server, a child
+process that speaks MCP on its stdin and stdout. Only that agent reaches it, through its pipes. A port on localhost
+is open to every process of the user, other agents included, and a token does not keep them out: they can read it.
+
+```rust,no_run
+# use quoll::tools::Tools;
+# use quoll::{Authenticate, Bearer, Error, Response, Result};
+# quoll::api! {
+#     /// Notes, kept per user.
+#     pub api Api = "/api";
+#     #[auth(Bearer)]
+#     pub group Notes {
+#         /// A note of the caller, by its id.
+#         GET "/notes/{id}" => get(id: i64) -> String;
+#     }
+# }
+# struct App;
+# impl Authenticate<Bearer> for App {
+#     type Caller = String;
+#     async fn authenticate(&self, token: String) -> Result<String> {
+#         match token.as_str() {
+#             "ana-token" => Ok("ana".into()),
+#             _ => Err(Error::unauthorized("unknown or expired token")),
+#         }
+#     }
+# }
+# impl NotesServer for App {
+#     async fn get(&self, user: &String, id: i64) -> Result<Response<String>> {
+#         Ok(Response::new(format!("note {id} of {user}")))
+#     }
+# }
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // stdout carries MCP alone: the logs go to stderr.
+    tracing_subscriber::fmt()
+        .with_writer(|| quoll::log::Scrubbed::new(std::io::stderr()))
+        .init();
+
+    // The user's own token, which the command line keeps once they sign in.
+    let (mut caller, ()) = http::Request::new(()).into_parts();
+
+    caller.headers.insert("authorization", "Bearer ana-token".parse()?);
+
+    let api = Api::router(ApiServices { notes: App });
+
+    Tools::new(Api::openapi(), api).all().stdio(caller).await?;
+    Ok(())
+}
+```
+
+The agent runs it with a command of its config, `claude mcp add notes -- notes-server --stdio` for Claude Code.
+`.stdio` serves until the agent closes stdin, then its future ends with `Ok(())`.
+
+- **One caller**: every call is made as `caller`, the head of a request, as `call()` takes it. The route's own
+  authentication reads its credentials, and a route it cannot reach answers its `401` or `403` as an error of the
+  tool. The server goes on.
+- **The same server as `.mcp`**: `initialize` gives the instructions, `tools/list` the same tools with the same hints,
+  a stream sends its progress and stops at its window, and an unknown tool is the error `-32602`.
+- **What only HTTP has does not apply**: the `Origin` check of `allowed_origins`, the `401` that starts a sign-in, the
+  metadata of OAuth and the challenge in a result's `_meta`.
+- **No deadline**: a tool that is no stream has no end, as a call out of a request. A call that the client cancels
+  ends.
+- **stdout is the protocol's**: nothing else may write there while it serves, not even a `println!`. Write the logs
+  to stderr.
+
+Build `caller` for the session: a head kept after its request keeps its deadline, which has passed, and every call
+would answer a `503`.
+
+The notes example serves its tools both ways: `/mcp` on its server, and `notes-server --stdio` for an agent, as a
+demo user.

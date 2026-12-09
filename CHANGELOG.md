@@ -17,6 +17,11 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.16.0" }
 
 ## [Unreleased]
 
+### Added
+
+- **The tools served as MCP over stdio**: `Tools::stdio(caller)`, with the feature `mcp`, for an agent that runs the
+  app's own command line, every call made as `caller` ([#203](https://github.com/4thlabs/quoll/issues/203)).
+
 ## [0.16.0] - 2026-12-05
 
 ### Added

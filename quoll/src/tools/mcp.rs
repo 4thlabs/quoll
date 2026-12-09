@@ -3,6 +3,8 @@
 //!
 //! rmcp serves the protocol, stateless and with server-sent events, its own `Host` and `Origin` checks off. quoll's
 //! gate runs before it: the app's own `Origin` check, then the 401 of a protected tool called with no credential.
+//!
+//! The same server, [`Bridge`], serves them over stdio too, in [`stdio`], with no gate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -38,6 +40,8 @@ use crate::__private::auth;
 use crate::server::InvalidOrigin;
 use crate::server::Origins;
 use crate::server::body_limit::{BodyLimit, too_large};
+
+mod stdio;
 
 /// The most an MCP request holds, which the gate reads whole for a `tools/call`: rmcp's own bound.
 const REQUEST_LIMIT: usize = 4 * 1024 * 1024;
@@ -140,24 +144,12 @@ impl Tools {
 
         let exposed = self.exposed();
         let signs_in = SignIn::of(&self.catalog, &exposed, path)?;
-        let tools = exposed
-            .iter()
-            .map(|tool| definition(tool, self.limits))
-            .collect();
-        let shared = Arc::new(Shared {
-            catalog: Arc::clone(&self.catalog),
-            router: self.router,
-            limits: self.limits,
-            exposed: exposed.clone(),
-            tools,
-            sign_in: signs_in.clone(),
-        });
         let gate = Arc::new(Gate {
-            origins: self.origins,
+            origins: self.origins.clone(),
             exposed,
             sign_in: signs_in.clone(),
         });
-        let bridge = Bridge(shared);
+        let bridge = Bridge::new(self, signs_in.clone(), None);
         let config = StreamableHttpServerConfig::default()
             .disable_allowed_hosts()
             .with_legacy_session_mode(false)
@@ -493,7 +485,7 @@ fn carries_credential(request: &Parts, tool: &Tool) -> bool {
         .any(|(_, scheme)| scheme.carried(&credentials))
 }
 
-/// What every call of the endpoint shares.
+/// What every call of the server shares.
 struct Shared {
     catalog: Arc<Catalog>,
     router: Router,
@@ -502,12 +494,36 @@ struct Shared {
     exposed: Exposed,
     /// Their definitions, as `tools/list` gives them.
     tools: Vec<McpTool>,
+    /// The sign-in of the endpoint over HTTP; none over stdio, which has no URL to point a client at.
     sign_in: Option<SignIn>,
+    /// The caller of every call over stdio; none over HTTP, where each MCP request's head is its call's caller.
+    caller: Option<Parts>,
 }
 
-/// The MCP server of the endpoint, which rmcp runs for each request.
+/// The MCP server of the tools, which rmcp runs for each request of the endpoint, or once over stdio.
 #[derive(Clone)]
 struct Bridge(Arc<Shared>);
+
+impl Bridge {
+    /// The server of `tools`'s exposed tools: over HTTP with the endpoint's `sign_in`, over stdio with `caller`.
+    fn new(tools: Tools, sign_in: Option<SignIn>, caller: Option<Parts>) -> Self {
+        let exposed = tools.exposed();
+        let definitions = exposed
+            .iter()
+            .map(|tool| definition(tool, tools.limits))
+            .collect();
+
+        Self(Arc::new(Shared {
+            catalog: tools.catalog,
+            router: tools.router,
+            limits: tools.limits,
+            exposed,
+            tools: definitions,
+            sign_in,
+            caller,
+        }))
+    }
+}
 
 /// The definition of `tool` that `tools/list` gives: its annotations from the method, and the `securitySchemes` of
 /// its route, which ChatGPT reads.
@@ -592,7 +608,11 @@ impl ServerHandler for Bridge {
         let Some(tool) = catalog::named(shared.exposed.iter(), &request.name) else {
             return Err(ErrorData::invalid_params(unknown_tool(&request.name), None));
         };
-        let parts = context.extensions.get::<Parts>();
+        // Over stdio, the caller `stdio` was given; over HTTP, the MCP request's head, which rmcp passes on.
+        let parts = shared
+            .caller
+            .as_ref()
+            .or_else(|| context.extensions.get::<Parts>());
         let caller = match parts {
             Some(parts) => Caller::of(parts),
             None => Caller::of(&http::Request::new(()).into_parts().0),

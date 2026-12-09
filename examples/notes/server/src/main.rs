@@ -1,5 +1,13 @@
+use axum::http::Request;
+use axum::http::header::AUTHORIZATION;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // An agent that runs this binary as its MCP server, `notes-server --stdio`, gets the tools on its pipes alone.
+    if std::env::args().nth(1).as_deref() == Some("--stdio") {
+        return stdio().await;
+    }
+
     // Every line the subscriber writes goes through `Scrubbed`, which takes the secrets out of it.
     tracing_subscriber::fmt()
         .with_writer(|| quoll::log::Scrubbed::new(std::io::stdout()))
@@ -33,5 +41,32 @@ async fn main() -> anyhow::Result<()> {
 
     // Until Ctrl-C or SIGTERM, then up to 5 s for the requests it serves.
     server.serve("0.0.0.0:8080", api.merge(mcp)).await?;
+    Ok(())
+}
+
+/// The tools on stdin and stdout, every call made as a demo user, until the agent closes stdin. stdout carries MCP
+/// alone: the logs go to stderr, and nothing is printed.
+async fn stdio() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(|| quoll::log::Scrubbed::new(std::io::stderr()))
+        .init();
+
+    let app = notes_server::App::in_memory();
+    let user = app
+        .store
+        .add_user("demo", notes_server::random_hex())
+        .await?;
+
+    // An app's own command line gives the token of its signed-in user, which it keeps: this one opens a session.
+    let token = app.sessions.open(user);
+    let (mut caller, ()) = Request::new(()).into_parts();
+
+    caller
+        .headers
+        .insert(AUTHORIZATION, format!("Bearer {token}").parse()?);
+
+    let api = notes_server::router(app);
+
+    notes_server::tools(&api)?.stdio(caller).await?;
     Ok(())
 }

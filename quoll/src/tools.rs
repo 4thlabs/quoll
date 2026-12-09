@@ -59,7 +59,7 @@
 //!
 //! An app that runs its own LLM loop gives the model [`Tools::definitions`] and runs each call with
 //! [`Tools::call`]. The feature `mcp` serves the tools as an MCP endpoint on the server's own router, with
-//! `Tools::mcp`.
+//! `Tools::mcp`, or on stdin and stdout, for an agent that runs the app as a child process, with `Tools::stdio`.
 //!
 //! ```
 //! use quoll::tools::{Format, Tools};
