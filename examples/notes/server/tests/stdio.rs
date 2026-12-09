@@ -1,8 +1,12 @@
 use std::process::Stdio;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+
+/// The longest the test waits for what the server does at once.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// The messages an agent sends first: the handshake, the tool list, then a call, each a JSON-RPC line.
 fn messages() -> Vec<Value> {
@@ -47,13 +51,20 @@ async fn an_agent_gets_the_tools_on_stdio() -> anyhow::Result<()> {
         stdin.write_all(format!("{message}\n").as_bytes()).await?;
     }
 
-    let mut answers = Vec::new();
+    let read = async {
+        let mut answers = Vec::new();
 
-    while answers.len() < 3 {
-        let line = stdout.next_line().await?.expect("an answer per request");
+        while answers.len() < 3 {
+            let line = stdout.next_line().await?.expect("an answer per request");
 
-        answers.push(serde_json::from_str::<Value>(&line)?);
-    }
+            answers.push(serde_json::from_str::<Value>(&line)?);
+        }
+
+        anyhow::Ok(answers)
+    };
+    let answers = tokio::time::timeout(PATIENCE, read)
+        .await
+        .expect("the server answers each request")?;
 
     assert_eq!(
         answers[0]["result"]["instructions"],
@@ -84,6 +95,11 @@ async fn an_agent_gets_the_tools_on_stdio() -> anyhow::Result<()> {
     assert_eq!(answers[2]["result"]["isError"], false);
 
     drop(stdin);
-    assert!(server.wait().await?.success());
+
+    let status = tokio::time::timeout(PATIENCE, server.wait())
+        .await
+        .expect("the server ends once its stdin closes")?;
+
+    assert!(status.success());
     Ok(())
 }

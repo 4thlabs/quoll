@@ -23,9 +23,9 @@ use rmcp::service::{NotificationContext, RunningService, ServiceError};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::{ClientHandler, RoleClient, ServiceExt};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStderr, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// The token of the child's caller, empty for none: set, the binary is the child.
 const TOKEN: &str = "QUOLL_STDIO_TOKEN";
@@ -33,6 +33,9 @@ const TOKEN: &str = "QUOLL_STDIO_TOKEN";
 /// What the route `hang` writes on stderr when it starts, and when its call is dropped.
 const HANG_STARTED: &str = "hang: started";
 const HANG_DROPPED: &str = "hang: dropped";
+
+/// What the route `stop` tells the child, whose server then ends with stdin still open.
+static STOP: Notify = Notify::const_new();
 
 /// The longest a test waits for what the child does at once.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -54,6 +57,8 @@ quoll::api! {
         GET "/feed" => feed() -> Events<String>;
         /// Never answers.
         GET "/hang" => hang() -> String;
+        /// Ends the child's server, as an app ends it on a signal.
+        GET "/stop" => stop() -> String;
     }
 
     #[auth(Login)]
@@ -116,6 +121,11 @@ impl FeedsServer for App {
         eprintln!("{HANG_STARTED}");
         std::future::pending().await
     }
+
+    async fn stop(&self) -> Result<Response<String>> {
+        STOP.notify_one();
+        Ok(Response::new("stopping".into()))
+    }
 }
 
 impl AccountServer for App {
@@ -137,7 +147,8 @@ fn tools() -> Tools {
     Tools::new(Api::openapi(), router()).all()
 }
 
-/// The child: the tools on stdio, each call made with `token`, until stdin closes.
+/// The child: the tools on stdio, each call made with `token`, until stdin closes or the route `stop` is called, as
+/// an app races its server against a signal.
 fn child(token: &str) -> ExitCode {
     let runtime = tokio::runtime::Runtime::new().expect("the child's runtime is built");
     let (mut caller, ()) = http::Request::new(()).into_parts();
@@ -148,7 +159,15 @@ fn child(token: &str) -> ExitCode {
         caller.headers.insert(AUTHORIZATION, value);
     }
 
-    match runtime.block_on(tools().stdio(caller)) {
+    let served = runtime.block_on(async {
+        tokio::select! {
+            served = tools().stdio(caller) => served,
+            () = STOP.notified() => Ok(()),
+        }
+    });
+
+    // The runtime is dropped here, which waits for its blocking pool: a read of stdin there would hold the exit.
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("the server failed: {error}");
@@ -181,11 +200,16 @@ struct Served {
     stderr: Lines<BufReader<ChildStderr>>,
 }
 
-/// Starts this binary as the child, whose caller holds `token`, empty for none.
+/// Starts this binary as the child, whose caller holds `token`, empty for none, on a pipe as stdin.
 fn start(token: &str) -> (Child, Lines<BufReader<ChildStderr>>) {
+    start_on(token, Stdio::piped())
+}
+
+/// Starts this binary as the child, whose caller holds `token`, empty for none, on `stdin`.
+fn start_on(token: &str, stdin: Stdio) -> (Child, Lines<BufReader<ChildStderr>>) {
     let mut process = Command::new(std::env::current_exe().expect("the test's binary"))
         .env(TOKEN, token)
-        .stdin(Stdio::piped())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -292,7 +316,7 @@ async fn initialize_gives_the_instructions_and_the_tools_of_the_endpoint() {
         serde_json::to_value(&on_stdio).unwrap(),
         serde_json::to_value(&on_http).unwrap()
     );
-    assert_eq!(on_stdio.len(), 4);
+    assert_eq!(on_stdio.len(), 5);
     assert!(served.close().await.success());
 }
 
@@ -419,49 +443,164 @@ async fn stdin_closed_before_initialize_ends_the_server_with_ok() {
     assert!(status.success());
 }
 
+async fn an_answer_before_any_request_is_an_error() {
+    let (mut process, mut stderr) = start("");
+    let mut stdin = process.stdin.take().expect("the child's stdin");
+
+    // rmcp refuses a session whose first message is no request.
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+        .await
+        .expect("the message is written");
+
+    let status = tokio::time::timeout(PATIENCE, process.wait())
+        .await
+        .expect("the child exits, its stdin still open")
+        .expect("the child's status");
+    let said = stderr.next_line().await.expect("the child's stderr");
+
+    assert!(!status.success());
+    assert!(
+        said.as_deref()
+            .is_some_and(|line| line.starts_with("the server failed: ")),
+        "{said:?}"
+    );
+    drop(stdin);
+}
+
+/// A server whose future is dropped while it reads stdin lets its process exit, stdin still open. stdin is a socket,
+/// as Node gives a child its stdio, which tokio's own `Stdin` would read on the runtime's blocking pool, holding the
+/// runtime's shutdown until stdin closes.
+#[cfg(unix)]
+async fn a_server_dropped_with_stdin_open_lets_its_process_exit() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let (agent, stdin) = UnixStream::pair().expect("a pair of sockets");
+    let (mut process, _stderr) = start_on("", Stdio::from(OwnedFd::from(stdin)));
+
+    agent
+        .set_nonblocking(true)
+        .expect("a socket that does not block");
+
+    let agent = tokio::net::UnixStream::from_std(agent).expect("the agent's socket");
+    let stdout = process.stdout.take().expect("the child's stdout");
+    // The client keeps the socket, stdin, open until the end of the test.
+    let client = ().serve((stdout, agent)).await.expect("the client initializes the child");
+    let peer = client.peer().clone();
+
+    tokio::spawn(async move {
+        peer.call_tool(CallToolRequestParams::new("feeds_stop"))
+            .await
+    });
+
+    let status = tokio::time::timeout(PATIENCE, process.wait())
+        .await
+        .expect("the child exits, its stdin still open")
+        .expect("the child's status");
+
+    assert!(status.success());
+    drop(client);
+}
+
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
 
-macro_rules! tests {
-    ($($test:ident),* $(,)?) => {
-        [$((stringify!($test), (|| Box::pin($test())) as Test)),*]
+macro_rules! test {
+    ($test:ident) => {
+        (stringify!($test), (|| Box::pin($test())) as Test)
     };
 }
 
-/// Runs each test whose name holds one of the arguments that are no flag, all of them with none, as libtest does.
+/// The arguments of the binary, as libtest reads those it takes.
+#[derive(Debug, Default)]
+struct Arguments {
+    /// Names a test holds to run, all of them with none, or is with `--exact`.
+    filters: Vec<String>,
+    /// Names a test holds to be skipped, or is with `--exact`.
+    skips: Vec<String>,
+    exact: bool,
+    list: bool,
+    /// Only the ignored tests, of which there is none.
+    ignored: bool,
+}
+
+impl Arguments {
+    fn read() -> Self {
+        let mut read = Self::default();
+        let mut arguments = std::env::args().skip(1);
+
+        while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+                "--list" => read.list = true,
+                "--exact" => read.exact = true,
+                "--ignored" => read.ignored = true,
+                "--skip" => read.skips.extend(arguments.next()),
+                // The options whose value is the next argument, which names no test.
+                "--test-threads" | "--format" | "--logfile" | "--color" | "--shuffle-seed"
+                | "-Z" => {
+                    arguments.next();
+                }
+                flag if flag.starts_with('-') => {}
+                filter => read.filters.push(filter.to_owned()),
+            }
+        }
+
+        read
+    }
+
+    /// Whether the test `name` runs.
+    fn runs(&self, name: &str) -> bool {
+        let names = |pattern: &String| match self.exact {
+            true => name == pattern,
+            false => name.contains(pattern.as_str()),
+        };
+
+        !self.ignored
+            && (self.filters.is_empty() || self.filters.iter().any(names))
+            && !self.skips.iter().any(names)
+    }
+}
+
+/// Runs the tests that the arguments choose, as libtest would.
 fn main() -> ExitCode {
     if let Ok(token) = std::env::var(TOKEN) {
         return child(&token);
     }
 
-    let tests = tests![
-        initialize_gives_the_instructions_and_the_tools_of_the_endpoint,
-        a_call_is_made_as_the_caller_given,
-        a_caller_with_no_credential_gets_the_routes_401_and_the_server_goes_on,
-        a_stream_tool_sends_its_progress_and_stops_at_its_window,
-        a_cancelled_call_ends,
-        an_unknown_tool_is_invalid_params,
-        stdin_closed_before_initialize_ends_the_server_with_ok,
+    #[cfg_attr(
+        not(unix),
+        expect(unused_mut, reason = "only unix has a test of its own")
+    )]
+    let mut tests = vec![
+        test!(initialize_gives_the_instructions_and_the_tools_of_the_endpoint),
+        test!(a_call_is_made_as_the_caller_given),
+        test!(a_caller_with_no_credential_gets_the_routes_401_and_the_server_goes_on),
+        test!(a_stream_tool_sends_its_progress_and_stops_at_its_window),
+        test!(a_cancelled_call_ends),
+        test!(an_unknown_tool_is_invalid_params),
+        test!(stdin_closed_before_initialize_ends_the_server_with_ok),
+        test!(an_answer_before_any_request_is_an_error),
     ];
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
 
-    if arguments.iter().any(|argument| argument == "--list") {
-        for (name, _) in tests {
+    #[cfg(unix)]
+    tests.push(test!(
+        a_server_dropped_with_stdin_open_lets_its_process_exit
+    ));
+
+    let arguments = Arguments::read();
+    let chosen: Vec<_> = tests
+        .into_iter()
+        .filter(|(name, _)| arguments.runs(name))
+        .collect();
+
+    if arguments.list {
+        for (name, _) in &chosen {
             println!("{name}: test");
         }
 
         return ExitCode::SUCCESS;
     }
 
-    let filters: Vec<&String> = arguments
-        .iter()
-        .filter(|argument| !argument.starts_with('-'))
-        .collect();
-    let chosen: Vec<_> = tests
-        .into_iter()
-        .filter(|(name, _)| {
-            filters.is_empty() || filters.iter().any(|filter| name.contains(*filter))
-        })
-        .collect();
     let mut failed = Vec::new();
 
     println!("\nrunning {} tests", chosen.len());

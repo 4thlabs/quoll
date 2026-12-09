@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::http::Request;
 use axum::http::header::AUTHORIZATION;
 
@@ -51,7 +53,11 @@ async fn stdio() -> anyhow::Result<()> {
         .with_writer(|| quoll::log::Scrubbed::new(std::io::stderr()))
         .init();
 
-    let app = notes_server::App::in_memory();
+    // One session for the whole process, which no lifetime of the page's sessions cuts short.
+    let app = notes_server::App {
+        store: notes_server::Store::in_memory(),
+        sessions: notes_server::Sessions::with_lifetime(Duration::MAX),
+    };
     let user = app
         .store
         .add_user("demo", notes_server::random_hex())

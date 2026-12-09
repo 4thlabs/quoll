@@ -571,7 +571,8 @@ async fn main() -> anyhow::Result<()> {
 ```
 
 The agent runs it with a command of its config, `claude mcp add notes -- notes-server --stdio` for Claude Code.
-`.stdio` serves until the agent closes stdin, then its future ends with `Ok(())`.
+`.stdio` serves until the agent closes stdin, then its future ends with `Ok(())`. An app may also drop it, as in a
+`tokio::select!` with Ctrl-C: the process exits at once, stdin still open.
 
 - **One caller**: every call is made as `caller`, the head of a request, as `call()` takes it. The route's own
   authentication reads its credentials, and a route it cannot reach answers its `401` or `403` as an error of the
