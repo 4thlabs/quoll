@@ -38,7 +38,7 @@
 //! A call's end and its output's shape are each decided once:
 //!
 //! 1. **The end**, before anything is sent: a stream tool's window, `max_seconds`, and the deadline of the request
-//!    that [`Tools::for_request`] gives too, the earlier wins; a tool that is no stream, that deadline, over MCP
+//!    that [`Tools::for_request`] gives too, the earlier wins; a tool that is no stream, that deadline, over HTTP
 //!    counted from the MCP request's start; for no request, a tool that is no stream has none. An end already past
 //!    sends nothing, and the call gives the end's own answer: the deadline's 503, or for `max_seconds: 0` an empty
 //!    window.

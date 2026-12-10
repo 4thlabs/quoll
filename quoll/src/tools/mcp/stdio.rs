@@ -13,7 +13,7 @@ use rmcp::ServiceExt;
 use rmcp::service::{QuitReason, ServerInitializeError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::oneshot::{self, error::TryRecvError};
 
 use super::Bridge;
 use crate::tools::Tools;
@@ -32,7 +32,8 @@ impl Tools {
     ///   revoked token does not stop a running process.
     /// - The instructions, the tool list and its hints, the progress of a stream and its window, and cancellation are
     ///   those of [`mcp`](Self::mcp). What only HTTP has does not apply: [`allowed_origins`](Self::allowed_origins),
-    ///   the sign-in and the limit of a request. rmcp reads a message of 16 MiB at most.
+    ///   the sign-in, the limit of a request and the layers of the server, so that no `server::timeout` ends a call.
+    ///   rmcp reads a message of 16 MiB at most.
     /// - stdin and stdout are the server's until the process ends, and the logs go to stderr: once the future is
     ///   dropped, the server may still write answers, and take one read of stdin.
     ///
@@ -96,17 +97,28 @@ async fn serve(
     // dropped `output` and every answer is written.
     let ended = match tokio::try_join!(served, written) {
         Ok((ended, ())) => ended,
-        // The client is gone.
-        Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(()),
+        Err(error) if is_client_gone(&error) => return Ok(()),
         Err(error) => return Err(error),
     };
 
-    // A read that fails ends the session as a stdin closed does. One still running has nothing to say.
-    if let Ok(read) = read.try_recv() {
-        read?;
+    // A read that fails, or a thread that panics, ends the session as a stdin closed does.
+    match read.try_recv() {
+        Ok(read) => read?,
+        Err(error @ TryRecvError::Closed) => return Err(io::Error::other(error)),
+        // It still reads: it has nothing to say.
+        Err(TryRecvError::Empty) => {}
     }
 
     ended
+}
+
+/// Whether `error`, of a write of stdout, says that the client has closed its end: a Unix socket, as Node gives its
+/// children, gives a write that waits a reset when the client has not read all, where a pipe is broken.
+fn is_client_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+    )
 }
 
 /// The session of the client that writes `input` and reads `output`, until `input` ends.
@@ -374,6 +386,17 @@ mod tests {
         tokio::time::timeout(PATIENCE, future)
             .await
             .expect("it happens at once")
+    }
+
+    /// Runs `work` on a thread, within [`PATIENCE`]: of the real time, where [`soon`] reads a clock that may be paused.
+    fn within_patience(work: impl FnOnce() + Send + 'static) {
+        let (tell, done) = blocking::channel();
+
+        thread::spawn(move || {
+            work();
+            let _ = tell.send(());
+        });
+        done.recv_timeout(PATIENCE).expect("it ends at once");
     }
 
     /// A client of MCP that keeps the progress notifications it gets.
@@ -645,6 +668,15 @@ mod tests {
         }
     }
 
+    /// A stdin whose read panics.
+    struct Panicking;
+
+    impl Read for Panicking {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            panic!("a read that panics")
+        }
+    }
+
     /// A stdout that fails, as `kind`, to write an answer that holds `answer`.
     struct Unwritable {
         answer: &'static str,
@@ -706,8 +738,18 @@ mod tests {
 
     /// The calls still running when stdin closes get rmcp's 5 s, and every answer is written then, however long stdout
     /// takes none.
-    #[tokio::test(start_paused = true)]
-    async fn every_answer_is_written_before_the_server_ends() {
+    #[test]
+    fn every_answer_is_written_before_the_server_ends() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        within_patience(move || runtime.block_on(every_answer_is_written()));
+    }
+
+    async fn every_answer_is_written() {
         let (tools, mut said) = tools();
         let calls = (1..=50).map(|id| tools_call(id, "feeds_long"));
         let running = [tools_call(51, "feeds_late"), tools_call(52, "feeds_hang")];
@@ -760,12 +802,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_thread_that_panics_is_the_error() {
+        soon(serve(bridge(), Panicking, io::sink()))
+            .await
+            .unwrap_err();
+    }
+
+    #[tokio::test]
     async fn a_stdout_that_cannot_be_written_is_the_error_but_for_a_client_gone() {
         // The answer to `initialize`, then the answer to a call.
         for answer in [r#""id":0"#, r#""id":1"#] {
             for (kind, error) in [
                 (ErrorKind::StorageFull, Some(ErrorKind::StorageFull)),
                 (ErrorKind::BrokenPipe, None),
+                // A Unix socket, as Node gives its children.
+                (ErrorKind::ConnectionReset, None),
             ] {
                 let (rest, _open) = open();
                 let stdin = lines([initialize(), tools_call(1, "feeds_check")]).chain(rest);
@@ -830,14 +881,7 @@ mod tests {
         assert!(!server.is_finished());
         server.abort();
 
-        let (tell, shut) = blocking::channel();
-
-        thread::spawn(move || {
-            drop(runtime);
-            let _ = tell.send(());
-        });
-        shut.recv_timeout(PATIENCE)
-            .expect("the runtime's shutdown returns");
+        within_patience(move || drop(runtime));
     }
 
     #[test]
