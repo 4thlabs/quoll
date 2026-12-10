@@ -51,7 +51,7 @@
 //!    `{"items": [], "ended": false}` with no [`status`](Output::status), or the deadline's 503.
 //!
 //! A body always ready cannot hold a call past its end, and each progress notification is sent before it: a client of
-//! MCP that reads them slowly gets fewer items.
+//! MCP over HTTP that reads them slowly gets fewer items.
 //!
 //! # Whom a call is made for
 //!
@@ -325,8 +325,8 @@ impl Tools {
     ///   too, and not its deadline: what awaits the call bounds it.
     ///
     /// Give the caller for each request: tools given one as a server starts make every user of that server that
-    /// caller. The MCP endpoint refuses them. The one exception is `Tools::stdio`, whose process serves one user,
-    /// given once: a revoked token does not stop it, as `authenticate` does not run.
+    /// caller. The one exception is `Tools::stdio`, whose process serves one user, given once: a revoked token does
+    /// not stop it, as `authenticate` does not run. The MCP endpoint refuses tools given a caller.
     ///
     /// ```
     /// # use quoll::{Authenticate, Bearer, Error, Response, Result};
