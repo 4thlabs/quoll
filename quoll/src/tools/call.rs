@@ -336,7 +336,7 @@ impl End {
     ///
     /// A stream tool's result over MCP goes in a stream that `server::timeout` does not bound: its window alone ends
     /// it. A tool that is no stream ends at the deadline wherever its result goes, from the start of the caller's
-    /// request; out of a request it has none.
+    /// request; a call made for no request has none.
     fn of(
         window: Option<Duration>,
         deadline: Option<Deadline>,
@@ -929,7 +929,7 @@ mod tests {
                 .map(|end| (end.until, matches!(end.by, By::Window)))
         };
 
-        // A stream tool in a handler: the earlier wins.
+        // A stream tool, its call made for a request: the earlier wins.
         assert_eq!(
             end(window, Some(short), Delivery::Answer),
             Some((short.until, false))
@@ -947,7 +947,7 @@ mod tests {
             end(None, Some(short), Delivery::Stream),
             Some((short.until, false))
         );
-        // Out of a request, a tool that is no stream has none.
+        // For no request, a tool that is no stream has none.
         assert_eq!(end(None, None, Delivery::Answer), None);
     }
 
@@ -1007,8 +1007,8 @@ mod tests {
             .expect("the window ends on time")
     }
 
-    /// The output of `head` for a tool that streams as `stream`, in a handler whose deadline comes `wait` from now,
-    /// which must end within 5 s.
+    /// The output of `head` for a tool that streams as `stream`, its call made for a request whose deadline comes
+    /// `wait` from now, which must end within 5 s.
     async fn by_deadline(
         head: impl Future<Output = Response>,
         stream: Option<Stream>,

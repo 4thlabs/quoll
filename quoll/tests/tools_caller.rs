@@ -546,12 +546,15 @@ async fn a_caller_is_of_any_type_and_any_scheme() {
     let (_, tools, _) = lab();
 
     let operators = tools.with_caller::<Desk, Key>(Operator { shift: 3 });
+
     assert_eq!(call(&operators, "ops_status").await, answered("shift 3"));
 
     let open = tools.with_caller::<Front, Bearer>(());
+
     assert_eq!(call(&open, "door_open").await, answered("the door"));
 
     let stamped = tools.with_caller::<Notebook, Stamp>(User::named("ana"));
+
     assert_eq!(
         call(&stamped, "notes_stamped").await,
         answered("notes of ana")
@@ -579,10 +582,12 @@ async fn a_caller_opens_the_routes_of_its_service_and_its_scheme_alone() {
 
     // Two services of one scheme, whose callers are of two types.
     let anas = tools.with_caller::<Notebook, Bearer>(User::named("ana"));
+
     assert_eq!(call(&anas, "ops_token").await, unauthorized);
     assert_eq!(call(&anas, "notes_stamped").await, unauthorized);
 
     let both = anas.with_caller::<Desk, Bearer>(Operator { shift: 3 });
+
     assert_eq!(call(&both, "ops_token").await, answered("shift 3"));
     assert_eq!(call(&both, "ops_status").await, unauthorized);
     assert_eq!(call(&both, "notes_mine").await, answered("notes of ana"));
@@ -591,9 +596,11 @@ async fn a_caller_opens_the_routes_of_its_service_and_its_scheme_alone() {
     assert_eq!(call(&both, "kept_mine").await, unauthorized);
 
     let front = tools.with_caller::<Front, Bearer>(());
+
     assert_eq!(call(&front, "gate_open").await, unauthorized);
 
     let front = front.with_caller::<Back, Bearer>(());
+
     assert_eq!(call(&front, "gate_open").await, answered("the gate"));
     assert_eq!(call(&front, "door_open").await, answered("the door"));
 }
@@ -610,6 +617,7 @@ async fn an_alternative_takes_the_first_scheme_given_a_caller() {
 
     // Before the credential of the scheme that comes first.
     let tokens = sessions.for_request(&request(&[("authorization", "Bearer bob-token")]));
+
     assert_eq!(
         call(&tokens, "notes_either").await,
         answered("notes of ana")
@@ -617,6 +625,7 @@ async fn an_alternative_takes_the_first_scheme_given_a_caller() {
     assert_eq!(counts.authenticated(), 0);
 
     let both = sessions.with_caller::<Notebook, Bearer>(User::named("eve"));
+
     assert_eq!(call(&both, "notes_either").await, answered("notes of eve"));
 }
 
@@ -633,6 +642,7 @@ async fn the_scopes_of_a_caller_given_are_checked() {
     assert_eq!(call(&roots, "notes_admin").await, answered("notes of root"));
 
     let anas = tools.with_caller::<Pantry, Key>(User::named("ana"));
+
     assert_eq!(
         call(&anas, "kept_either").await,
         refused(StatusCode::FORBIDDEN)
@@ -653,6 +663,7 @@ async fn the_origin_of_a_cookie_is_not_checked_for_a_caller_given() {
     );
 
     let anas = elsewhere.with_caller::<Notebook, Session>(User::named("ana"));
+
     assert_eq!(call(&anas, "notes_save").await, answered("notes of ana"));
 }
 
@@ -873,10 +884,12 @@ async fn a_request_that_a_tool_call_made_keeps_the_caller_given_to_it() {
     };
 
     let anas = outer(inner.clone()).with_caller::<Notebook, Bearer>(User::named("ana"));
+
     assert_eq!(call(&anas, "notes_open").await, answered("notes of ana"));
 
     // The caller given to the inner tools themselves comes first.
     let anas = outer(bobs).with_caller::<Notebook, Bearer>(User::named("ana"));
+
     assert_eq!(call(&anas, "notes_open").await, answered("notes of bob"));
 
     // With none given to the tool call, the request has none.

@@ -10,7 +10,6 @@ help: the trait `Authenticate<Bearer>` is not implemented for `App`
 12 | struct App;
    | ^^^^^^^^^^
    = note: a group or a route with `#[auth(Bearer)]` gives each handler its caller: implement `quoll::Authenticate<Bearer>` for `App`, with its `type Caller` and its `async fn authenticate`
-   = note: `Tools::with_caller` takes a scheme that the routes of `App` take
 
 error[E0277]: `App` does not implement `Authenticate<Bearer>`, which a group it serves, or a caller given to it, takes
   --> tests/compile_fail_server/service_without_authenticate.rs:6:12
@@ -24,7 +23,6 @@ help: the trait `Authenticate<Bearer>` is not implemented for `App`
 12 | struct App;
    | ^^^^^^^^^^
    = note: a group or a route with `#[auth(Bearer)]` gives each handler its caller: implement `quoll::Authenticate<Bearer>` for `App`, with its `type Caller` and its `async fn authenticate`
-   = note: `Tools::with_caller` takes a scheme that the routes of `App` take
 
 error[E0277]: `App` does not implement `Authenticate<Bearer>`, which a group it serves, or a caller given to it, takes
   --> tests/compile_fail_server/service_without_authenticate.rs:14:22
@@ -38,7 +36,6 @@ help: the trait `Authenticate<Bearer>` is not implemented for `App`
 12 | struct App;
    | ^^^^^^^^^^
    = note: a group or a route with `#[auth(Bearer)]` gives each handler its caller: implement `quoll::Authenticate<Bearer>` for `App`, with its `type Caller` and its `async fn authenticate`
-   = note: `Tools::with_caller` takes a scheme that the routes of `App` take
 note: required by a bound in `NotesServer`
   --> tests/compile_fail_server/service_without_authenticate.rs:6:12
    |
