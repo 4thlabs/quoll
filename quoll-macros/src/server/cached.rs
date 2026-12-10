@@ -95,8 +95,8 @@ impl Caches {
         quote! { #(#made)* }
     }
 
-    /// The reads of a cached route's caller: the credential, kept for the key, then the caller the service makes of
-    /// it. `None` for a route that is not cached.
+    /// The reads of a cached route's caller: the credential, kept for the key, then the caller the app gave or the one
+    /// the service makes of it. `None` for a route that is not cached.
     pub(super) fn authenticate(
         &self,
         index: usize,
@@ -121,11 +121,9 @@ impl Caches {
 
         Some(quote! {
             let #credential = #wrapper(#request.credential::<#challenges, _>(&*#service)?);
-            let #caller = ::quoll::__private::server::caller::<#challenges, _>(
-                &*#service,
-                ::core::clone::Clone::clone(&#credential).0,
-            )
-            .await?;
+            let #caller = #request
+                .caller::<#challenges, _>(&*#service, ::core::clone::Clone::clone(&#credential).0)
+                .await?;
             #required
         })
     }
@@ -143,9 +141,9 @@ impl Caches {
         let auth = route.auth.as_ref()?;
 
         Some(if auth.optional {
-            quote! { ::core::option::Option::as_ref(&*#caller), }
+            quote! { ::core::option::Option::as_deref(&*#caller), }
         } else {
-            quote! { &*#caller, }
+            quote! { &**#caller, }
         })
     }
 
@@ -183,19 +181,17 @@ impl Caches {
         };
 
         quote! {
-            ::core::result::Result::Ok(
-                #cache
-                    .answer::<#challenges, _, _, _, _>(
-                        #key_type(#credential_field #(#args),*),
-                        #request.detached(),
-                        ::std::sync::Arc::clone(&#service),
-                        #given_caller,
-                        move |#service, #caller_pattern, #key_type(#credential_pattern #(#args),*)| {
-                            async move { #answer }
-                        },
-                    )
-                    .await
-            )
+            #cache
+                .answer::<#challenges, _, _, _, _>(
+                    #key_type(#credential_field #(#args),*),
+                    #request.detached(),
+                    ::std::sync::Arc::clone(&#service),
+                    #given_caller,
+                    move |#service, #caller_pattern, #key_type(#credential_pattern #(#args),*)| {
+                        async move { #answer }
+                    },
+                )
+                .await
         }
     }
 

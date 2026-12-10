@@ -19,8 +19,9 @@
 //!   not a status, a body that is not `Deserialize`, a service that does not authenticate, and an argument the server
 //!   cannot receive owned, `&mut X`, `&&X` or `&impl Trait`, which a client alone takes; a service of a listed group
 //!   that lacks the group's trait, in `listed_service_without_its_trait`, an argument or a scheme's credential of a
-//!   cached route with no `Hash`, in `cache_argument_without_hash` and `cache_credential_without_hash`, and the
-//!   router of an api that lists a group
+//!   cached route with no `Hash`, in `cache_argument_without_hash` and `cache_credential_without_hash`, the caller of
+//!   a tool call that is not the service's, of another type or for a scheme it does not authenticate, in the files
+//!   `caller_of_*`, and the router of an api that lists a group
 //!   with `#[server(none)]` called, in `router_of_a_group_not_served`; and the server's trait of a contract with
 //!   `#[server(none)]` implemented, rustc's own error, as the contract writes none.
 //! - `tests/compile_fail_server_alone/`, built with the feature `server` and not `client`: what the server reports

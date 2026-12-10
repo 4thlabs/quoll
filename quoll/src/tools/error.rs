@@ -49,8 +49,8 @@ pub enum ErrorKind {
     UnknownTool,
     /// A path of the MCP endpoint that the router cannot serve, or that has a parameter.
     InvalidPath,
-    /// Tools of an MCP endpoint that a caller was given, by [`for_request`](super::Tools::for_request): the endpoint
-    /// serves many callers, each with their own credential.
+    /// Tools of an MCP endpoint that a caller was given, by [`with_caller`](super::Tools::with_caller) or
+    /// [`for_request`](super::Tools::for_request): the endpoint serves many callers, each with their own credential.
     HasCaller,
     /// An `openid` scheme of an exposed route whose URL is not a discovery document's, from which no issuer is read.
     NoIssuer,

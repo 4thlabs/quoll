@@ -407,7 +407,7 @@ fn route_call(
             let scopes = &auth.scopes;
 
             reads.push(quote! {
-                ::quoll::__private::server::authorize(&#caller, &[#(#scopes),*])?;
+                ::quoll::__private::server::authorize(&*#caller, &[#(#scopes),*])?;
             });
         }
 
@@ -415,9 +415,9 @@ fn route_call(
             .caller_arg(index, route, caller)
             .unwrap_or_else(|| {
                 if auth.optional {
-                    quote! { #caller.as_ref(), }
+                    quote! { ::core::option::Option::as_deref(&#caller), }
                 } else {
-                    quote! { &#caller, }
+                    quote! { &*#caller, }
                 }
             })
     });

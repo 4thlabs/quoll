@@ -128,11 +128,14 @@ impl Tools {
     ///
     /// # Errors
     ///
-    /// An [`Error`] of [`ErrorKind::InvalidPath`] for a `path` that does not start with `/`, that has a parameter, or
-    /// that holds a character a request's path does not name as it is, a space, a `?`, a `#`, a `%` or a `"`,
-    /// of [`ErrorKind::HasCaller`] for tools that [`for_request`](Self::for_request) gave a caller, as the endpoint
-    /// serves many, each with their own credential, and of [`ErrorKind::NoIssuer`] for an `openid` scheme of an exposed route whose URL does not end in
-    /// `/.well-known/openid-configuration`, from which no issuer is read.
+    /// An [`Error`] of:
+    ///
+    /// - [`ErrorKind::InvalidPath`] for a `path` that does not start with `/`, that has a parameter, or that holds a
+    ///   character a request's path does not name as it is, a space, a `?`, a `#`, a `%` or a `"`;
+    /// - [`ErrorKind::HasCaller`] for tools given a caller, by [`with_caller`](Self::with_caller) or
+    ///   [`for_request`](Self::for_request): the endpoint serves many callers, each with their own credential;
+    /// - [`ErrorKind::NoIssuer`] for an `openid` scheme of an exposed route whose URL does not end in
+    ///   `/.well-known/openid-configuration`, from which no issuer is read.
     pub fn mcp(self, path: impl Into<String>) -> Result<Router, Error> {
         let path = path.into();
         let path = path.as_str();

@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+  --> tests/compile_fail_server/caller_of_the_wrong_type.rs:34:46
+   |
+34 |     let _ = tools.with_caller::<App, Bearer>("ana");
+   |                   -------------------------- ^^^^^ expected `User`, found `&str`
+   |                   |
+   |                   arguments to this method are incorrect
+   |
+note: method defined here
+  --> src/tools.rs
+   |
+   |     pub fn with_caller<A: Authenticate<S>, S: ServerScheme>(&self, caller: A::Caller) -> Self {
+   |            ^^^^^^^^^^^
