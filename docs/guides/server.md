@@ -835,6 +835,8 @@ When the app's code panics, the server goes on:
   [Streams](contract.md#streams) says how each kind ends.
 - The answer never holds the panic's message. The panic hook writes it, as
   [What stays the app's](#what-stays-the-apps) says, and quoll logs at `ERROR` that the code of the route panicked.
+- A `Drop` of the app's must not panic: quoll does not catch it as it drops a stream or a handler. The connection is
+  closed, and an agent over MCP gets no answer. Take a lock there without `expect`, as a panic may have poisoned it.
 - A layer that the app puts around the router sees the 500, not the panic. A layer that reports panics no longer gets
   those of a route: report them from the panic hook. A test that calls the router gets the 500 too.
 - A panic of such a layer is not caught. Nor is any panic when the app is built with `panic = "abort"`, which ends
