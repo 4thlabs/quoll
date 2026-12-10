@@ -17,6 +17,21 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.16.0" }
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking: a tool call is given its `Caller`**: `Tools::with_caller::<App, Bearer>(user)` needs no request and no
+  credential, and `Tools::for_request(&parts)` takes the head of one ([#205](https://github.com/4thlabs/quoll/issues/205)).
+
+  | v0.16.0 | After |
+  |---|---|
+  | `tools.call(name, args, &parts)`, in an axum handler | `tools.for_request(&parts).call(name, args)` |
+  | `tools.call(name, args, &head_of_an_empty_request)` | `tools.call(name, args)` |
+  | a head made to hold a token | `tools.with_caller::<App, Bearer>(user).call(name, args)` |
+  | `tools.mcp(path)` | unchanged |
+
+  On the old calls, rustc advises to `remove the extra argument`. That is right for a public route alone: a protected
+  one then answers 401.
+
 ## [0.16.0] - 2026-12-05
 
 ### Added

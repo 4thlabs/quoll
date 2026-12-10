@@ -81,12 +81,9 @@ async fn main() -> anyhow::Result<()> {
         }])
     );
 
-    // The head of the user's own request, which holds their token: here, one made for it.
-    let (mut request, ()) = http::Request::new(()).into_parts();
-
-    request.headers.insert("authorization", "Bearer ana-token".parse()?);
-
-    let output = tools.for_request(&request).call("notes_get", json!({ "id": 3 })).await;
+    // What the handlers of `App` receive: a user's name.
+    let tools = tools.with_caller::<App, Bearer>("ana".into());
+    let output = tools.call("notes_get", json!({ "id": 3 })).await;
 
     assert_eq!(output.text(), r#""note 3 of ana""#);
     assert!(!output.is_error());
@@ -171,7 +168,8 @@ as the object it holds.
 
 The OpenAI formats write `"strict": false`, as the schemas of a contract do not follow strict mode's rules.
 
-`call(name, arguments, caller)` sends the route's request to the router and gives an `Output`.
+`call(name, arguments)` sends the route's request to the router and gives an `Output`.
+[Whom a call is made for](#whom-a-call-is-made-for) says how it gets its caller.
 
 The request is the one the contract's client sends for the same values: the client's own writer writes it from the
 arguments.
@@ -195,8 +193,158 @@ The `Output` holds the answer:
 
 A tool that is not exposed answers word for word like one that does not exist, `Unknown tool: notes_remove`.
 
-`caller` is the head of the request of the user the agent acts for, `http::request::Parts`, as an axum handler takes
-it. The route reads it as it would read the user's own request, by the rule of the MCP endpoint:
+The arguments are an object, its JSON text, or `null` for none, as an MCP call with no arguments.
+
+The future that `call()` returns is `Send` and `'static`: it holds nothing it was given, so it can be spawned.
+
+## Whom a call is made for
+
+A call given no one is sent with no credential. A public route answers it, an optional one answers with no
+caller, and a protected one answers its 401.
+
+Two steps give the calls a caller. Each returns a copy: the tools it is called on do not change.
+
+### A caller
+
+`with_caller::<Service, Scheme>(caller)` gives what the handlers of a service receive for a scheme. It is for the calls
+that the app's own code makes, as in a job, a test or a handler of the contract. It needs no request and no credential:
+
+```rust
+use quoll::tools::Tools;
+use quoll::{Authenticate, Bearer, Error, Response, Result};
+use serde_json::json;
+
+quoll::api! {
+    pub api Api = "/api";
+
+    pub scheme Key = header "X-Api-Key";
+
+    pub group Health {
+        /// Whether the server answers.
+        GET "/health" => check() -> String;
+    }
+
+    #[auth(Bearer)]
+    pub group Notes {
+        /// A note of the caller, by its id.
+        GET "/notes/{id}" => get(id: i64) -> String;
+        /// Who runs the server.
+        #[auth(Key)]
+        GET "/operator" => operator() -> String;
+    }
+}
+
+struct User {
+    name: String,
+}
+
+struct Operator {
+    name: String,
+}
+
+struct App;
+
+impl Authenticate<Bearer> for App {
+    type Caller = User;
+
+    async fn authenticate(&self, _token: String) -> Result<User> {
+        Err(Error::unauthorized("unknown or expired token"))
+    }
+}
+
+impl Authenticate<Key> for App {
+    type Caller = Operator;
+
+    async fn authenticate(&self, _key: String) -> Result<Operator> {
+        Err(Error::unauthorized("unknown key"))
+    }
+}
+
+impl NotesServer for App {
+    async fn get(&self, user: &User, id: i64) -> Result<Response<String>> {
+        Ok(Response::new(format!("note {id} of {}", user.name)))
+    }
+
+    async fn operator(&self, operator: &Operator) -> Result<Response<String>> {
+        Ok(Response::new(operator.name.clone()))
+    }
+}
+
+struct Probe;
+
+impl HealthServer for Probe {
+    async fn check(&self) -> Result<Response<String>> {
+        Ok(Response::new("ok".into()))
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let api = Api::router(ApiServices {
+        health: Probe,
+        notes: App,
+    });
+    let tools = Tools::new(Api::openapi(), api).all();
+
+    // A public route needs no one.
+    let output = tools.call("health_check", json!({})).await;
+    assert_eq!(output.text(), r#""ok""#);
+
+    // A user, once, for any number of calls.
+    let user = User { name: "ana".into() };
+    let anas = tools.with_caller::<App, Bearer>(user);
+    let output = anas.call("notes_get", json!({ "id": 3 })).await;
+    assert_eq!(output.text(), r#""note 3 of ana""#);
+
+    // A caller is not always a user.
+    let operator = Operator { name: "ops".into() };
+    let operators = tools.with_caller::<App, Key>(operator);
+    let output = operators.call("notes_operator", json!({})).await;
+    assert_eq!(output.text(), r#""ops""#);
+}
+```
+
+`Service` is the type of the service given to `ApiServices`, or `Self` in its own handlers. `caller` is its
+`Authenticate<Scheme>::Caller`, which the compiler checks. It need not be `Clone`.
+
+- **It opens the routes of that service and that scheme alone.** A route of another service answers its 401, even when
+  the `Caller` of both has the same type. A second step gives another service or another scheme its caller beside the
+  first. A second caller for the same two replaces the first.
+- **No credential is read.** `authenticate` does not run, and neither does the origin check of a cookie. On
+  `#[auth(A | B)]`, the first scheme given a caller gives it. The scopes of the route are still checked, with their
+  403.
+- **A `#[cache]` route whose caller is given neither reads nor fills its cache.** The cache tells users apart by their
+  credential, which the call does not have. Any other call uses the cache, and a write still forgets the answers of its
+  group.
+- **In a handler**, the call keeps the `RequestId` of the request, in a task that the handler spawns too. It does not
+  keep its deadline: what awaits the call bounds it.
+
+**Give the caller for each request.** Tools given a caller as a server starts make every user of that server that
+caller.
+
+The MCP endpoint serves many people, each with their own credential. So `.mcp(path)` refuses tools given a caller, by
+this step or the next.
+
+### A request
+
+`for_request(&parts)` gives the head of the request of the user the agent acts for, `http::request::Parts`, as an axum
+handler takes it:
+
+```rust
+use axum::Extension;
+use http::request::Parts;
+use quoll::tools::Tools;
+use serde_json::json;
+
+/// An axum handler: the agent acts for the user who sends the request.
+async fn chat(Extension(tools): Extension<Tools>, request: Parts) -> String {
+    let tools = tools.for_request(&request);
+
+    tools.call("notes_get", json!({ "id": 3 })).await.into_text()
+}
+```
+
+The route reads it as it would read the user's own request, by the rule of the MCP endpoint:
 
 - the credentials of the route's own schemes, each once: `Authorization`, a header scheme's header, and the whole
   `Cookie` as the caller sent it, and a query scheme's key from the URI's query. A route gets none of a scheme it does
@@ -216,14 +364,12 @@ The credentials are the caller's alone. The model can write a scheme's key in a 
 with a flattened map: the call takes it out of the request before it adds the caller's. A header that a scheme of
 the route reads is no argument of its tool.
 
-A call made in a handler so gets the handler's `RequestId`, and ends by the deadline of its `server::timeout`, as
-[The time bound of a call](#the-time-bound-of-a-call) says. A call made out of a request is bounded by what awaits
-it. Build a fresh head for each call out of a request: a head kept after its request keeps its deadline, which has
-passed, and each later call answers a 503 at once, without sending anything.
+The call so gets the request's `RequestId`, and ends by the deadline of its `server::timeout`, as
+[The time bound of a call](#the-time-bound-of-a-call) says. Tools kept after their request keep its deadline, which has
+passed: each later call answers a 503 at once, without sending anything.
 
-The arguments are an object, its JSON text, or `null` for none, as an MCP call with no arguments.
-
-The future that `call()` returns is `Send` and `'static`: it holds nothing it was given, so it can be spawned.
+`with_caller` and `for_request` hold together, in either order. A route whose caller is given takes it, and any other
+reads the request.
 
 ## Streams
 
@@ -272,10 +418,11 @@ to 59 s.
 A call's end and its output's shape are each decided once, over MCP and through `call()` alike.
 
 1. **The end**, before anything is sent:
-   - a stream tool ends with its window, and in a handler by the handler's deadline too, the earlier wins;
-   - a tool that is no stream ends by the deadline of the caller's `server::timeout`, over MCP counted from the MCP
-     request's start;
-   - out of a request, a tool that is no stream has no end.
+   - a stream tool ends with its window, and by the deadline of the request that `for_request` gives too, the earlier
+     wins;
+   - a tool that is no stream ends by the deadline of its request's `server::timeout`. Over MCP, it counts from the
+     MCP request's start;
+   - for no request, a tool that is no stream has no end.
 
    An end already past sends nothing. The call gives the end's own answer: the deadline's 503, or for
    `max_seconds: 0` an empty window.
@@ -341,10 +488,10 @@ transport at `path`:
 - **Stateless**: no session, so any instance of the server answers any message.
 - **In server-sent events**: a stream sends one progress notification per item it reads, when the client asks for
   progress.
-- **The route sees the MCP request**, read as `call()` reads its caller: its credentials for the route's schemes, the
-  key of a query scheme from the endpoint's URL included, and a clone of each of its extensions, the `RequestId`
-  included. Its `Host` is the MCP request's, or the authority of its URI over HTTP/2, which sends no `Host`. The layers
-  of the server run once, on the MCP request.
+- **The route sees the MCP request**, read as `for_request` reads its request: its credentials for the route's
+  schemes, the key of a query scheme from the endpoint's URL included, and a clone of each of its extensions, the
+  `RequestId` included. Its `Host` is the MCP request's, or the authority of its URI over HTTP/2, which sends no
+  `Host`. The layers of the server run once, on the MCP request.
 - **The body is bounded**: a message is read whole, up to the server's `server::body_limit` and 4 MiB at most, and a
   larger one is answered 413.
 - **The deadline holds**: a call ends as [The time bound of a call](#the-time-bound-of-a-call) says. A tool that is
@@ -359,7 +506,8 @@ transport at `path`:
   asks before it overwrites.
 
 `.mcp` returns a `Result`. It refuses a path that does not start with `/`, a path with a parameter, and a path that
-holds a character a request does not name as it is: a space, a `?`, a `#`, a `%` or a `"`.
+holds a character a request does not name as it is: a space, a `?`, a `#`, a `%` or a `"`. It refuses tools given a
+caller too.
 
 Behind a reverse proxy, keep the `Host` and the path: the proxy forwards `https://notes.example.com/mcp` to the
 server's `/mcp`, with the client's `Host`. quoll reads no `X-Forwarded-*` header. A proxy that strips a prefix or

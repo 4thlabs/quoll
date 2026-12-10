@@ -18,14 +18,14 @@
 //!   `HEAD`, `PUT` and `DELETE` idempotent. A `POST`, a `PUT` or a `PATCH` says nothing of what it destroys, which MCP
 //!   reads as destructive.
 //! - **A call** is the route's HTTP request, written by the contract's own client from the arguments, as it writes
-//!   the same values: a `null` or a missing argument is a `None`, which the route answers for, and an integral number,
-//!   `3.0`, is the integer `3`. It is sent to the router with the caller's credentials of the route's own schemes,
-//!   each once: `Authorization`, a header scheme's header, the whole `Cookie`, and a query scheme's key from the
-//!   caller's URL; with `Host`, or the authority of an HTTP/2 request, `Origin` and `Sec-Fetch-Site`. Those
-//!   credentials are the caller's alone: a scheme's key that the arguments write, as a flattened map can, is taken
-//!   out of the request first, and so are a cookie route's `Origin` and `Sec-Fetch-Site`, which its origin check
-//!   reads. An answer of the route is the call's [`Output`], its body as text, an error from 400
-//!   on. A call never fails: an unknown tool, arguments that are not an object, or a value the client refuses to
+//!   the same values: a `null` or a missing argument is a `None`, which the route answers for, and an integral
+//!   number, `3.0`, is the integer `3`. It is sent to the router with the credentials of the route's own schemes that
+//!   the caller's request carries, each once: `Authorization`, a header scheme's header, the whole `Cookie`, and a
+//!   query scheme's key from its URL; with `Host`, or the authority of an HTTP/2 request, `Origin` and
+//!   `Sec-Fetch-Site`. Those credentials are the caller's alone: a scheme's key that the arguments write, as a
+//!   flattened map can, is taken out of the request first, and so are a cookie route's `Origin` and `Sec-Fetch-Site`,
+//!   which its origin check reads. An answer of the route is the call's [`Output`], its body as text, an error from
+//!   400 on. A call never fails: an unknown tool, arguments that are not an object, or a value the client refuses to
 //!   write, as a path segment `..`, are an [`Output`] too, which tells the model what it did wrong.
 //! - **A stream**, `Events<T>` or `JsonLines<T>`, gives the items sent within a window, `{"items": [...], "ended":
 //!   false}`, `ended` being whether the stream reached its end, as far as the call saw: a window its last item fills
@@ -37,10 +37,11 @@
 //!
 //! A call's end and its output's shape are each decided once:
 //!
-//! 1. **The end**, before anything is sent: a stream tool's window, `max_seconds`, and in a handler its caller's
-//!    deadline too, the earlier wins; a tool that is no stream, its caller's deadline, over MCP counted from the MCP
-//!    request's start; out of a request, a tool that is no stream has none. An end already past sends nothing, and the
-//!    call gives the end's own answer: the deadline's 503, or for `max_seconds: 0` an empty window.
+//! 1. **The end**, before anything is sent: a stream tool's window, `max_seconds`, and the deadline of the request
+//!    that [`Tools::for_request`] gives too, the earlier wins; a tool that is no stream, that deadline, over MCP
+//!    counted from the MCP request's start; for no request, a tool that is no stream has none. An end already past
+//!    sends nothing, and the call gives the end's own answer: the deadline's 503, or for `max_seconds: 0` an empty
+//!    window.
 //! 2. **The shape**, from the route's head alone: a 204 is done, a stream tool's `{"items": [], "ended": true}`; a 4xx
 //!    or a 5xx is an error, its body read; a stream tool's success of its stream's type is a window; a stream tool's
 //!    other answer is an error that says it is not its stream, its body unread; a tool that is no stream gives its
@@ -51,6 +52,18 @@
 //!
 //! A body always ready cannot hold a call past its end, and each progress notification is sent before it: a client of
 //! MCP that reads them slowly gets fewer items.
+//!
+//! # Whom a call is made for
+//!
+//! A call given no one is sent with no credential: a public route answers it, and a protected one answers its 401. Two
+//! steps give the calls a caller, each a copy of the tools:
+//!
+//! - [`Tools::with_caller`] gives what the handlers of a service receive, its `Caller`, for the calls that the app's
+//!   own code makes, as in a job, a test or a handler of the contract. No credential is read.
+//! - [`Tools::for_request`] gives the head of the user's request, as an axum handler takes it: its routes
+//!   authenticate it.
+//!
+//! Give the caller for each request: tools given one as a server starts make every user of that server that caller.
 //!
 //! # Exposing
 //!
@@ -104,12 +117,9 @@
 //! assert_eq!(definitions[0]["name"], "notes_get");
 //! assert_eq!(definitions[0]["description"], "The text of a note.");
 //!
-//! // The head of the user's own request, which holds their token: here, one made for it.
-//! let (mut request, ()) = http::Request::new(()).into_parts();
-//!
-//! request.headers.insert(http::header::AUTHORIZATION, "Bearer mF_9.B5f-4.1JqM".parse().unwrap());
-//!
-//! let output = tools.for_request(&request).call("notes_get", serde_json::json!({ "id": 3 })).await;
+//! // What the handlers of `App` receive: a user's name.
+//! let anas = tools.with_caller::<App, Bearer>("ana".into());
+//! let output = anas.call("notes_get", serde_json::json!({ "id": 3 })).await;
 //!
 //! assert_eq!(output.text(), r#""note 3 of ana""#);
 //! assert!(!output.is_error());
