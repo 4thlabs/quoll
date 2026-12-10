@@ -31,10 +31,13 @@ use crate::server::{body_limit, trace};
 use crate::{Authenticate, Error, Result, Route, Scoped, ServerScheme};
 
 mod cached;
+mod caller;
 mod stream;
 
 pub use axum::routing::MethodFilter;
 pub use cached::{Detached, Forget, RouteCache, write};
+pub(crate) use caller::give;
+pub use caller::{IsGiven, RouteCaller};
 pub(crate) use stream::ended_on_stop;
 pub use stream::{Written, byte_stream, events, json_lines};
 
@@ -446,6 +449,10 @@ pub trait Authenticates<C>: Send + Sync + 'static {
     /// The credential the request carries, of the first scheme that finds one.
     type Found: Send + 'static;
 
+    /// The caller the app gave a tool call, with `Tools::with_caller`, for the first scheme of `C` given one; `None`
+    /// when it gave none, as on a request of the network.
+    fn given(request: &Parts) -> Option<Arc<Self::Caller>>;
+
     /// The credential of the first scheme of `C` the request carries; `None` when it carries none.
     ///
     /// # Errors
@@ -461,6 +468,10 @@ pub trait Authenticates<C>: Send + Sync + 'static {
 impl<A: Authenticate<S>, S: ServerScheme> Authenticates<S> for A {
     type Caller = A::Caller;
     type Found = S::Credential;
+
+    fn given(request: &Parts) -> Option<Arc<A::Caller>> {
+        caller::given::<A, S>(&request.extensions)
+    }
 
     fn find(request: &Parts) -> Result<Option<S::Credential>> {
         S::read(request)
@@ -511,6 +522,11 @@ macro_rules! alternatives {
             type Caller = <A as Authenticates<$first>>::Caller;
             type Found = Either<<A as Authenticates<$first>>::Found, <A as Authenticates<$rest>>::Found>;
 
+            fn given(request: &Parts) -> Option<Arc<Self::Caller>> {
+                <A as Authenticates<$first>>::given(request)
+                    .or_else(|| <A as Authenticates<$rest>>::given(request))
+            }
+
             fn find(request: &Parts) -> Result<Option<Self::Found>> {
                 if let Some(found) = <A as Authenticates<$first>>::find(request)? {
                     return Ok(Some(Either::First(found)));
@@ -534,23 +550,6 @@ macro_rules! alternatives {
 alternatives!(S1, S2; S1, S2);
 alternatives!(S1, (S2, S3); S1, S2, S3);
 alternatives!(S1, (S2, S3, S4); S1, S2, S3, S4);
-
-/// The caller `service` makes of `found`, the credential a request carries, `None` when it carries none.
-///
-/// # Errors
-///
-/// The error of `service`'s `authenticate` as it is.
-pub async fn caller<C, A>(service: &A, found: Option<A::Found>) -> Result<Option<A::Caller>>
-where
-    A: Authenticates<C>,
-{
-    match found {
-        Some(found) => <A as Authenticates<C>>::authenticate(service, found)
-            .await
-            .map(Some),
-        None => Ok(None),
-    }
-}
 
 /// The caller of a route that takes a credential.
 ///
@@ -603,9 +602,10 @@ impl Request {
         Self { parts, body }
     }
 
-    /// The caller `service` makes of the credential of the schemes `C` the request carries: a scheme, or a tuple of
-    /// schemes of which the first one whose credential the request carries decides. Only the headers and the query
-    /// are read: a request refused never has its body read.
+    /// The caller the app gave the request, as [`caller`](Request::caller), or the one `service` makes of the
+    /// credential of the schemes `C` it carries: a scheme, or a tuple of schemes of which the first one whose
+    /// credential the request carries decides. Only the headers and the query are read: a request refused never has
+    /// its body read.
     ///
     /// # Errors
     ///
@@ -614,7 +614,7 @@ impl Request {
     pub fn authenticate<'a, C, A>(
         &self,
         service: &'a A,
-    ) -> impl Future<Output = Result<A::Caller>> + Send + use<'a, C, A>
+    ) -> impl Future<Output = Result<RouteCaller<A::Caller>>> + Send + use<'a, C, A>
     where
         A: Authenticates<C>,
     {
@@ -632,18 +632,52 @@ impl Request {
     pub fn authenticate_optional<'a, C, A>(
         &self,
         service: &'a A,
-    ) -> impl Future<Output = Result<Option<A::Caller>>> + Send + use<'a, C, A>
+    ) -> impl Future<Output = Result<Option<RouteCaller<A::Caller>>>> + Send + use<'a, C, A>
+    where
+        A: Authenticates<C>,
+    {
+        let caller = self
+            .credential::<C, A>(service)
+            .map(|found| self.caller::<C, A>(service, found));
+
+        async move { caller?.await }
+    }
+
+    /// The caller of the route: the one the app gave the request for a scheme of `C`, a tool call's, or else the one
+    /// `service` makes of `found`, the [`credential`](Request::credential) it carries; `None` with neither.
+    ///
+    /// # Errors
+    ///
+    /// The error of `service`'s `authenticate` as it is.
+    pub fn caller<'a, C, A>(
+        &self,
+        service: &'a A,
+        found: Option<A::Found>,
+    ) -> impl Future<Output = Result<Option<RouteCaller<A::Caller>>>> + Send + use<'a, C, A>
     where
         A: Authenticates<C>,
     {
         // Read now, so that the future does not borrow the request, whose body is not `Sync`.
-        let found = self.credential::<C, A>(service);
+        let given = <A as Authenticates<C>>::given(&self.parts);
 
-        async move { caller::<C, A>(service, found?).await }
+        async move {
+            if let Some(given) = given {
+                return Ok(Some(RouteCaller::Given(given)));
+            }
+
+            let Some(found) = found else {
+                return Ok(None);
+            };
+
+            <A as Authenticates<C>>::authenticate(service, found)
+                .await
+                .map(|caller| Some(RouteCaller::Authenticated(caller)))
+        }
     }
 
     /// The credential of the schemes `C` the request carries, `None` when it carries none, as `service` reads it: the
-    /// part of the key of a cached route that its caller gives. Only the headers and the query are read.
+    /// part of the key of a cached route that its caller gives. Only the headers and the query are read, and nothing
+    /// when the app gave the request its caller, which needs no credential.
     ///
     /// # Errors
     ///
@@ -652,6 +686,10 @@ impl Request {
     where
         A: Authenticates<C>,
     {
+        if <A as Authenticates<C>>::given(&self.parts).is_some() {
+            return Ok(None);
+        }
+
         <A as Authenticates<C>>::find(&self.parts)
     }
 

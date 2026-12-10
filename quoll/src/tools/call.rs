@@ -32,14 +32,16 @@ use crate::__private::content_type::{self, EVENTS_READ, JSON_LINES_READ};
 use crate::__private::framing::{
     EventStream, Framing, JsonLineStream, Piece, TooLong, problem_status,
 };
-use crate::__private::server::Logged;
+use crate::__private::server::{Logged, give};
 use crate::__private::text::write::to_text;
 use crate::__private::write::{Parts, Writer};
 use crate::server::timeout::{Deadline, Timeout, deadline_answer, past_deadline};
 use crate::server::{RequestId, trace};
+use crate::{Authenticate, ServerScheme};
 
-/// The caller of a tool: what its request holds, of which a call passes on what the route reads.
-#[derive(Debug, Default)]
+/// The caller of a tool: what its request holds, of which a call passes on what the route reads, and the callers the
+/// app gave.
+#[derive(Clone, Default)]
 pub(super) struct Caller {
     /// The headers of the caller's request.
     headers: HeaderMap,
@@ -49,6 +51,10 @@ pub(super) struct Caller {
     extensions: Extensions,
     /// The host the caller's request is sent to: its `Host`, or the authority of its URI, as HTTP/2 sends it.
     host: Option<HeaderValue>,
+    /// The callers the app gave, which a route takes before any credential.
+    given: Extensions,
+    /// The id of the request whose handler gave them, for a call that no request of its own gives one.
+    id: Option<RequestId>,
 }
 
 impl Caller {
@@ -76,7 +82,38 @@ impl Caller {
             query: request.uri.query().unwrap_or_default().to_owned(),
             extensions,
             host,
+            ..Self::default()
         }
+    }
+
+    /// The caller whose request's head is `request`, with the callers the app gave this one.
+    pub(super) fn with_request(&self, request: &http::request::Parts) -> Self {
+        Self {
+            given: self.given.clone(),
+            id: self.id.clone(),
+            ..Self::of(request)
+        }
+    }
+
+    /// Gives `caller` to the routes of the service `A` that take the scheme `S`, with the id of the request whose
+    /// handler runs.
+    pub(super) fn give<A: Authenticate<S>, S: ServerScheme>(&mut self, caller: A::Caller) {
+        give::<A, S>(&mut self.given, caller);
+        self.id = RequestId::current().or(self.id.take());
+    }
+
+    /// The extensions of a route's request: those of the caller's, the callers the app gave, and a request id, the
+    /// one of the caller's request first.
+    fn extensions(&self) -> Extensions {
+        let mut extensions = self.extensions.clone();
+
+        extensions.extend(self.given.clone());
+
+        if let Some(id) = &self.id {
+            extensions.get_or_insert_with(|| id.clone());
+        }
+
+        extensions
     }
 }
 
@@ -530,7 +567,6 @@ fn request(
     } = Credentials::of(tool, caller);
     let Caller {
         headers: outer,
-        extensions,
         host,
         ..
     } = caller;
@@ -581,7 +617,7 @@ fn request(
         .parse()
         .map_err(|_| "the arguments do not make a URL of the route".to_owned())?;
     *request.headers_mut() = headers;
-    *request.extensions_mut() = extensions.clone();
+    *request.extensions_mut() = caller.extensions();
 
     Ok(request)
 }

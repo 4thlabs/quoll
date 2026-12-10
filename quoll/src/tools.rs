@@ -145,6 +145,7 @@ use self::call::{Caller, Delivery, NoProgress};
 use self::catalog::{Catalog, Exposed, Tool};
 use self::window::Limits;
 use crate::openapi::Document;
+use crate::{Authenticate, ServerScheme};
 
 pub use definitions::{Definitions, Format};
 pub use error::{Error, ErrorKind};
@@ -160,7 +161,7 @@ pub struct Tools {
     router: Router,
     chosen: Chosen,
     limits: Limits,
-    /// Whom each call is made for, which [`Tools::for_request`] gives: no one until it does.
+    /// Whom each call is made for, which [`Tools::with_caller`] and [`Tools::for_request`] give: no one until they do.
     caller: Option<Arc<Caller>>,
     /// The origins the MCP endpoint allows, which [`Tools::allowed_origins`] sets.
     #[cfg_attr(
@@ -294,6 +295,74 @@ impl Tools {
         Definitions::new(format, self.exposed().iter(), self.limits)
     }
 
+    /// The tools, each call made with `caller`: what the handlers of the service `A` receive for the scheme `S`. The
+    /// app's own code makes the call, so that it needs no request and no credential. The tools it is called on do not
+    /// change, so that a server makes some for each user.
+    ///
+    /// `A` is the type of the service given to the api's services, `ApiServices`, and `caller` its
+    /// [`Caller`](crate::Authenticate::Caller) for `S`, which need not be `Clone`. The caller opens the routes of that
+    /// service and that scheme alone: any other answers as it does with none given. A second caller for the same two
+    /// replaces the first. One for another service or another scheme is given beside it.
+    ///
+    /// - A route whose caller is given reads no credential: `authenticate` does not run, nor does the origin check of
+    ///   a cookie. On `#[auth(A | B)]`, the first scheme given one gives it. The route's scopes are still checked,
+    ///   with their 403.
+    /// - A `#[cache]` route whose caller is given neither reads nor fills its cache, whose key is the credential. A
+    ///   write still forgets its group's answers.
+    /// - A call made in a handler keeps the `RequestId` of its request, in a task it spawns too, and not its deadline:
+    ///   what awaits the call bounds it.
+    ///
+    /// Give the caller for each request: tools given one as a server starts make every user of that server that
+    /// caller. The MCP endpoint refuses them.
+    ///
+    /// ```
+    /// # use quoll::{Authenticate, Bearer, Error, Response, Result};
+    /// use quoll::tools::Tools;
+    ///
+    /// # quoll::api! {
+    /// #     pub api Api = "/api";
+    /// #
+    /// #     #[auth(Bearer)]
+    /// #     pub group Notes {
+    /// #         /// The text of a note.
+    /// #         GET "/notes/{id}" => get(id: i64) -> String;
+    /// #     }
+    /// # }
+    /// /// A user, which the handlers of the service `App` receive.
+    /// struct User {
+    ///     name: String,
+    /// }
+    ///
+    /// # struct App;
+    /// # impl Authenticate<Bearer> for App {
+    /// #     type Caller = User;
+    /// #     async fn authenticate(&self, _token: String) -> Result<User> {
+    /// #         Err(Error::unauthorized("unknown or expired token"))
+    /// #     }
+    /// # }
+    /// # impl NotesServer for App {
+    /// #     async fn get(&self, user: &User, id: i64) -> Result<Response<String>> {
+    /// #         Ok(Response::new(format!("note {id} of {}", user.name)))
+    /// #     }
+    /// # }
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let tools = Tools::new(Api::openapi(), Api::router(ApiServices { notes: App })).all();
+    ///
+    /// let anas = tools.with_caller::<App, Bearer>(User { name: "ana".into() });
+    /// let output = anas.call("notes_get", serde_json::json!({ "id": 3 })).await;
+    ///
+    /// assert_eq!(output.text(), r#""note 3 of ana""#);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_caller<A: Authenticate<S>, S: ServerScheme>(&self, caller: A::Caller) -> Self {
+        let mut given = self.caller.as_deref().cloned().unwrap_or_default();
+
+        given.give::<A, S>(caller);
+        self.called_by(given)
+    }
+
     /// The tools, each call made for the request whose head is `request`, the head of the user's own request, as an
     /// axum handler takes it with `Parts`: its routes authenticate it. The tools it is called on do not change, so
     /// that a server makes one per request.
@@ -304,6 +373,9 @@ impl Tools {
     /// matched and the span of `server::trace`: the route is its own operation. A call so gets the request's
     /// `RequestId`, and ends by the deadline of its `server::timeout`, as [the time bound of a
     /// call](self#the-time-bound-of-a-call) says.
+    ///
+    /// A caller that [`with_caller`](Self::with_caller) gives, before or after, stays given, and its routes read none
+    /// of the request's credentials. A second request replaces the first.
     ///
     /// Tools kept after their request, as in a loop in the background, keep its deadline, which has passed, so that
     /// each later call answers a 503 at once.
@@ -321,16 +393,25 @@ impl Tools {
     /// ```
     #[must_use]
     pub fn for_request(&self, request: &http::request::Parts) -> Self {
+        let caller = match &self.caller {
+            Some(given) => given.with_request(request),
+            None => Caller::of(request),
+        };
+
+        self.called_by(caller)
+    }
+
+    /// These tools, each call made for `caller`.
+    fn called_by(&self, caller: Caller) -> Self {
         Self {
-            caller: Some(Arc::new(Caller::of(request))),
+            caller: Some(Arc::new(caller)),
             ..self.clone()
         }
     }
 
-    /// Calls the exposed tool `name` with `arguments`, its input, for the request that [`for_request`] gives, or with
-    /// no credential: a public route needs none, and a protected one answers its 401.
-    ///
-    /// [`for_request`]: Self::for_request
+    /// Calls the exposed tool `name` with `arguments`, its input, for the caller that
+    /// [`with_caller`](Self::with_caller) gives, the request that [`for_request`](Self::for_request) gives, or no one:
+    /// a public route needs none, and a protected one answers its 401.
     ///
     /// `arguments` is an object, `{"id": 3}`, its JSON text, as OpenAI gives a call's `arguments`, or `null` for none,
     /// as an MCP call with no arguments. The future it gives holds none of what it is given, and is `Send`.

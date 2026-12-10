@@ -18,6 +18,9 @@
 //! answer that sets a cookie is kept for no time too, and goes to its own request alone: the other readers of that
 //! load each run their own handler.
 //!
+//! A tool call whose caller the app gave carries no credential, which the key holds: it neither reads nor fills the
+//! cache.
+//!
 //! A write of the group forgets the group's answers as it ends, unless it was refused with a 4xx: a write that fails
 //! with a 5xx, or is cut after its change by a client that hangs up or by `server::timeout`, forgets them too.
 
@@ -33,7 +36,7 @@ use http::{Extensions, HeaderMap, StatusCode, header};
 use quoll_cache::{Cache, Expiry, Key, Policy};
 use tracing::{Instrument, Span};
 
-use super::{Challenges, Logged, challenged};
+use super::{Challenges, IsGiven, Logged, challenged};
 use crate::server::RequestId;
 use crate::server::timeout::Timeout;
 use crate::{Error, Result};
@@ -232,6 +235,13 @@ impl<K: Key> RouteCache<K> {
     /// The answer of `key`: kept, or loaded by `run`, the handler given this request's service, caller and key, which
     /// a read that asks for a load runs, and which a request runs again when the answer of its load set another
     /// request's cookie.
+    ///
+    /// A caller the app gave has no credential in the key, which every user would share: its request neither reads
+    /// nor fills the cache, and runs its handler as a route that is not cached does.
+    ///
+    /// # Errors
+    ///
+    /// The handler's, for a caller the app gave. An error of a load is an answer.
     pub async fn answer<C, S, A, F, Fut>(
         &self,
         key: K,
@@ -239,13 +249,20 @@ impl<K: Key> RouteCache<K> {
         service: Arc<S>,
         caller: A,
         run: F,
-    ) -> Response
+    ) -> Result<Response>
     where
         C: Challenges,
+        A: IsGiven,
         F: Fn(Arc<S>, Arc<A>, K) -> Fut,
         Fut: Future<Output = Result<Response>> + Send + 'static,
     {
+        let given = caller.is_given();
         let caller = Arc::new(caller);
+
+        if given {
+            return run(service, caller, key).await;
+        }
+
         let start = |ticket| {
             let answer = run(Arc::clone(&service), Arc::clone(&caller), key.clone());
 
@@ -258,20 +275,22 @@ impl<K: Key> RouteCache<K> {
             .await
         {
             Ok(outcome) => outcome,
-            Err(error) => return failed(&error),
+            Err(error) => return Ok(failed(&error)),
         };
 
-        match outcome {
-            Outcome::Kept(answer) | Outcome::Shared(answer) => answer.into_response(),
-            Outcome::Own { answer, of } if Arc::ptr_eq(&of, &ticket) => answer.into_response(),
+        let answer = match outcome {
+            Outcome::Kept(answer) | Outcome::Shared(answer) => answer,
+            Outcome::Own { answer, of } if Arc::ptr_eq(&of, &ticket) => answer,
             // Another request's answer, which sets its cookie: this one runs its own handler, which nothing keeps.
             Outcome::Own { .. } => match start(ticket).await {
                 Ok(
                     Outcome::Kept(answer) | Outcome::Shared(answer) | Outcome::Own { answer, .. },
                 )
-                | Err(Failed(answer)) => answer.into_response(),
+                | Err(Failed(answer)) => answer,
             },
-        }
+        };
+
+        Ok(answer.into_response())
     }
 }
 
