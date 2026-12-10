@@ -37,8 +37,8 @@ impl Tools {
     ///   the process ends.
     ///
     /// The future ends with `Ok(())` once stdin is closed, before `initialize` or after it: a call still running gets
-    /// 5 s, and every answer is written first. It does too once the client has closed stdout. Once it has ended, or is
-    /// dropped, as in a `select!` with Ctrl-C, the process can exit at once.
+    /// 5 s, and every answer is written first. It does too when an answer finds stdout closed by the client. Once it
+    /// has ended, or is dropped, as in a `select!` with Ctrl-C, the process can exit at once.
     ///
     /// ```no_run
     /// use quoll::tools::Tools;

@@ -326,7 +326,7 @@ impl Tools {
     ///
     /// Give the caller for each request: tools given one as a server starts make every user of that server that
     /// caller. The MCP endpoint refuses them. The one exception is `Tools::stdio`, whose process serves one user,
-    /// given once: a token revoked does not stop it, as `authenticate` does not run.
+    /// given once: a revoked token does not stop it, as `authenticate` does not run.
     ///
     /// ```
     /// # use quoll::{Authenticate, Bearer, Error, Response, Result};

@@ -9,7 +9,8 @@ Two ways to use it:
 - **An LLM API**: `definitions()` writes the tool list for the Messages API or OpenAI's, and `call()` runs the tool
   calls the model asks for.
 - **MCP**: `.mcp("/mcp")` serves the tools on the server, for ChatGPT, Claude.ai, Claude Code or the Messages API's
-  MCP connector. It needs the feature `mcp`.
+  MCP connector. `.stdio()` serves them on stdin and stdout, for an agent that runs the app's command line. Both need
+  the feature `mcp`.
 
 ```toml
 [dependencies]
@@ -324,7 +325,7 @@ async fn main() {
   They do not keep its deadline: what awaits the call bounds it.
 
 **Give the caller for each request.** Tools given a caller as a server starts make every user of that server that
-caller.
+caller. The one exception is [`.stdio()`](#mcp-over-stdio): its process serves one user.
 
 The MCP endpoint serves many people, each with their own credential. So `.mcp(path)` refuses tools given a caller, by
 this step or the next.
@@ -669,3 +670,80 @@ the metadata of OAuth, which a page reads only when `server::cors` lists it.
 
 A cookie route keeps its own origin check, whatever the list: a call that sends a cookie from another site is the
 route's 403.
+
+## MCP over stdio
+
+An agent can start the app's command line as a child process, and speak MCP on its stdin and stdout. Only that agent
+reaches it. A port on localhost is open to every process of the user, and a token does not keep them out: they can
+read it.
+
+```rust,no_run
+# use quoll::{Authenticate, Error, Response, Result};
+use quoll::Bearer;
+use quoll::tools::Tools;
+
+# quoll::api! {
+#     pub api Api = "/api";
+#     #[auth(Bearer)]
+#     pub group Notes {
+#         /// A note of the caller, by its id.
+#         GET "/notes/{id}" => get(id: i64) -> String;
+#     }
+# }
+# struct User {
+#     name: String,
+# }
+# struct App;
+# impl Authenticate<Bearer> for App {
+#     type Caller = User;
+#     async fn authenticate(&self, _token: String) -> Result<User> {
+#         Err(Error::unauthorized("unknown or expired token"))
+#     }
+# }
+# impl NotesServer for App {
+#     async fn get(&self, user: &User, id: i64) -> Result<Response<String>> {
+#         Ok(Response::new(format!("note {id} of {}", user.name)))
+#     }
+# }
+# /// The user who signed in on this machine.
+# fn signed_in() -> User {
+#     User { name: "ana".into() }
+# }
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // stdout carries MCP alone: the logs go to stderr.
+    tracing_subscriber::fmt()
+        .with_writer(|| quoll::log::Scrubbed::new(std::io::stderr()))
+        .init();
+
+    let api = Api::router(ApiServices { notes: App });
+    let tools = Tools::new(Api::openapi(), api).all();
+
+    tools.with_caller::<App, Bearer>(signed_in()).stdio().await?;
+    Ok(())
+}
+```
+
+The agent's configuration names the command. For Claude Code:
+
+```bash
+claude mcp add notes -- notes-server --stdio
+```
+
+- **The caller** is the one its tools were given, [by either step](#whom-a-call-is-made-for). With none, a public route
+  answers, and a protected one answers its 401.
+- **It holds for the life of the process.** `with_caller` runs no `authenticate`, so a revoked token does not stop a
+  running process. One process serves one user.
+- **A refused call** is an error of the tool, the route's 401 or 403. The server goes on.
+- **The rest is the MCP endpoint's**: the instructions, the tool list and its hints, the progress and the window of a
+  stream, and cancellation. What only HTTP has does not apply: `allowed_origins`, the sign-in and the 4 MiB limit. A
+  message is 16 MiB at most.
+- **The streams are the server's.** Nothing else writes to stdout while it serves, not even a `println!`. Nothing else
+  reads stdin until the process ends.
+- **The end**: the future ends with `Ok(())` once the agent closes stdin. A call still running gets 5 s first, and every
+  answer is written. An answer to an agent that has closed its end of stdout ends the future with `Ok(())` too.
+- **The errors**: a stdin that cannot be read, a stdout that cannot be written or a first message that is no request
+  is an `io::Error`.
+- **The exit**: once the future has ended or is dropped, as in a `select!` with Ctrl-C, the process can exit at once.
+
+The notes example has both: its server serves `/mcp`, and `notes-server --stdio` serves stdio alone, as its demo user.
