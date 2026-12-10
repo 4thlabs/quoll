@@ -37,10 +37,10 @@ impl Tools {
     /// - stdin and stdout are the server's until the process ends, and the logs go to stderr: once the future is
     ///   dropped, the server may still write answers, and take one read of stdin.
     ///
-    /// The future ends with `Ok(())` once stdin is closed, before `initialize` or after it: a call still running gets
-    /// 5 s, and every answer is written first, however long the client takes to read them: an answer waits in memory
-    /// until stdout takes it. It ends so too when an answer finds stdout closed by the client. Once it has ended, or
-    /// is dropped, as in a `select!` with Ctrl-C, the process can exit at once.
+    /// The future ends with `Ok(())` once stdin is closed, or reset by a client gone, before `initialize` or after it:
+    /// a call still running gets 5 s, and every answer is written first, however long the client takes to read them:
+    /// an answer waits in memory until stdout takes it. It ends so too when an answer finds stdout closed by the
+    /// client. Once it has ended, or is dropped, as in a `select!` with Ctrl-C, the process can exit at once.
     ///
     /// ```no_run
     /// use quoll::tools::Tools;
@@ -71,7 +71,7 @@ impl Tools {
     /// # Errors
     ///
     /// An [`io::Error`] when a thread cannot be started, when the client's first message is an answer, when stdin
-    /// cannot be read or stdout written, or when the server's task fails.
+    /// cannot be read or stdout written, but for a client gone, or when the server's task fails.
     ///
     /// # Panics
     ///
@@ -139,7 +139,8 @@ async fn session(bridge: Bridge, input: DuplexStream, output: DuplexStream) -> i
 /// What a thread tells when it ends.
 type Ended = oneshot::Receiver<io::Result<()>>;
 
-/// What `stdin` gives, read on a thread until its end, or until the pipe is dropped, after one more read.
+/// What `stdin` gives, read on a thread until its end, a reset included, or until the pipe is dropped, after one
+/// more read.
 fn reader(mut stdin: impl Read + Send + 'static) -> io::Result<(DuplexStream, Ended)> {
     on_thread("quoll-mcp-stdin", CHUNK, move |runtime, pipe| {
         let mut chunk = vec![0; CHUNK];
@@ -149,6 +150,8 @@ fn reader(mut stdin: impl Read + Send + 'static) -> io::Result<(DuplexStream, En
                 Ok(0) => return Ok(()),
                 Ok(read) => read,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                // The client is gone: a Unix socket that is stdout too, closed with answers unread.
+                Err(error) if error.kind() == ErrorKind::ConnectionReset => return Ok(()),
                 Err(error) => return Err(error),
             };
 
@@ -659,12 +662,12 @@ mod tests {
         io::pipe().unwrap()
     }
 
-    /// A stdin that cannot be read.
-    struct Unreadable;
+    /// A stdin whose read fails, as the kind it holds.
+    struct Unreadable(ErrorKind);
 
     impl Read for Unreadable {
         fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-            Err(ErrorKind::PermissionDenied.into())
+            Err(self.0.into())
         }
     }
 
@@ -782,23 +785,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stdin_that_cannot_be_read_is_the_error() {
-        let error = soon(serve(bridge(), Unreadable, io::sink()))
-            .await
-            .unwrap_err();
+    async fn a_stdin_that_cannot_be_read_is_the_error_but_for_a_client_gone() {
+        for (kind, error) in [
+            (
+                ErrorKind::PermissionDenied,
+                Some(ErrorKind::PermissionDenied),
+            ),
+            // A Unix socket that is stdout too, closed by a client that has not read every answer.
+            (ErrorKind::ConnectionReset, None),
+        ] {
+            let served = soon(serve(bridge(), Unreadable(kind), io::sink())).await;
 
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert_eq!(served.err().map(|error| error.kind()), error);
 
-        // After `initialize` too, whose answer is written.
-        let (stdout, gate, written) = Gated::new();
-        let stdin = lines([initialize()]).chain(Unreadable);
+            // After `initialize` too, whose answer is written.
+            let (stdout, gate, written) = Gated::new();
+            let stdin = lines([initialize()]).chain(Unreadable(kind));
 
-        drop(gate);
+            drop(gate);
 
-        let error = soon(serve(bridge(), stdin, stdout)).await.unwrap_err();
+            let served = soon(serve(bridge(), stdin, stdout)).await;
 
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        assert!(!written.lock().unwrap().is_empty());
+            assert_eq!(served.err().map(|error| error.kind()), error);
+            assert!(!written.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
