@@ -36,7 +36,7 @@ use http::{Extensions, HeaderMap, StatusCode, header};
 use quoll_cache::{Cache, Expiry, Key, Policy};
 use tracing::{Instrument, Span};
 
-use super::{Challenges, IsGiven, Logged, challenged};
+use super::{Challenges, IsGiven, Logged, challenged, panicked};
 use crate::server::RequestId;
 use crate::server::timeout::Timeout;
 use crate::{Error, Result};
@@ -165,11 +165,7 @@ impl Detached {
             // A panic of the handler, or of the load around it, is a 500 of the server's own, which `Error` logs here.
             let answer = match std::panic::AssertUnwindSafe(run).catch_unwind().await {
                 Ok(answer) => answer,
-                Err(_) => {
-                    let panicked = Error::internal("a cached route's load panicked");
-
-                    read(panicked.into_response()).await
-                }
+                Err(panic) => read(panicked(panic).into_response()).await,
             };
 
             // A cookie is the asking request's own, whatever the status: no other reader gets it.

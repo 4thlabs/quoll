@@ -852,7 +852,7 @@ The JavaScript side follows conventions, with no plugin of quoll for now:
 
 ## Tools for agents
 
-`quoll::tools` gives the routes of a contract to an LLM agent, as tools. It reads them from `Api::openapi()`, the document orval reads, and calls them on the server's own router, in process: a tool cannot drift from its route, and the route's own authentication, scopes, validation and errors apply, the 500 of a route that panics among them, so that a call never goes unanswered for a panic. It is written with the feature `server`; MCP, over HTTP or over stdio, needs `mcp`.
+`quoll::tools` gives the routes of a contract to an LLM agent, as tools. It reads them from `Api::openapi()`, the document orval reads, and calls them on the server's own router, in process: a tool cannot drift from its route, and the route's own authentication, scopes, validation and errors apply, the 500 of a route that panics among them, so that a call of a route that panics is answered. It is written with the feature `server`; MCP, over HTTP or over stdio, needs `mcp`.
 
 ```rust,ignore
 let api = notes_server::router(app);

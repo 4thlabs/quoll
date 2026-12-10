@@ -3,6 +3,7 @@
 
 #![cfg(all(feature = "server", feature = "client"))]
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,6 +39,18 @@ impl Serialize for Number {
     }
 }
 
+/// A failure of the app's, which panics as it is logged.
+#[derive(Debug)]
+struct Unloggable;
+
+impl fmt::Display for Unloggable {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        panic!("{SECRET}")
+    }
+}
+
+impl std::error::Error for Unloggable {}
+
 quoll::api! {
     api Api = "/api";
 
@@ -49,6 +62,9 @@ quoll::api! {
         GET "/lines"     => lines() -> JsonLines<Number>;
         GET "/bytes"     => bytes() -> ByteStream;
         GET "/unwritten" => unwritten() -> Events<Number>;
+        GET "/unloggable" => unloggable() -> String;
+        GET "/unloggable/events" => unloggable_events() -> Events<Number>;
+        GET "/unloggable/lines"  => unloggable_lines() -> JsonLines<Number>;
         GET "/fine"      => fine() -> String;
     }
 }
@@ -104,6 +120,22 @@ impl FaultsServer for App {
         let numbers = stream::iter([Number(1), Number(2), Number(3)]);
 
         Ok(Response::new(Events::new(numbers)))
+    }
+
+    async fn unloggable(&self) -> Result<Response<String>> {
+        Err(Error::internal(Unloggable))
+    }
+
+    async fn unloggable_events(&self) -> Result<Response<Events<Number>>> {
+        let numbers = [Ok(Number(1)), Err(Error::internal(Unloggable))];
+
+        Ok(Response::new(Events::try_new(stream::iter(numbers))))
+    }
+
+    async fn unloggable_lines(&self) -> Result<Response<JsonLines<Number>>> {
+        let numbers = [Ok(Number(1)), Err(Error::internal(Unloggable))];
+
+        Ok(Response::new(JsonLines::try_new(stream::iter(numbers))))
     }
 
     async fn fine(&self) -> Result<Response<String>> {
@@ -222,6 +254,46 @@ async fn an_event_whose_json_panics_ends_the_events_with_a_problem() {
         soon(response.text()).await.expect("the body ends"),
         ": \n\ndata: 1\n\nevent: problem\ndata: {\"type\":\"about:blank\",\"title\":\"Internal Server Error\",\"status\":500}\n\n"
     );
+}
+
+#[tokio::test]
+async fn an_error_that_panics_as_it_is_logged_is_answered_as_a_panic() {
+    let (url, _, _) = served().await;
+    // An error is written only when a subscriber logs it.
+    let (_, _capture) = support::log::capture(false);
+
+    bare_500(
+        soon(reqwest::get(format!("{url}/api/unloggable")))
+            .await
+            .expect("the server answers"),
+    )
+    .await;
+
+    let response = soon(reqwest::get(format!("{url}/api/unloggable/events")))
+        .await
+        .expect("the server answers");
+
+    assert_eq!(
+        soon(response.text()).await.expect("the body ends"),
+        ": \n\ndata: 1\n\nevent: problem\ndata: {\"type\":\"about:blank\",\"title\":\"Internal Server Error\",\"status\":500}\n\n"
+    );
+
+    for name in ["faults_unloggable", "faults_unloggable_events"] {
+        let output = soon(tools().call(name, json!({}))).await;
+
+        assert_eq!(
+            output.status(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR),
+            "{name}"
+        );
+        failed(&output);
+    }
+
+    let output = soon(tools().call("faults_unloggable_lines", json!({}))).await;
+    let window = failed(&output);
+
+    assert_eq!(window["items"], json!([1]));
+    assert_eq!(window["error"], "the stream was cut");
 }
 
 /// Asserts that `error` is that of a body cut before its end, which a connection closed is too.
