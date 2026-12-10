@@ -743,8 +743,7 @@ claude mcp add notes -- notes-server --stdio
 - **The end**: the future ends with `Ok(())` once the agent closes stdin. A call still running gets 5 s first, and every
   answer is written. The future waits for an agent that does not read its answers, which stay in memory. Dropping the
   future ends that wait.
-- **An agent gone** is `Ok(())` too, whichever stream says so. A stdin that the agent resets counts as closed. An answer
-  to an agent that has closed its end of stdout ends the future at once.
+- **An agent gone** ends the future with `Ok(())` too: a read of stdin finds it reset, or an answer finds stdout closed.
 - **The errors**: any other stdin that cannot be read or stdout that cannot be written, or a first message that is an
   answer, is an `io::Error`.
 - **The exit**: once the future has ended or is dropped, as in a `select!` with Ctrl-C, the process can exit at once.

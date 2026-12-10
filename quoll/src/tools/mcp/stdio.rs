@@ -37,10 +37,11 @@ impl Tools {
     /// - stdin and stdout are the server's until the process ends, and the logs go to stderr: once the future is
     ///   dropped, the server may still write answers, and take one read of stdin.
     ///
-    /// The future ends with `Ok(())` once stdin is closed, or reset by a client gone, before `initialize` or after it:
-    /// a call still running gets 5 s, and every answer is written first, however long the client takes to read them:
-    /// an answer waits in memory until stdout takes it. It ends so too when an answer finds stdout closed by the
-    /// client. Once it has ended, or is dropped, as in a `select!` with Ctrl-C, the process can exit at once.
+    /// The future ends with `Ok(())` once stdin is closed, before `initialize` or after it: a call still running gets
+    /// 5 s, and every answer is written first, however long the client takes to read them: an answer waits in memory
+    /// until stdout takes it. It ends so too when the client is gone: a read of stdin finds it reset, or an answer
+    /// finds stdout closed. Once it has ended, or is dropped, as in a `select!` with Ctrl-C, the process can exit at
+    /// once.
     ///
     /// ```no_run
     /// use quoll::tools::Tools;
@@ -71,7 +72,8 @@ impl Tools {
     /// # Errors
     ///
     /// An [`io::Error`] when a thread cannot be started, when the client's first message is an answer, when stdin
-    /// cannot be read or stdout written, but for a client gone, or when the server's task fails.
+    /// cannot be read or stdout written, or when the server's task fails. A client gone is no error: a reset of
+    /// stdin, or a broken pipe or a reset of stdout.
     ///
     /// # Panics
     ///
@@ -113,7 +115,8 @@ async fn serve(
 }
 
 /// Whether `error`, of a write of stdout, says that the client has closed its end: a Unix socket, as Node gives its
-/// children, gives a write that waits a reset when the client has not read all, where a pipe is broken.
+/// children, gives a write that waits a reset when the client has not read all, where a pipe is broken. Of a read of
+/// stdin, only the reset says so, and [`reader`] reads it: any other failed read is an error.
 fn is_client_gone(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -150,7 +153,7 @@ fn reader(mut stdin: impl Read + Send + 'static) -> io::Result<(DuplexStream, En
                 Ok(0) => return Ok(()),
                 Ok(read) => read,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                // The client is gone: a Unix socket that is stdout too, closed with answers unread.
+                // The client is gone, as when it closes a Unix socket that is stdout too, with answers unread.
                 Err(error) if error.kind() == ErrorKind::ConnectionReset => return Ok(()),
                 Err(error) => return Err(error),
             };
@@ -209,6 +212,8 @@ fn on_thread(
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, PipeReader, PipeWriter};
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
     use std::sync::{Arc, Mutex, mpsc as blocking};
     use std::time::Duration;
 
@@ -791,7 +796,7 @@ mod tests {
                 ErrorKind::PermissionDenied,
                 Some(ErrorKind::PermissionDenied),
             ),
-            // A Unix socket that is stdout too, closed by a client that has not read every answer.
+            // stdin alone is reset: stdout takes the answer.
             (ErrorKind::ConnectionReset, None),
         ] {
             let served = soon(serve(bridge(), Unreadable(kind), io::sink())).await;
@@ -809,6 +814,23 @@ mod tests {
             assert_eq!(served.err().map(|error| error.kind()), error);
             assert!(!written.lock().unwrap().is_empty());
         }
+    }
+
+    /// A read finds the client gone: it closes with the rest of an answer unread, and no other is to be written.
+    #[cfg(unix)]
+    #[test]
+    fn a_client_gone_from_the_one_socket_of_both_streams_ends_the_server() {
+        let runtime = Runtime::new().unwrap();
+        let (mut client, stdin) = UnixStream::pair().unwrap();
+        let stdout = stdin.try_clone().unwrap();
+        let server = runtime.spawn(serve(bridge(), stdin, stdout));
+
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
+        writeln!(client, "{}", initialize()).unwrap();
+        client.read_exact(&mut [0]).expect("an answer");
+        drop(client);
+
+        runtime.block_on(soon(server)).unwrap().unwrap();
     }
 
     #[tokio::test]
