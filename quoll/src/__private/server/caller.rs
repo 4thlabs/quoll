@@ -9,6 +9,7 @@ use http::Extensions;
 use crate::{Authenticate, ServerScheme};
 
 /// The caller a route's handler receives, by reference.
+#[derive(Debug)]
 pub enum RouteCaller<T> {
     /// The service's, made of the request's credential: the request's own.
     Authenticated(T),

@@ -316,8 +316,8 @@ async fn main() {
 - **A `#[cache]` route whose caller is given neither reads nor fills its cache.** The cache tells users apart by their
   credential, which the call does not have. Any other call uses the cache, and a write still forgets the answers of its
   group.
-- **In a handler**, the call keeps the `RequestId` of the request, in a task that the handler spawns too. It does not
-  keep its deadline: what awaits the call bounds it.
+- **Tools given a caller in a handler** keep the `RequestId` of its request, in a task that it spawns afterwards too.
+  They do not keep its deadline: what awaits the call bounds it.
 
 **Give the caller for each request.** Tools given a caller as a server starts make every user of that server that
 caller.

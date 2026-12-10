@@ -238,10 +238,6 @@ impl<K: Key> RouteCache<K> {
     ///
     /// A caller the app gave has no credential in the key, which every user would share: its request neither reads
     /// nor fills the cache, and runs its handler as a route that is not cached does.
-    ///
-    /// # Errors
-    ///
-    /// The handler's, for a caller the app gave. An error of a load is an answer.
     pub async fn answer<C, S, A, F, Fut>(
         &self,
         key: K,
@@ -249,7 +245,7 @@ impl<K: Key> RouteCache<K> {
         service: Arc<S>,
         caller: A,
         run: F,
-    ) -> Result<Response>
+    ) -> Response
     where
         C: Challenges,
         A: IsGiven,
@@ -260,7 +256,9 @@ impl<K: Key> RouteCache<K> {
         let caller = Arc::new(caller);
 
         if given {
-            return run(service, caller, key).await;
+            return run(service, caller, key)
+                .await
+                .unwrap_or_else(|error| challenged::<C>(error.into_response()));
         }
 
         let start = |ticket| {
@@ -275,22 +273,20 @@ impl<K: Key> RouteCache<K> {
             .await
         {
             Ok(outcome) => outcome,
-            Err(error) => return Ok(failed(&error)),
+            Err(error) => return failed(&error),
         };
 
-        let answer = match outcome {
-            Outcome::Kept(answer) | Outcome::Shared(answer) => answer,
-            Outcome::Own { answer, of } if Arc::ptr_eq(&of, &ticket) => answer,
+        match outcome {
+            Outcome::Kept(answer) | Outcome::Shared(answer) => answer.into_response(),
+            Outcome::Own { answer, of } if Arc::ptr_eq(&of, &ticket) => answer.into_response(),
             // Another request's answer, which sets its cookie: this one runs its own handler, which nothing keeps.
             Outcome::Own { .. } => match start(ticket).await {
                 Ok(
                     Outcome::Kept(answer) | Outcome::Shared(answer) | Outcome::Own { answer, .. },
                 )
-                | Err(Failed(answer)) => answer,
+                | Err(Failed(answer)) => answer.into_response(),
             },
-        };
-
-        Ok(answer.into_response())
+        }
     }
 }
 

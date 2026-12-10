@@ -225,8 +225,8 @@ impl Progress for NoProgress {
 /// Where a call's result goes, which says whether the deadline of the caller's request ends a stream's window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Delivery {
-    /// In the answer of the caller's request, which its `server::timeout` bounds, as a handler's that calls
-    /// [`Tools::call`](super::Tools::call): a window ends by the deadline too.
+    /// In the answer of the caller's request, which its `server::timeout` bounds, as that of a handler which gives its
+    /// request to [`Tools::for_request`](super::Tools::for_request): a window ends by the deadline too.
     Answer,
     /// In a stream that the deadline does not bound, as the MCP endpoint's events: the window alone bounds a stream
     /// tool, as `server::timeout` bounds no stream's body.

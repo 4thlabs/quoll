@@ -3,8 +3,9 @@
 
 #![cfg(feature = "server")]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::stream;
@@ -16,6 +17,8 @@ use quoll::tools::Tools;
 use quoll::{
     Authenticate, Bearer, Error, JsonLines, Response, Result, Scheme, Scoped, ServerScheme,
 };
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Barrier, mpsc};
 
@@ -42,12 +45,23 @@ impl ServerScheme for Stamp {
     }
 }
 
+/// A query struct that takes keys beside its fields, the key of a scheme among them.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Loose {
+    /// A label.
+    pub label: Option<String>,
+    /// Any other key.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, String>,
+}
+
 quoll::api! {
     #[client(none)]
     pub api Lab = "/lab";
 
     pub scheme Key = header "X-Api-Key";
     pub scheme Session = cookie "session";
+    pub scheme Token = query "token";
 
     /// Served by a `Shelf`, whose callers are users.
     #[auth(Bearer)]
@@ -65,6 +79,8 @@ quoll::api! {
         POST "/saved" => save() -> String;
         #[auth(Stamp)]
         GET "/stamped" => stamped() -> String;
+        #[auth(Token)]
+        GET "/loose" => loose(query filter: Loose) -> String;
         /// The user and the request the route is called for.
         GET "/whose" => whose() -> String;
         /// The tool `notes_whose`, called by the handler for its own caller.
@@ -212,6 +228,14 @@ impl<S: AsRef<str> + Send + Sync + 'static> Authenticate<Stamp> for Shelf<S> {
     }
 }
 
+impl<S: AsRef<str> + Send + Sync + 'static> Authenticate<Token> for Shelf<S> {
+    type Caller = User;
+
+    async fn authenticate(&self, token: String) -> Result<User> {
+        self.counts.user(&token)
+    }
+}
+
 impl<S: AsRef<str> + Send + Sync + 'static> NotesServer for Shelf<S> {
     async fn open(&self) -> Result<Response<String>> {
         Ok(Response::new("for everyone".into()))
@@ -240,6 +264,10 @@ impl<S: AsRef<str> + Send + Sync + 'static> NotesServer for Shelf<S> {
     }
 
     async fn stamped(&self, user: &User) -> Result<Response<String>> {
+        self.notes(user)
+    }
+
+    async fn loose(&self, user: &User, _filter: Loose) -> Result<Response<String>> {
         self.notes(user)
     }
 
@@ -738,6 +766,127 @@ async fn a_caller_and_a_request_are_given_in_either_order() {
     assert_eq!(answers, [expected.clone(), expected]);
 }
 
+/// Ana's tools, their caller given in the handler of the request `id`, and the head of that request.
+async fn given_in(id: &'static str, tools: &Tools) -> (Tools, Parts) {
+    let kept = Arc::new(Mutex::new(None));
+    let chat = {
+        let (kept, tools) = (Arc::clone(&kept), tools.clone());
+
+        axum::Router::new().route(
+            "/chat",
+            axum::routing::get(async move |head: Parts| {
+                let anas = tools.with_caller::<Notebook, Bearer>(User::named("ana"));
+
+                *kept.lock().expect("no test panics with the lock") = Some((anas, head));
+            }),
+        )
+    };
+    let served = server::builder()
+        .with(server::request_id())
+        .into_router(chat);
+    let url = quoll::test::spawn(served).await;
+
+    reqwest::Client::new()
+        .get(format!("{url}/chat"))
+        .header("x-request-id", id)
+        .send()
+        .await
+        .expect("the server answers");
+
+    let given = kept.lock().expect("no test panics with the lock").take();
+
+    given.expect("the handler ran")
+}
+
+#[tokio::test]
+async fn a_call_has_the_id_of_its_request_or_of_the_handler_that_gave_its_caller() {
+    let (_, tools, _) = lab();
+    let (anas, _) = given_in("a", &tools).await;
+    let (_, second) = given_in("b", &tools).await;
+    let bare = request(&[]);
+
+    let cases = [
+        ("a caller alone", anas.clone(), "a"),
+        // The request's own id first, in either order.
+        ("a caller, then b", anas.for_request(&second), "b"),
+        (
+            "b, then a caller",
+            given_in("a", &tools.for_request(&second)).await.0,
+            "b",
+        ),
+        (
+            "b, then a caller out of a handler",
+            tools
+                .for_request(&second)
+                .with_caller::<Notebook, Bearer>(User::named("ana")),
+            "b",
+        ),
+        // A request with no id, in either order.
+        ("a caller, then no id", anas.for_request(&bare), "a"),
+        (
+            "no id, then a caller",
+            given_in("a", &tools.for_request(&bare)).await.0,
+            "a",
+        ),
+        // A second caller, out of a handler or in another one.
+        (
+            "two callers, one out of a handler",
+            anas.with_caller::<Notebook, Bearer>(User::named("ana")),
+            "a",
+        ),
+        (
+            "two callers, each in a handler",
+            given_in("c", &anas).await.0,
+            "c",
+        ),
+    ];
+
+    for (case, tools, id) in cases {
+        assert_eq!(
+            call(&tools, "notes_whose").await,
+            answered(&format!("ana in {id}")),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_a_tool_call_made_keeps_the_caller_given_to_it() {
+    let (_, inner, counts) = lab();
+    let bobs = inner.with_caller::<Notebook, Bearer>(User::named("bob"));
+    // A route of the api as another router serves it: it calls tools for the request of the tool call it is.
+    let outer = |inner: Tools| {
+        let router = axum::Router::new().route(
+            "/lab/open",
+            axum::routing::get(async move |head: Parts| {
+                let (status, text) = call(&inner.for_request(&head), "notes_mine").await;
+
+                if status == 200 {
+                    text
+                } else {
+                    format!("refused, {status}")
+                }
+            }),
+        );
+
+        Tools::new(Lab::openapi(), router).all()
+    };
+
+    let anas = outer(inner.clone()).with_caller::<Notebook, Bearer>(User::named("ana"));
+    assert_eq!(call(&anas, "notes_open").await, answered("notes of ana"));
+
+    // The caller given to the inner tools themselves comes first.
+    let anas = outer(bobs).with_caller::<Notebook, Bearer>(User::named("ana"));
+    assert_eq!(call(&anas, "notes_open").await, answered("notes of bob"));
+
+    // With none given to the tool call, the request has none.
+    assert_eq!(
+        call(&outer(inner), "notes_open").await,
+        answered("refused, 401")
+    );
+    assert_eq!(counts.authenticated(), 0);
+}
+
 #[tokio::test]
 async fn two_chats_at_once_keep_their_users_and_their_requests() {
     let (api, _, _) = lab();
@@ -747,17 +896,22 @@ async fn two_chats_at_once_keep_their_users_and_their_requests() {
         .with(server::timeout(Duration::ZERO))
         .into_router(api);
     let url = quoll::test::spawn(served).await;
+    // A chat that is refused leaves the other waiting for its tasks: each is bounded, so that the test fails.
     let chat = async |user: &str| {
-        reqwest::Client::new()
+        let answer = reqwest::Client::new()
             .post(format!("{url}/lab/chat"))
             .bearer_auth(format!("{user}-token"))
             .header("x-request-id", format!("chat-of-{user}"))
+            .timeout(Duration::from_secs(10))
             .send()
             .await
-            .expect("the server answers")
+            .unwrap_or_else(|error| panic!("the chat of {user} has no answer: {error}"));
+
+        assert_eq!(answer.status(), StatusCode::OK, "the chat of {user}");
+        answer
             .text()
             .await
-            .expect("the stream ends")
+            .unwrap_or_else(|error| panic!("the chat of {user} does not end: {error}"))
     };
 
     let (ana, bob) = tokio::join!(chat("ana"), chat("bob"));
@@ -775,20 +929,19 @@ async fn two_chats_at_once_keep_their_users_and_their_requests() {
 
 #[tokio::test]
 async fn neither_the_model_nor_the_network_gives_a_caller() {
-    let (api, tools, _) = lab();
-    let _anas = tools.with_caller::<Desk, Key>(Operator { shift: 3 });
+    let (api, tools, counts) = lab();
+    let anas = tools.with_caller::<Notebook, Bearer>(User::named("ana"));
 
-    for arguments in [
-        json!({ "X-Api-Key": "7" }),
-        json!({ "x-api-key": "7", "caller": { "shift": 7 } }),
-    ] {
-        let output = tools.call("ops_status", arguments).await;
+    // A key that the scheme of the route would read, which the model writes in a map of any key.
+    let written = json!({ "filter": { "label": "a", "token": "bob-token" } });
+    let output = anas.call("notes_loose", written).await;
 
-        assert_eq!(output.status(), Some(StatusCode::UNAUTHORIZED));
-    }
+    assert_eq!(output.status(), Some(StatusCode::UNAUTHORIZED));
+    assert_eq!(counts.authenticated(), 0);
 
+    // The router those tools call, over HTTP.
     let url = quoll::test::spawn(api).await;
-    let answer = reqwest::get(format!("{url}/lab/ops"))
+    let answer = reqwest::get(format!("{url}/lab/mine"))
         .await
         .expect("the server answers");
 
