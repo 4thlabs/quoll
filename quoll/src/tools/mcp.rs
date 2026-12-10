@@ -152,24 +152,12 @@ impl Tools {
 
         let exposed = self.exposed();
         let signs_in = SignIn::of(&self.catalog, &exposed, path)?;
-        let tools = exposed
-            .iter()
-            .map(|tool| definition(tool, self.limits))
-            .collect();
-        let shared = Arc::new(Shared {
-            catalog: Arc::clone(&self.catalog),
-            router: self.router,
-            limits: self.limits,
-            exposed: exposed.clone(),
-            tools,
-            sign_in: signs_in.clone(),
-        });
+        let bridge = Bridge::new(&self, signs_in.clone());
         let gate = Arc::new(Gate {
             origins: self.origins,
             exposed,
             sign_in: signs_in.clone(),
         });
-        let bridge = Bridge(shared);
         let config = StreamableHttpServerConfig::default()
             .disable_allowed_hosts()
             .with_legacy_session_mode(false)
@@ -505,21 +493,46 @@ fn carries_credential(request: &Parts, tool: &Tool) -> bool {
         .any(|(_, scheme)| scheme.carried(&credentials))
 }
 
-/// What every call of the endpoint shares.
+/// What every call of the server shares.
 struct Shared {
     catalog: Arc<Catalog>,
     router: Router,
     limits: Limits,
+    /// Whom a call is made for that no HTTP request carries: the caller the tools were given, or no one.
+    caller: Arc<Caller>,
     /// The exposed tools, in the order of the document.
     exposed: Exposed,
     /// Their definitions, as `tools/list` gives them.
     tools: Vec<McpTool>,
+    /// The sign-in of the endpoint's clients.
     sign_in: Option<SignIn>,
 }
 
-/// The MCP server of the endpoint, which rmcp runs for each request.
+/// The MCP server of the exposed tools, which rmcp runs for each request of the endpoint.
 #[derive(Clone)]
 struct Bridge(Arc<Shared>);
+
+impl Bridge {
+    /// The server of the tools that `tools` exposes, each call made for their caller, whose clients sign in as
+    /// `sign_in` says.
+    fn new(tools: &Tools, sign_in: Option<SignIn>) -> Self {
+        let exposed = tools.exposed();
+        let definitions = exposed
+            .iter()
+            .map(|tool| definition(tool, tools.limits))
+            .collect();
+
+        Self(Arc::new(Shared {
+            catalog: Arc::clone(&tools.catalog),
+            router: tools.router.clone(),
+            limits: tools.limits,
+            caller: tools.caller.clone().unwrap_or_default(),
+            exposed,
+            tools: definitions,
+            sign_in,
+        }))
+    }
+}
 
 /// The definition of `tool` that `tools/list` gives: its annotations from the method, and the `securitySchemes` of
 /// its route, which ChatGPT reads.
@@ -605,10 +618,8 @@ impl ServerHandler for Bridge {
             return Err(ErrorData::invalid_params(unknown_tool(&request.name), None));
         };
         let parts = context.extensions.get::<Parts>();
-        let caller = match parts {
-            Some(parts) => Caller::of(parts),
-            None => Caller::default(),
-        };
+        let of_request = parts.map(Caller::of);
+        let caller = of_request.as_ref().unwrap_or(&shared.caller);
         let mut progress = McpProgress {
             peer: context.peer.clone(),
             token: context.meta.get_progress_token(),
@@ -622,7 +633,7 @@ impl ServerHandler for Bridge {
             shared.router.clone(),
             tool,
             arguments,
-            &caller,
+            caller,
             shared.limits,
             Delivery::Stream,
             &mut progress,
