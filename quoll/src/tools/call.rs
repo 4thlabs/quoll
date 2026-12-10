@@ -228,11 +228,11 @@ pub(super) enum Delivery {
     /// In the answer of the caller's request, which its `server::timeout` bounds, as that of a handler which gives its
     /// request to [`Tools::for_request`](super::Tools::for_request): a window ends by the deadline too.
     Answer,
-    /// In a stream that the deadline does not bound, as the MCP endpoint's events: the window alone bounds a stream
-    /// tool, as `server::timeout` bounds no stream's body.
+    /// In a stream that the deadline does not bound, as the MCP endpoint's events or stdout: the window alone bounds a
+    /// stream tool, as `server::timeout` bounds no stream's body.
     #[cfg_attr(
         not(any(feature = "mcp", test)),
-        expect(dead_code, reason = "only the MCP endpoint sends a result in a stream")
+        expect(dead_code, reason = "only MCP sends a result in a stream")
     )]
     Stream,
 }
