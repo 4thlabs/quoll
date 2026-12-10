@@ -1262,17 +1262,32 @@ impl AdminServer for App {
 `server/src/main.rs`
 
 ```rust
+use notes_server::App;
+use quoll::Bearer;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let app = App::in_memory();
+    let password = notes_server::random_hex();
+    let demo = app.store.add_user("demo", &password).await?;
+
+    // An agent that runs `notes-server --stdio` gets the tools on its pipes alone, as the demo user.
+    if std::env::args().nth(1).as_deref() == Some("--stdio") {
+        // stdout carries MCP alone: the logs go to stderr.
+        tracing_subscriber::fmt()
+            .with_writer(|| quoll::log::Scrubbed::new(std::io::stderr()))
+            .init();
+
+        let tools = notes_server::tools(&notes_server::router(app))?;
+
+        tools.with_caller::<App, Bearer>(demo).stdio().await?;
+        return Ok(());
+    }
+
     // Every line the subscriber writes goes through `Scrubbed`, which takes the secrets out of it.
     tracing_subscriber::fmt()
         .with_writer(|| quoll::log::Scrubbed::new(std::io::stdout()))
         .init();
-
-    let app = notes_server::App::in_memory();
-    let password = notes_server::random_hex();
-
-    app.store.add_user("demo", &password).await?;
 
     let key = app.store.add_operator("ops")?;
 
