@@ -426,7 +426,7 @@ A call's end and its output's shape are each decided once, over MCP and through 
 1. **The end**, before anything is sent:
    - a stream tool ends with its window, and by the deadline of the request that `for_request` gives too, the earlier
      wins;
-   - a tool that is no stream ends by the deadline of its request's `server::timeout`. Over MCP, it counts from the
+   - a tool that is no stream ends by the deadline of its request's `server::timeout`. Over HTTP, it counts from the
      MCP request's start;
    - for no request, a tool that is no stream has no end.
 
@@ -674,8 +674,7 @@ route's 403.
 ## MCP over stdio
 
 An agent can start the app's command line as a child process, and speak MCP on its stdin and stdout. Only that agent
-reaches it. A port on localhost is open to every process of the user, and a token does not keep them out: they can
-read it.
+reaches it.
 
 ```rust,no_run
 # use quoll::{Authenticate, Error, Response, Result};
@@ -736,8 +735,8 @@ claude mcp add notes -- notes-server --stdio
   running process. One process serves one user.
 - **A refused call** is an error of the tool, the route's 401 or 403. The server goes on.
 - **The rest is the MCP endpoint's**: the instructions, the tool list and its hints, the progress and the window of a
-  stream, and cancellation. What only HTTP has does not apply: `allowed_origins`, the sign-in and the 4 MiB limit. A
-  message is 16 MiB at most.
+  stream, and cancellation. What only HTTP has does not apply: `allowed_origins`, the sign-in, the 4 MiB
+  limit and the layers of the server. A message is 16 MiB at most. No `server::timeout` ends a call that hangs.
 - **The streams are the server's** until the process ends. Nothing else reads stdin or writes to stdout, not even a
   `println!`. A server whose future is dropped may still write answers, and take one read of stdin.
 - **The end**: the future ends with `Ok(())` once the agent closes stdin. A call still running gets 5 s first, and every
