@@ -352,10 +352,11 @@ where
         // `next` and `write` are caught apart: `write` is not `Sync`, so no borrow of it can be held across an await.
         let written = match AssertUnwindSafe(items.next()).catch_unwind().await {
             Ok(None) => return None,
-            Ok(Some(Ok(value))) => catch_unwind(AssertUnwindSafe(|| write(value)))
-                .unwrap_or_else(|panic| Err(panicked(panic))),
+            Ok(Some(Ok(value))) => {
+                catch_unwind(AssertUnwindSafe(|| write(value))).unwrap_or_else(|_| Err(panicked()))
+            }
             Ok(Some(Err(error))) => Err(error),
-            Err(panic) => Err(panicked(panic)),
+            Err(_) => Err(panicked()),
         };
 
         let error = match written {
@@ -365,8 +366,8 @@ where
 
         drop(items);
 
-        let end = catch_unwind(AssertUnwindSafe(|| failed(error)))
-            .unwrap_or_else(|panic| failed(panicked(panic)));
+        let end =
+            catch_unwind(AssertUnwindSafe(|| failed(error))).unwrap_or_else(|_| failed(panicked()));
 
         match end {
             Failed::Last(last) => Some((Ok(last), None)),

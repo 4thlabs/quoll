@@ -2,7 +2,6 @@
 //! the arguments read from a request, and the answers, streams among them, an error answered as an RFC 9457
 //! problem.
 
-use std::any::Any;
 use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::future::Future;
@@ -420,7 +419,7 @@ impl<S: Send + Sync + 'static> Group<S> {
                 let mut response = AssertUnwindSafe(answer)
                     .catch_unwind()
                     .await
-                    .unwrap_or_else(|panic| panicked(panic).into_response());
+                    .unwrap_or_else(|_| panicked().into_response());
 
                 response.extensions_mut().insert(route.clone());
                 response
@@ -435,8 +434,8 @@ impl<S: Send + Sync + 'static> Group<S> {
 }
 
 /// The error of a panic of the app's code, a 500 of the server's own, which logs as any other does. The message of the
-/// panic, which `_panic` holds, is the panic hook's alone.
-fn panicked(_panic: Box<dyn Any + Send>) -> Error {
+/// panic is the panic hook's alone.
+fn panicked() -> Error {
     Error::internal("the code of the route panicked")
 }
 
