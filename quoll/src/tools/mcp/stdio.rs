@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 use super::Bridge;
 use crate::tools::Tools;
 
-/// The most bytes a thread moves at once, and the most its pipe holds.
+/// The most bytes a thread moves at once, and the most the pipe of stdin holds.
 const CHUNK: usize = 64 * 1024;
 
 impl Tools {
@@ -33,12 +33,13 @@ impl Tools {
     /// - The instructions, the tool list and its hints, the progress of a stream and its window, and cancellation are
     ///   those of [`mcp`](Self::mcp). What only HTTP has does not apply: [`allowed_origins`](Self::allowed_origins),
     ///   the sign-in and the limit of a request. rmcp reads a message of 16 MiB at most.
-    /// - stdout is the server's alone while the future runs, and the logs go to stderr. stdin is the server's until
-    ///   the process ends.
+    /// - stdin and stdout are the server's until the process ends, and the logs go to stderr: once the future is
+    ///   dropped, the server may still write answers, and take one read of stdin.
     ///
     /// The future ends with `Ok(())` once stdin is closed, before `initialize` or after it: a call still running gets
-    /// 5 s, and every answer is written first. It does too when an answer finds stdout closed by the client. Once it
-    /// has ended, or is dropped, as in a `select!` with Ctrl-C, the process can exit at once.
+    /// 5 s, and every answer is written first, however long the client takes to read them: an answer waits in memory
+    /// until stdout takes it. It ends so too when an answer finds stdout closed by the client. Once it has ended, or
+    /// is dropped, as in a `select!` with Ctrl-C, the process can exit at once.
     ///
     /// ```no_run
     /// use quoll::tools::Tools;
@@ -68,8 +69,8 @@ impl Tools {
     ///
     /// # Errors
     ///
-    /// An [`io::Error`] when a thread cannot be started, when the client's first message starts no session, as an
-    /// answer, when stdin cannot be read or stdout written, or when the server's task fails.
+    /// An [`io::Error`] when a thread cannot be started, when the client's first message is an answer, when stdin
+    /// cannot be read or stdout written, or when the server's task fails.
     ///
     /// # Panics
     ///
@@ -128,7 +129,7 @@ type Ended = oneshot::Receiver<io::Result<()>>;
 
 /// What `stdin` gives, read on a thread until its end, or until the pipe is dropped, after one more read.
 fn reader(mut stdin: impl Read + Send + 'static) -> io::Result<(DuplexStream, Ended)> {
-    on_thread("quoll-mcp-stdin", move |runtime, pipe| {
+    on_thread("quoll-mcp-stdin", CHUNK, move |runtime, pipe| {
         let mut chunk = vec![0; CHUNK];
 
         loop {
@@ -148,8 +149,12 @@ fn reader(mut stdin: impl Read + Send + 'static) -> io::Result<(DuplexStream, En
 }
 
 /// What goes to `stdout`, written on a thread until the pipe is dropped and all it holds is written.
+///
+/// The pipe has no bound. A write of rmcp's that waits for room, as while the agent reads nothing, is cut once stdin
+/// has been closed for 5 s, with no error: its answer would be lost. Without the pipe, each answer would wait in
+/// memory all the same, in a task of rmcp's.
 fn writer(mut stdout: impl Write + Send + 'static) -> io::Result<(DuplexStream, Ended)> {
-    on_thread("quoll-mcp-stdout", move |runtime, pipe| {
+    on_thread("quoll-mcp-stdout", usize::MAX, move |runtime, pipe| {
         let mut chunk = vec![0; CHUNK];
 
         loop {
@@ -165,14 +170,15 @@ fn writer(mut stdout: impl Write + Send + 'static) -> io::Result<(DuplexStream, 
     })
 }
 
-/// Runs `work` on a thread of its own, named `name`, with one end of a pipe: the other end, and how `work` ends. The
-/// runtime's shutdown does not wait for it.
+/// Runs `work` on a thread of its own, named `name`, with one end of a pipe that holds `most` bytes: the other end,
+/// and how `work` ends. The runtime's shutdown does not wait for it.
 fn on_thread(
     name: &str,
+    most: usize,
     work: impl FnOnce(&Handle, &mut DuplexStream) -> io::Result<()> + Send + 'static,
 ) -> io::Result<(DuplexStream, Ended)> {
     let runtime = Handle::current();
-    let (pipe, mut threads) = tokio::io::duplex(CHUNK);
+    let (pipe, mut threads) = tokio::io::duplex(most);
     let (tell, ended) = oneshot::channel();
 
     thread::Builder::new()
@@ -238,6 +244,10 @@ mod tests {
             GET "/feed" => feed() -> Events<String>;
             /// Never answers.
             GET "/hang" => hang() -> String;
+            /// Answers after 4 s.
+            GET "/late" => late() -> String;
+            /// Answers more than a pipe holds.
+            GET "/long" => long() -> String;
         }
     }
 
@@ -330,6 +340,15 @@ mod tests {
             let _ = self.0.send(Said::Hanging);
 
             std::future::pending().await
+        }
+
+        async fn late(&self) -> Result<Response<String>> {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            Ok(Response::new("late".into()))
+        }
+
+        async fn long(&self) -> Result<Response<String>> {
+            Ok(Response::new("long ".repeat(20_000)))
         }
     }
 
@@ -437,7 +456,7 @@ mod tests {
 
         let listed = served.client.list_all_tools().await.unwrap();
 
-        assert_eq!(listed.len(), 6);
+        assert_eq!(listed.len(), 8);
         assert_eq!(
             serde_json::to_value(&listed).unwrap(),
             serde_json::to_value(http.list_all_tools().await.unwrap()).unwrap()
@@ -645,14 +664,31 @@ mod tests {
         }
     }
 
-    /// A stdout that keeps what is written to it, each write slow.
-    #[derive(Clone, Default)]
-    struct Slow(Arc<Mutex<Vec<u8>>>);
+    /// A stdout that keeps what is written to it, and takes nothing until its gate, the sender, is dropped.
+    struct Gated {
+        gate: blocking::Receiver<()>,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
 
-    impl Write for Slow {
+    impl Gated {
+        /// The stdout, its gate and what it keeps.
+        fn new() -> (Self, blocking::Sender<()>, Arc<Mutex<Vec<u8>>>) {
+            let (close, gate) = blocking::channel();
+            let written = Arc::default();
+            let stdout = Self {
+                gate,
+                written: Arc::clone(&written),
+            };
+
+            (stdout, close, written)
+        }
+    }
+
+    impl Write for Gated {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            thread::sleep(Duration::from_millis(50));
-            self.0.lock().unwrap().extend_from_slice(buf);
+            let _ = self.gate.recv();
+
+            self.written.lock().unwrap().extend_from_slice(buf);
             Ok(buf.len())
         }
 
@@ -668,15 +704,31 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
+    /// The calls still running when stdin closes get rmcp's 5 s, and every answer is written then, however long stdout
+    /// takes none.
+    #[tokio::test(start_paused = true)]
     async fn every_answer_is_written_before_the_server_ends() {
-        let calls = (1..=50).map(|id| tools_call(id, "feeds_check"));
-        let stdin = lines([initialize()].into_iter().chain(calls));
-        let stdout = Slow::default();
+        let (tools, mut said) = tools();
+        let calls = (1..=50).map(|id| tools_call(id, "feeds_long"));
+        let running = [tools_call(51, "feeds_late"), tools_call(52, "feeds_hang")];
+        let stdin = lines([initialize()].into_iter().chain(calls).chain(running));
+        let (stdout, gate, written) = Gated::new();
+        let start = tokio::time::Instant::now();
+        let server = tokio::spawn(serve(Bridge::new(&tools, None), stdin, stdout));
 
-        soon(serve(bridge(), stdin, stdout.clone())).await.unwrap();
+        // The clock moves when nothing else does: by the 4 s of `late`, whenever stdin closes in them, and by the 5 s.
+        assert_eq!(said.recv().await, Some(Said::Hanging));
+        assert_eq!(said.recv().await, Some(Said::HangDropped));
 
-        let written = String::from_utf8(stdout.0.lock().unwrap().clone()).unwrap();
+        let elapsed = start.elapsed().as_secs();
+
+        assert!((5..10).contains(&elapsed), "{elapsed} s");
+        tokio::time::resume();
+        assert!(!server.is_finished());
+        drop(gate);
+        soon(server).await.unwrap().unwrap();
+
+        let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
         let mut answered: Vec<i64> = written
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).expect("a whole message"))
@@ -684,7 +736,7 @@ mod tests {
             .collect();
 
         answered.sort_unstable();
-        assert_eq!(answered, (0..=50).collect::<Vec<i64>>());
+        assert_eq!(answered, (0..=51).collect::<Vec<i64>>());
     }
 
     #[tokio::test]
@@ -696,14 +748,15 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
 
         // After `initialize` too, whose answer is written.
-        let stdout = Slow::default();
+        let (stdout, gate, written) = Gated::new();
         let stdin = lines([initialize()]).chain(Unreadable);
-        let error = soon(serve(bridge(), stdin, stdout.clone()))
-            .await
-            .unwrap_err();
+
+        drop(gate);
+
+        let error = soon(serve(bridge(), stdin, stdout)).await.unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        assert!(!stdout.0.lock().unwrap().is_empty());
+        assert!(!written.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
