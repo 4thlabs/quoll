@@ -39,7 +39,7 @@ use crate::server::timeout::{Deadline, Timeout, deadline_answer, past_deadline};
 use crate::server::{RequestId, trace};
 
 /// The caller of a tool: what its request holds, of which a call passes on what the route reads.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Caller {
     /// The headers of the caller's request.
     headers: HeaderMap,
@@ -55,7 +55,7 @@ impl Caller {
     /// The caller whose request's head is `request`: its headers, its query, its host, the authority of its URI when
     /// it has no `Host`, as over HTTP/2, and its extensions, but what axum wrote of the request's own path and the
     /// span of `server::trace`, in which its own route names its operation. The one rule of
-    /// [`Tools::call`](super::Tools::call), of the MCP endpoint and of its gate.
+    /// [`Tools::for_request`](super::Tools::for_request), of the MCP endpoint and of its gate.
     pub(super) fn of(request: &http::request::Parts) -> Self {
         let mut extensions = request.extensions.clone();
         let host =
@@ -208,7 +208,7 @@ pub(super) async fn run(
     router: Router,
     tool: &Tool,
     arguments: Map<String, Value>,
-    caller: Caller,
+    caller: &Caller,
     limits: Limits,
     delivery: Delivery,
     progress: &mut impl Progress,
@@ -514,7 +514,7 @@ fn chunks_until(
 fn request(
     tool: &Tool,
     arguments: &Map<String, Value>,
-    caller: Caller,
+    caller: &Caller,
 ) -> Result<Request<Body>, String> {
     let Parts {
         method,
@@ -527,7 +527,7 @@ fn request(
         places,
         headers: credentials,
         query: keys,
-    } = Credentials::of(tool, &caller);
+    } = Credentials::of(tool, caller);
     let Caller {
         headers: outer,
         extensions,
@@ -559,7 +559,7 @@ fn request(
     }
 
     if let Some(host) = host {
-        headers.insert(HOST, host);
+        headers.insert(HOST, host.clone());
     }
 
     let pairs: Vec<String> = query.chain(keys).collect();
@@ -581,7 +581,7 @@ fn request(
         .parse()
         .map_err(|_| "the arguments do not make a URL of the route".to_owned())?;
     *request.headers_mut() = headers;
-    *request.extensions_mut() = extensions;
+    *request.extensions_mut() = extensions.clone();
 
     Ok(request)
 }

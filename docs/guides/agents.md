@@ -81,12 +81,12 @@ async fn main() -> anyhow::Result<()> {
         }])
     );
 
-    // Out of a request, the head of an empty one is the caller.
-    let (mut caller, ()) = http::Request::new(()).into_parts();
+    // The head of the user's own request, which holds their token: here, one made for it.
+    let (mut request, ()) = http::Request::new(()).into_parts();
 
-    caller.headers.insert("authorization", "Bearer ana-token".parse()?);
+    request.headers.insert("authorization", "Bearer ana-token".parse()?);
 
-    let output = tools.call("notes_get", json!({ "id": 3 }), &caller).await;
+    let output = tools.for_request(&request).call("notes_get", json!({ "id": 3 })).await;
 
     assert_eq!(output.text(), r#""note 3 of ana""#);
     assert!(!output.is_error());

@@ -105,17 +105,16 @@
 //! assert_eq!(definitions[0]["description"], "The text of a note.");
 //!
 //! // The head of the user's own request, which holds their token: here, one made for it.
-//! let (mut caller, ()) = http::Request::new(()).into_parts();
+//! let (mut request, ()) = http::Request::new(()).into_parts();
 //!
-//! caller.headers.insert(http::header::AUTHORIZATION, "Bearer mF_9.B5f-4.1JqM".parse().unwrap());
+//! request.headers.insert(http::header::AUTHORIZATION, "Bearer mF_9.B5f-4.1JqM".parse().unwrap());
 //!
-//! let output = tools.call("notes_get", serde_json::json!({ "id": 3 }), &caller).await;
+//! let output = tools.for_request(&request).call("notes_get", serde_json::json!({ "id": 3 })).await;
 //!
 //! assert_eq!(output.text(), r#""note 3 of ana""#);
 //! assert!(!output.is_error());
 //!
-//! let (nobody, ()) = http::Request::new(()).into_parts();
-//! let output = tools.call("notes_get", serde_json::json!({ "id": 3 }), &nobody).await;
+//! let output = tools.call("notes_get", serde_json::json!({ "id": 3 })).await;
 //!
 //! assert!(output.is_error());
 //! assert_eq!(output.status(), Some(http::StatusCode::UNAUTHORIZED));
@@ -161,6 +160,8 @@ pub struct Tools {
     router: Router,
     chosen: Chosen,
     limits: Limits,
+    /// Whom each call is made for, which [`Tools::for_request`] gives: no one until it does.
+    caller: Option<Arc<Caller>>,
     /// The origins the MCP endpoint allows, which [`Tools::allowed_origins`] sets.
     #[cfg_attr(
         not(feature = "mcp"),
@@ -190,6 +191,7 @@ impl Tools {
             router,
             chosen: Chosen::default(),
             limits: Limits::default(),
+            caller: None,
             origins: None,
         }
     }
@@ -292,8 +294,43 @@ impl Tools {
         Definitions::new(format, self.exposed().iter(), self.limits)
     }
 
-    /// Calls the exposed tool `name` with `arguments`, its input, for the caller whose request's head is `caller`:
-    /// the head of the caller's own request, as an axum handler takes it with `Parts`, or one made for it.
+    /// The tools, each call made for the request whose head is `request`, the head of the user's own request, as an
+    /// axum handler takes it with `Parts`: its routes authenticate it. The tools it is called on do not change, so
+    /// that a server makes one per request.
+    ///
+    /// The route reads `request` as the MCP endpoint reads its request: the credentials of its own schemes, a query
+    /// scheme's key from the URI's query included, its `Host`, or the URI's authority when it has none, as over
+    /// HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions but the paths and the path parameters axum
+    /// matched and the span of `server::trace`: the route is its own operation. A call so gets the request's
+    /// `RequestId`, and ends by the deadline of its `server::timeout`, as [the time bound of a
+    /// call](self#the-time-bound-of-a-call) says.
+    ///
+    /// Tools kept after their request, as in a loop in the background, keep its deadline, which has passed, so that
+    /// each later call answers a 503 at once.
+    ///
+    /// ```
+    /// use http::request::Parts;
+    /// use quoll::tools::Tools;
+    ///
+    /// /// An axum handler, whose user the agent acts for.
+    /// async fn chat(tools: Tools, request: Parts) -> String {
+    ///     let tools = tools.for_request(&request);
+    ///
+    ///     tools.call("notes_get", serde_json::json!({ "id": 3 })).await.into_text()
+    /// }
+    /// ```
+    #[must_use]
+    pub fn for_request(&self, request: &http::request::Parts) -> Self {
+        Self {
+            caller: Some(Arc::new(Caller::of(request))),
+            ..self.clone()
+        }
+    }
+
+    /// Calls the exposed tool `name` with `arguments`, its input, for the request that [`for_request`] gives, or with
+    /// no credential: a public route needs none, and a protected one answers its 401.
+    ///
+    /// [`for_request`]: Self::for_request
     ///
     /// `arguments` is an object, `{"id": 3}`, its JSON text, as OpenAI gives a call's `arguments`, or `null` for none,
     /// as an MCP call with no arguments. The future it gives holds none of what it is given, and is `Send`.
@@ -304,36 +341,40 @@ impl Tools {
     /// object, a window that is not a number, a text body that is `null`, a list or an object, and a value the
     /// contract's client refuses to write.
     ///
-    /// The route reads `caller` as the MCP endpoint reads its request: the credentials of its own schemes, a query
-    /// scheme's key from the URI's query included, its `Host`, or the URI's authority when it has none, as over
-    /// HTTP/2, its `Origin` and its `Sec-Fetch-Site`, and its extensions but the paths and the path parameters axum
-    /// matched and the span of `server::trace`: the route is its own operation. A call made in a handler so gets the
-    /// request's `RequestId`, and ends by the deadline of its `server::timeout`, as [the time bound of a
-    /// call](self#the-time-bound-of-a-call) says.
-    ///
-    /// Out of a request, as in a job or a test, the head of an empty request is the caller, with the credentials it
-    /// needs. Build a fresh one for each call out of a request: a head kept after its request, as in a loop in the
-    /// background, keeps its deadline, which has passed, so that each later call answers a 503 at once.
-    ///
     /// ```
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let (mut caller, ()) = http::Request::new(()).into_parts();
+    /// use quoll::tools::Tools;
     ///
-    /// caller
-    ///     .headers
-    ///     .insert(http::header::AUTHORIZATION, "Bearer ana-token".parse()?);
-    /// # Ok(())
+    /// quoll::api! {
+    ///     pub api Api = "/api";
+    ///
+    ///     pub group Health {
+    ///         /// Whether the server answers.
+    ///         GET "/health" => check() -> String;
+    ///     }
+    /// }
+    ///
+    /// # struct App;
+    /// # impl HealthServer for App {
+    /// #     async fn check(&self) -> quoll::Result<quoll::Response<String>> {
+    /// #         Ok(quoll::Response::new("ok".into()))
+    /// #     }
+    /// # }
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let tools = Tools::new(Api::openapi(), Api::router(ApiServices { health: App })).all();
+    /// let output = tools.call("health_check", serde_json::json!({})).await;
+    ///
+    /// assert_eq!(output.text(), r#""ok""#);
     /// # }
     /// ```
     pub fn call(
         &self,
         name: &str,
         arguments: impl Serialize,
-        caller: &http::request::Parts,
     ) -> impl Future<Output = Output> + Send + 'static {
         let tool = catalog::named(self.exposing(), name).cloned();
         let arguments = serde_json::to_value(arguments);
-        let caller = Caller::of(caller);
+        let caller = self.caller.clone().unwrap_or_default();
         let router = self.router.clone();
         let limits = self.limits;
         let name = name.to_owned();
@@ -357,7 +398,7 @@ impl Tools {
                 router,
                 &tool,
                 arguments,
-                caller,
+                &caller,
                 limits,
                 delivery,
                 &mut NoProgress,
