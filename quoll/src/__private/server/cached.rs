@@ -165,7 +165,7 @@ impl Detached {
             // A panic of the handler, or of the load around it, is a 500 of the server's own, which `Error` logs here.
             let answer = match std::panic::AssertUnwindSafe(run).catch_unwind().await {
                 Ok(answer) => answer,
-                Err(panic) => read(panicked(panic).into_response()).await,
+                Err(_) => read(panicked().into_response()).await,
             };
 
             // A cookie is the asking request's own, whatever the status: no other reader gets it.
