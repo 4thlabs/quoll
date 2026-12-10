@@ -446,7 +446,7 @@ A call's end and its output's shape are each decided once, over MCP and through 
      `status()`, at a window's end, or the deadline's 503.
 
 A body that is always ready cannot hold a call past its end. Each progress notification is sent before the end too: a
-client that reads them slowly gets fewer items.
+client over HTTP that reads them slowly gets fewer items.
 
 ## The MCP endpoint
 
@@ -738,11 +738,12 @@ claude mcp add notes -- notes-server --stdio
 - **The rest is the MCP endpoint's**: the instructions, the tool list and its hints, the progress and the window of a
   stream, and cancellation. What only HTTP has does not apply: `allowed_origins`, the sign-in and the 4 MiB limit. A
   message is 16 MiB at most.
-- **The streams are the server's.** Nothing else writes to stdout while it serves, not even a `println!`. Nothing else
-  reads stdin until the process ends.
+- **The streams are the server's** until the process ends. Nothing else reads stdin or writes to stdout, not even a
+  `println!`. A server whose future is dropped may still write answers, and take one read of stdin.
 - **The end**: the future ends with `Ok(())` once the agent closes stdin. A call still running gets 5 s first, and every
-  answer is written. An answer to an agent that has closed its end of stdout ends the future with `Ok(())` too.
-- **The errors**: a stdin that cannot be read, a stdout that cannot be written or a first message that is no request
+  answer is written. The future waits for an agent that does not read its answers, which stay in memory. Dropping the
+  future ends that wait. An answer to an agent that has closed its end of stdout ends the future with `Ok(())` too.
+- **The errors**: a stdin that cannot be read, a stdout that cannot be written or a first message that is an answer
   is an `io::Error`.
 - **The exit**: once the future has ended or is dropped, as in a `select!` with Ctrl-C, the process can exit at once.
 
