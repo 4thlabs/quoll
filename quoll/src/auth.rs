@@ -234,8 +234,7 @@ pub trait Scoped {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not implement `Authenticate<{S}>`, which a group it serves, or a caller given to it, takes",
     label = "this service authenticates no `{S}` credential",
-    note = "a group or a route with `#[auth({S})]` gives each handler its caller: implement `quoll::Authenticate<{S}>` for `{Self}`, with its `type Caller` and its `async fn authenticate`",
-    note = "`Tools::with_caller` takes a scheme that the routes of `{Self}` take"
+    note = "a group or a route with `#[auth({S})]` gives each handler its caller: implement `quoll::Authenticate<{S}>` for `{Self}`, with its `type Caller` and its `async fn authenticate`"
 )]
 pub trait Authenticate<S: ServerScheme>: Send + Sync + 'static {
     /// Who a request comes from, once its credential is checked: what the handlers receive.

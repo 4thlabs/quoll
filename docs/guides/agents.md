@@ -288,18 +288,21 @@ async fn main() {
 
     // A public route needs no one.
     let output = tools.call("health_check", json!({})).await;
+
     assert_eq!(output.text(), r#""ok""#);
 
     // A user, once, for any number of calls.
     let user = User { name: "ana".into() };
     let anas = tools.with_caller::<App, Bearer>(user);
     let output = anas.call("notes_get", json!({ "id": 3 })).await;
+
     assert_eq!(output.text(), r#""note 3 of ana""#);
 
     // A caller is not always a user.
     let operator = Operator { name: "ops".into() };
     let operators = tools.with_caller::<App, Key>(operator);
     let output = operators.call("notes_operator", json!({})).await;
+
     assert_eq!(output.text(), r#""ops""#);
 }
 ```
@@ -308,8 +311,9 @@ async fn main() {
 `Authenticate<Scheme>::Caller`, which the compiler checks. It need not be `Clone`.
 
 - **It opens the routes of that service and that scheme alone.** A route of another service answers its 401, even when
-  the `Caller` of both has the same type. A second step gives another service or another scheme its caller beside the
-  first. A second caller for the same two replaces the first.
+  the `Caller` of both has the same type. A service is known by its type: two values of one type, given to two groups,
+  are one service. A second step gives another service or another scheme its caller beside the first. A second caller
+  for the same two replaces the first.
 - **No credential is read.** `authenticate` does not run, and neither does the origin check of a cookie. On
   `#[auth(A | B)]`, the first scheme given a caller gives it. The scopes of the route are still checked, with their
   403.
@@ -369,7 +373,8 @@ The call so gets the request's `RequestId`, and ends by the deadline of its `ser
 passed: each later call answers a 503 at once, without sending anything.
 
 `with_caller` and `for_request` hold together, in either order. A route whose caller is given takes it, and any other
-reads the request.
+reads the request. The call gets the request's own `RequestId`, or the one that `with_caller` keeps when the request
+has none.
 
 ## Streams
 

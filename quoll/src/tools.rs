@@ -311,8 +311,9 @@ impl Tools {
     ///
     /// `A` is the type of the service given to the api's services, `ApiServices`, and `caller` its
     /// [`Caller`](crate::Authenticate::Caller) for `S`, which need not be `Clone`. The caller opens the routes of that
-    /// service and that scheme alone: any other answers as it does with none given. A second caller for the same two
-    /// replaces the first. One for another service or another scheme is given beside it.
+    /// service and that scheme alone: any other answers as it does with none given. A service is known by its type:
+    /// two values of one type, given to two groups, are one service. A second caller for the same two replaces the
+    /// first. One for another service or another scheme is given beside it.
     ///
     /// - A route whose caller is given reads no credential: `authenticate` does not run, nor does the origin check of
     ///   a cookie. On `#[auth(A | B)]`, the first scheme given one gives it. The route's scopes are still checked,
@@ -385,8 +386,9 @@ impl Tools {
     /// call](self#the-time-bound-of-a-call) says.
     ///
     /// A caller that [`with_caller`](Self::with_caller) gives, before or after, stays given, and its routes read none
-    /// of the request's credentials. A second request replaces the first. A request that a tool call made, as a layer
-    /// of the api's router sees it, keeps the caller given to that call.
+    /// of the request's credentials. The `RequestId` is the request's own, or the one that `with_caller` keeps when
+    /// the request has none. A second request replaces the first. A request that a tool call made, as a layer of the
+    /// api's router sees it, keeps the caller given to that call.
     ///
     /// Tools kept after their request, as in a loop in the background, keep its deadline, which has passed, so that
     /// each later call answers a 503 at once.
