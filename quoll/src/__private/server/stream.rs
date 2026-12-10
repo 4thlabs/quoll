@@ -16,7 +16,7 @@ use http::{HeaderName, HeaderValue, header};
 use serde::Serialize;
 use tokio::sync::watch;
 
-use super::{caught, parts, problem_json, refusal_logged, with_headers};
+use super::{panicked, parts, problem_json, refusal_logged, with_headers};
 use crate::__private::content_type::{JSON_LINES, media_type_value};
 use crate::__private::known::{IsByteStream, IsEvents, IsJsonLines, Items, Streamed};
 use crate::{Error, Events, JsonLines, Result};
@@ -330,8 +330,8 @@ enum Failed<W> {
 }
 
 /// What the server sends of `items`: each value as `write` writes it, until the stream ends or an item fails, and
-/// then what `failed` makes of its error. The stream is dropped then. A panic of the stream, or of `write`, is an item
-/// that fails.
+/// then what `failed` makes of its error. The stream is dropped then. A panic of the stream, of `write`, or of
+/// `failed`, which logs the app's error, is an item that fails.
 ///
 /// The stream is asked for its next value only when the body is asked for its next piece, once the connection has
 /// taken the last one; and it is dropped with the body, when the connection closes.
@@ -348,13 +348,14 @@ where
 {
     stream::unfold(Some((items, write, failed)), |state| async move {
         let (mut items, write, failed) = state?;
-        let next = AssertUnwindSafe(items.next()).catch_unwind().await;
 
-        // Apart from the stream's next value, as `write` is not `Sync`: no borrow of it can be held across an await.
-        let written = match caught(next.map(Option::transpose)) {
+        // `next` and `write` are caught apart: `write` is not `Sync`, so no borrow of it can be held across an await.
+        let written = match AssertUnwindSafe(items.next()).catch_unwind().await {
             Ok(None) => return None,
-            Ok(Some(value)) => caught(catch_unwind(AssertUnwindSafe(|| write(value)))),
-            Err(error) => Err(error),
+            Ok(Some(Ok(value))) => catch_unwind(AssertUnwindSafe(|| write(value)))
+                .unwrap_or_else(|panic| Err(panicked(panic))),
+            Ok(Some(Err(error))) => Err(error),
+            Err(panic) => Err(panicked(panic)),
         };
 
         let error = match written {
@@ -364,7 +365,10 @@ where
 
         drop(items);
 
-        match failed(error) {
+        let end = catch_unwind(AssertUnwindSafe(|| failed(error)))
+            .unwrap_or_else(|panic| failed(panicked(panic)));
+
+        match end {
             Failed::Last(last) => Some((Ok(last), None)),
             Failed::Cut(error) => {
                 // hyper drops what it has not written yet when a body fails: a turn first may let it send what came

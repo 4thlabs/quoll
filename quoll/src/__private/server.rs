@@ -2,12 +2,12 @@
 //! the arguments read from a request, and the answers, streams among them, an error answered as an RFC 9457
 //! problem.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::thread;
 
 use axum::Router;
 use axum::body::Body;
@@ -409,9 +409,18 @@ impl<S: Send + Sync + 'static> Group<S> {
 
             let answer = handler(Arc::clone(&service), Request::new(request));
 
+            // The answer of an error is made inside the catch: to log the error runs its `Display`, the app's code.
+            let answer = async move {
+                answer
+                    .await
+                    .unwrap_or_else(|error| challenged::<C>(error.into_response()))
+            };
+
             Box::pin(async move {
-                let mut response = caught(AssertUnwindSafe(answer).catch_unwind().await)
-                    .unwrap_or_else(|error| challenged::<C>(error.into_response()));
+                let mut response = AssertUnwindSafe(answer)
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|panic| panicked(panic).into_response());
 
                 response.extensions_mut().insert(route.clone());
                 response
@@ -425,10 +434,10 @@ impl<S: Send + Sync + 'static> Group<S> {
     }
 }
 
-/// What the app's code gave, or a 500 of the server's own when it panicked, which logs as any other does. The panic's
-/// message is the panic hook's alone.
-fn caught<T>(run: thread::Result<Result<T>>) -> Result<T> {
-    run.unwrap_or_else(|_| Err(Error::internal("the code of the route panicked")))
+/// The error of a panic of the app's code, a 500 of the server's own, which logs as any other does. The message of the
+/// panic, which `_panic` holds, is the panic hook's alone.
+fn panicked(_panic: Box<dyn Any + Send>) -> Error {
+    Error::internal("the code of the route panicked")
 }
 
 /// The schemes a route takes, whose challenges its 401 carries: `()` for none, a scheme, or a tuple of two to four

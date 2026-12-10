@@ -829,10 +829,13 @@ A problem can carry its own `type` and extension members, so that a client tells
 
 When the app's code panics, the server goes on:
 
-- A panic of a handler or of an `authenticate` is answered 500.
+- A panic of a handler or of an `authenticate` is answered 500. A cached route whose handler panics serves its stale
+  answer when it has one: [Cached answers](#cached-answers).
 - A panic of a stream, once its 200 is sent, ends the stream as an item that fails does:
   [Streams](contract.md#streams) says how each kind ends.
 - The answer never holds the panic's message. The panic hook writes it, as
   [What stays the app's](#what-stays-the-apps) says, and quoll logs at `ERROR` that the code of the route panicked.
-- A panic of a layer that the app puts around the router is not caught. Nor is any panic when the app is built with
-  `panic = "abort"`, which ends the process.
+- A layer that the app puts around the router sees the 500, not the panic. A layer that reports panics no longer gets
+  those of a route: report them from the panic hook. A test that calls the router gets the 500 too.
+- A panic of such a layer is not caught. Nor is any panic when the app is built with `panic = "abort"`, which ends
+  the process.
