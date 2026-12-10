@@ -32,8 +32,8 @@ impl Tools {
     ///   revoked token does not stop a running process.
     /// - The instructions, the tool list and its hints, the progress of a stream and its window, and cancellation are
     ///   those of [`mcp`](Self::mcp). What only HTTP has does not apply: [`allowed_origins`](Self::allowed_origins),
-    ///   the sign-in, the limit of a request and the layers of the server, so that no `server::timeout` ends a call.
-    ///   rmcp reads a message of 16 MiB at most.
+    ///   the sign-in, the limit of a request and the layers of the server, so that a call has no deadline but the one
+    ///   `for_request` gives. rmcp reads a message of 16 MiB at most.
     /// - stdin and stdout are the server's until the process ends, and the logs go to stderr: once the future is
     ///   dropped, the server may still write answers, and take one read of stdin.
     ///

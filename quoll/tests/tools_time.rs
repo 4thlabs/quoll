@@ -4,7 +4,7 @@
 //! The rule, as `quoll::tools` states it:
 //!
 //! 1. **The end**, computed once before anything is sent: a stream tool's window, and in a handler its caller's
-//!    deadline too, the earlier wins; a tool that is no stream, its caller's deadline, over MCP counted from the MCP
+//!    deadline too, the earlier wins; a tool that is no stream, its caller's deadline, over HTTP counted from the MCP
 //!    request's start; out of a request, none. An end already past sends nothing and gives the end's own answer.
 //! 2. **The shape**, from the route's head alone: 204 done; 4xx and 5xx an error, its body read; a stream's 2xx of its
 //!    type a window; a stream route's other answer an error, its body unread; a tool that is no stream its answer.
