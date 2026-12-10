@@ -37,6 +37,11 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.16.0" }
   On the old calls, rustc advises to `remove the extra argument`. That is right for a public route alone: a protected
   one then answers 401.
 
+### Fixed
+
+- **A route that panics answers a 500**, and a stream that panics ends as for an item that fails, over HTTP and MCP
+  ([#209](https://github.com/4thlabs/quoll/issues/209)).
+
 ## [0.16.0] - 2026-12-05
 
 ### Added

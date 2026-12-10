@@ -824,3 +824,15 @@ answers `Retry-After: 30`, and `.with_header(name, value)` adds any other, like 
 
 A problem can carry its own `type` and extension members, so that a client tells two errors of one status apart:
 [A problem's type and members](errors.md#a-problems-type-and-members).
+
+### A panic
+
+When the app's code panics, the server goes on:
+
+- A panic of a handler or of an `authenticate` is answered 500.
+- A panic of a stream, once its 200 is sent, ends the stream as an item that fails does:
+  [Streams](contract.md#streams) says how each kind ends.
+- The answer never holds the panic's message. The panic hook writes it, as
+  [What stays the app's](#what-stays-the-apps) says, and quoll logs at `ERROR` that the code of the route panicked.
+- A panic of a layer that the app puts around the router is not caught. Nor is any panic when the app is built with
+  `panic = "abort"`, which ends the process.
