@@ -145,8 +145,8 @@ impl Tools {
         if self.caller.is_some() {
             return Err(Error::new(
                 ErrorKind::HasCaller,
-                "the MCP endpoint cannot serve tools given a caller, as each of its requests carries its own credential: \
-                 call `mcp` on the tools that no caller was given",
+                "the MCP endpoint cannot serve tools given a caller, as each of its requests carries its own \
+                 credential: call `mcp` on the tools that no caller was given",
             ));
         }
 

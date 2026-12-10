@@ -254,6 +254,7 @@ does not change: the router calls it once per key, then serves its answer to the
   share an answer; two credentials never do. A route with no authentication shares its answers between all callers. Each argument implements `Clone`, `Eq`, `Hash`, `Send` and
   `Sync`, and so does the credential of a scheme of the application's.
 - The request is authenticated at each request, before the cache is read.
+- An agent's tool call whose caller the app gives neither reads nor fills the cache: see [Agents](agents.md#a-caller).
 - A `2xx` is kept. Any other answer goes to the requests that waited for it, and the next request runs the handler
   again. An answer with a `Set-Cookie` is never kept.
 - When a stale answer is reloaded, a `4xx` or an answer with a `Set-Cookie` replaces it: the next request runs the
