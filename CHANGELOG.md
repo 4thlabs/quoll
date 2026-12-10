@@ -12,10 +12,12 @@ quoll is used from git, at a version's tag:
 
 ```toml
 [dependencies]
-quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.16.0" }
+quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.17.0" }
 ```
 
 ## [Unreleased]
+
+## [0.17.0] - 2026-12-10
 
 ### Added
 
@@ -258,7 +260,8 @@ keeps a frontend in sync with it. It needs Rust 1.91 or later.
 - **Serving the page**: `server::builder().page(dir)` serves a built page beside the api, on one origin. A page's
   router gets `index.html` for its paths, and the files Vite names by their hash are cached for a year.
 
-[Unreleased]: https://github.com/4thlabs/quoll/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/4thlabs/quoll/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/4thlabs/quoll/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/4thlabs/quoll/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/4thlabs/quoll/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/4thlabs/quoll/compare/v0.13.0...v0.14.0
