@@ -736,7 +736,8 @@ claude mcp add notes -- notes-server --stdio
 - **A refused call** is an error of the tool, the route's 401 or 403. The server goes on.
 - **The rest is the MCP endpoint's**: the instructions, the tool list and its hints, the progress and the window of a
   stream, and cancellation. What only HTTP has does not apply: `allowed_origins`, the sign-in, the 4 MiB
-  limit and the layers of the server. A message is 16 MiB at most. No `server::timeout` ends a call that hangs.
+  limit and the layers of the server. A message is 16 MiB at most. A call has no deadline but the one `for_request`
+  gives.
 - **The streams are the server's** until the process ends. Nothing else reads stdin or writes to stdout, not even a
   `println!`. A server whose future is dropped may still write answers, and take one read of stdin.
 - **The end**: the future ends with `Ok(())` once the agent closes stdin. A call still running gets 5 s first, and every
