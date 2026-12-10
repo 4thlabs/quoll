@@ -192,6 +192,9 @@ The `Output` holds the answer:
   arguments that serde cannot write as JSON or that are not an object, a window that is not a number, a text body that is `null`, a list or an object,
   or what the client refuses to write. Give the text back to the model either way: it says what to fix.
 
+A route that [panics](server.md#a-panic) is a call that failed, with its 500. A stream that panics gives the items it
+sent and how it ended. Over MCP, the agent gets the same answer.
+
 A tool that is not exposed answers word for word like one that does not exist, `Unknown tool: notes_remove`.
 
 The arguments are an object, its JSON text, or `null` for none, as an MCP call with no arguments.

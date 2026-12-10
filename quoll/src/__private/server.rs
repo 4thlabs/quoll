@@ -5,7 +5,9 @@
 use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::thread;
 
 use axum::Router;
 use axum::body::Body;
@@ -13,6 +15,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, RawPathParams};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, on};
+use futures_util::FutureExt;
 use http::request::Parts;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use serde::Serialize;
@@ -348,7 +351,8 @@ impl<S: Send + Sync + 'static> Group<S> {
     /// Serves `route`, which `info` describes, with `handler`, given the service and the request. An error it returns
     /// is answered as a problem; a 401 carries a `WWW-Authenticate` challenge for each scheme of `C`, the schemes the
     /// route takes, as RFC 9110 asks, and none on a route that takes no scheme, `()`. Every answer carries the route in
-    /// its extensions, where a layer reads it, and the span of `server::trace` names its operation.
+    /// its extensions, where a layer reads it, and the span of `server::trace` names its operation. A panic of
+    /// `handler`, the app's `authenticate` among what it runs, is answered 500.
     ///
     /// A route whose body holds fixed fields, `#[body(...)]`, is served by itself when no other route has its method
     /// and path, else beside the ones that have, each body served by the route whose fields it holds.
@@ -406,8 +410,7 @@ impl<S: Send + Sync + 'static> Group<S> {
             let answer = handler(Arc::clone(&service), Request::new(request));
 
             Box::pin(async move {
-                let mut response = answer
-                    .await
+                let mut response = caught(AssertUnwindSafe(answer).catch_unwind().await)
                     .unwrap_or_else(|error| challenged::<C>(error.into_response()));
 
                 response.extensions_mut().insert(route.clone());
@@ -420,6 +423,12 @@ impl<S: Send + Sync + 'static> Group<S> {
     pub fn finish(self) -> Routes {
         self.routes
     }
+}
+
+/// What the app's code gave, or a 500 of the server's own when it panicked, which logs as any other does. The panic's
+/// message is the panic hook's alone.
+fn caught<T>(run: thread::Result<Result<T>>) -> Result<T> {
+    run.unwrap_or_else(|_| Err(Error::internal("the code of the route panicked")))
 }
 
 /// The schemes a route takes, whose challenges its 401 carries: `()` for none, a scheme, or a tuple of two to four

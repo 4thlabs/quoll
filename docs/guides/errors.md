@@ -213,7 +213,8 @@ The server answers some errors itself, before or around the handler, each as a p
 - 401, a route that takes a credential and gets none, or a wrong one, with a `WWW-Authenticate` challenge;
 - 403, a caller that lacks a scope, or a request with a cookie scheme's cookie from another origin;
 - 415, a body without the content type the route reads;
-- 413, a body past `server::body_limit`, and 503, a handler past `server::timeout`.
+- 413, a body past `server::body_limit`, and 503, a handler past `server::timeout`;
+- 500, a handler that [panics](server.md#a-panic).
 
 For each route, the OpenAPI document lists the errors that quoll answers itself, and a `default` for any other.
 

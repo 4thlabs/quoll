@@ -268,6 +268,8 @@ mod tests {
             GET "/late" => late() -> String;
             /// Answers more than a pipe holds.
             GET "/long" => long() -> String;
+            /// Panics.
+            GET "/panics" => panics() -> String;
         }
     }
 
@@ -369,6 +371,10 @@ mod tests {
 
         async fn long(&self) -> Result<Response<String>> {
             Ok(Response::new("long ".repeat(20_000)))
+        }
+
+        async fn panics(&self) -> Result<Response<String>> {
+            panic!("the secret of the handler")
         }
     }
 
@@ -487,7 +493,7 @@ mod tests {
 
         let listed = served.client.list_all_tools().await.unwrap();
 
-        assert_eq!(listed.len(), 8);
+        assert_eq!(listed.len(), 9);
         assert_eq!(
             serde_json::to_value(&listed).unwrap(),
             serde_json::to_value(http.list_all_tools().await.unwrap()).unwrap()
@@ -552,6 +558,25 @@ mod tests {
             );
             assert!(result.meta.is_none(), "{name}");
         }
+
+        let result = served.call("feeds_check", json!({})).await.unwrap();
+
+        assert_eq!(text(&result), r#""ok""#);
+        served.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_route_that_panics_answers_an_error_and_the_server_goes_on() {
+        let (tools, _said) = tools();
+        let served = Served::of(&tools).await;
+        let result = served.call("feeds_panics", json!({})).await.unwrap();
+
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            serde_json::from_str::<Value>(&text(&result)).unwrap()["status"],
+            500
+        );
+        assert!(!text(&result).contains("secret"), "{}", text(&result));
 
         let result = served.call("feeds_check", json!({})).await.unwrap();
 
