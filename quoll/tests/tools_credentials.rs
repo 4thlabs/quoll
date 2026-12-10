@@ -190,7 +190,7 @@ async fn a_key_the_model_writes_is_no_credential() {
     let tools = tools();
 
     for (name, arguments) in written_keys() {
-        let output = tools.call(name, arguments, &nobody()).await;
+        let output = tools.call(name, arguments).await;
 
         assert_eq!(
             output.status(),
@@ -203,7 +203,7 @@ async fn a_key_the_model_writes_is_no_credential() {
 
 #[tokio::test]
 async fn a_scheme_header_the_contract_fixes_is_no_credential_either() {
-    let output = tools().call("things_fixed", json!({}), &nobody()).await;
+    let output = tools().call("things_fixed", json!({})).await;
 
     assert_eq!(
         output.status(),
@@ -221,7 +221,10 @@ async fn a_scheme_header_the_contract_fixes_is_the_callers() {
         .headers
         .insert("x-signature", "secret".parse().unwrap());
 
-    let output = tools().call("things_fixed", json!({}), &caller).await;
+    let output = tools()
+        .for_request(&caller)
+        .call("things_fixed", json!({}))
+        .await;
 
     assert_eq!(output.status(), Some(StatusCode::OK), "{}", output.text());
     assert_eq!(output.text(), r#""ana""#);
@@ -265,7 +268,8 @@ async fn the_callers_header_wins_over_the_models_of_its_name() {
         .insert("x-signature", "other".parse().unwrap());
 
     let output = tools
-        .call("things_signed", json!({ "X-Signature": "secret" }), &caller)
+        .for_request(&caller)
+        .call("things_signed", json!({ "X-Signature": "secret" }))
         .await;
 
     assert_eq!(output.status(), Some(StatusCode::OK), "{}", output.text());
@@ -288,7 +292,8 @@ async fn site(arguments: Value, headers: &[(&'static str, &'static str)]) -> Opt
     }
 
     tools()
-        .call("things_site", arguments, &caller)
+        .for_request(&caller)
+        .call("things_site", arguments)
         .await
         .status()
 }
@@ -339,13 +344,16 @@ async fn a_header_argument_origin_wins_on_a_route_of_no_cookie_scheme() {
         .insert(ORIGIN, "https://caller.example.com".parse().unwrap());
 
     let model = tools
+        .for_request(&caller)
         .call(
             "things_echo",
             json!({ "Origin": "https://model.example.com" }),
-            &caller,
         )
         .await;
-    let callers = tools.call("things_echo", json!({}), &caller).await;
+    let callers = tools
+        .for_request(&caller)
+        .call("things_echo", json!({}))
+        .await;
 
     assert_eq!(model.text(), r#""https://model.example.com""#);
     assert_eq!(callers.text(), r#""https://caller.example.com""#);
@@ -364,7 +372,10 @@ async fn an_http2_callers_host_is_its_uris_authority() {
         .unwrap()
         .into_parts();
 
-    let output = tools().call("things_site", json!({}), &caller).await;
+    let output = tools()
+        .for_request(&caller)
+        .call("things_site", json!({}))
+        .await;
 
     assert_eq!(output.status(), Some(StatusCode::OK), "{}", output.text());
 
@@ -379,7 +390,10 @@ async fn an_http2_callers_host_is_its_uris_authority() {
         .unwrap()
         .into_parts();
 
-    let output = tools().call("things_site", json!({}), &caller).await;
+    let output = tools()
+        .for_request(&caller)
+        .call("things_site", json!({}))
+        .await;
 
     assert_eq!(output.status(), Some(StatusCode::FORBIDDEN));
 }
@@ -392,7 +406,10 @@ async fn a_query_schemes_key_comes_from_the_callers_uri() {
         .unwrap()
         .into_parts();
 
-    let output = tools().call("things_plain", json!({}), &caller).await;
+    let output = tools()
+        .for_request(&caller)
+        .call("things_plain", json!({}))
+        .await;
 
     assert_eq!(output.status(), Some(StatusCode::OK), "{}", output.text());
     assert_eq!(output.text(), r#""ana""#);
@@ -453,9 +470,4 @@ mod over_mcp {
             r#""bob page=2&token=other""#
         );
     }
-}
-
-/// The head of an empty request: a caller with no credential.
-fn nobody() -> http::request::Parts {
-    http::Request::new(()).into_parts().0
 }

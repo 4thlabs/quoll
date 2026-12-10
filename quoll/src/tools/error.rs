@@ -6,7 +6,7 @@ use std::fmt;
 
 /// A step of [`Tools`](super::Tools) given what the document or the router does not take: a name of
 /// [`only`](super::Tools::only) or [`without`](super::Tools::without) that matches nothing, or, with the feature
-/// `mcp`, a path or a scheme the endpoint cannot serve.
+/// `mcp`, a path, a scheme or a caller the endpoint cannot serve.
 ///
 /// Its message says what to write instead:
 ///
@@ -49,6 +49,9 @@ pub enum ErrorKind {
     UnknownTool,
     /// A path of the MCP endpoint that the router cannot serve, or that has a parameter.
     InvalidPath,
+    /// Tools of an MCP endpoint that a caller was given, by [`for_request`](super::Tools::for_request): the endpoint
+    /// serves many callers, each with their own credential.
+    HasCaller,
     /// An `openid` scheme of an exposed route whose URL is not a discovery document's, from which no issuer is read.
     NoIssuer,
 }

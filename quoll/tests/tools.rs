@@ -327,14 +327,15 @@ async fn a_call_is_the_routes_request_with_the_callers_credential() {
     let tools = tools().all();
 
     let output = tools
-        .call("books_get", json!({ "id": 3 }), &bearer("secret"))
+        .for_request(&bearer("secret"))
+        .call("books_get", json!({ "id": 3 }))
         .await;
 
     assert!(!output.is_error());
     assert_eq!(output.status(), Some(StatusCode::OK));
     assert_eq!(json_of(&output), json!({ "id": 3, "title": "book 3" }));
 
-    let output = tools.call("books_get", json!({ "id": 3 }), &nobody()).await;
+    let output = tools.call("books_get", json!({ "id": 3 })).await;
 
     assert!(output.is_error());
     assert_eq!(output.status(), Some(StatusCode::UNAUTHORIZED));
@@ -346,7 +347,8 @@ async fn an_error_of_the_route_is_its_problem() {
     let tools = tools().all();
 
     let output = tools
-        .call("books_get", json!({ "id": 42 }), &bearer("secret"))
+        .for_request(&bearer("secret"))
+        .call("books_get", json!({ "id": 42 }))
         .await;
 
     assert!(output.is_error());
@@ -355,7 +357,8 @@ async fn an_error_of_the_route_is_its_problem() {
 
     // The router's own 400.
     let output = tools
-        .call("books_get", json!({ "id": "x" }), &bearer("secret"))
+        .for_request(&bearer("secret"))
+        .call("books_get", json!({ "id": "x" }))
         .await;
 
     assert_eq!(output.status(), Some(StatusCode::BAD_REQUEST));
@@ -372,14 +375,16 @@ async fn a_body_a_created_and_a_no_content_answer() {
     let caller = bearer("secret");
 
     let output = tools
-        .call("books_add", json!({ "body": { "title": "Dune" } }), &caller)
+        .for_request(&caller)
+        .call("books_add", json!({ "body": { "title": "Dune" } }))
         .await;
 
     assert_eq!(output.status(), Some(StatusCode::CREATED));
     assert_eq!(json_of(&output), json!({ "id": 10, "title": "Dune" }));
 
     let output = tools
-        .call("books_remove", json!({ "id": 3 }), &caller)
+        .for_request(&caller)
+        .call("books_remove", json!({ "id": 3 }))
         .await;
 
     assert_eq!(output.status(), Some(StatusCode::NO_CONTENT));
@@ -390,13 +395,11 @@ async fn a_body_a_created_and_a_no_content_answer() {
 #[tokio::test]
 async fn path_query_header_and_suffixed_arguments_reach_their_places() {
     let tools = tools().all();
-    let (none, ()) = http::Request::new(()).into_parts();
 
     let shelf = tools
         .call(
             "arguments_shelf",
             json!({ "id": 7, "id__query": 3, "tag": "a b&c" }),
-            &none,
         )
         .await;
 
@@ -410,7 +413,6 @@ async fn path_query_header_and_suffixed_arguments_reach_their_places() {
         .call(
             "arguments_note",
             json!({ "body__query": "in the query", "body": "in the body" }),
-            &none,
         )
         .await;
 
@@ -418,7 +420,7 @@ async fn path_query_header_and_suffixed_arguments_reach_their_places() {
     assert_eq!(json_of(&note)["text"], "in the body");
 
     let headers = tools
-        .call("arguments_headers", json!({ "X-Page": 4 }), &none)
+        .call("arguments_headers", json!({ "X-Page": 4 }))
         .await;
 
     assert_eq!(json_of(&headers)["page"], 4);
@@ -427,7 +429,6 @@ async fn path_query_header_and_suffixed_arguments_reach_their_places() {
         .call(
             "arguments_tagged",
             json!({ "tags": ["a", "b"], "ids": [1, 2] }),
-            &none,
         )
         .await;
 
@@ -452,7 +453,6 @@ async fn a_key_of_brackets_is_an_argument_of_the_tool_schemas_grammar() {
         .call(
             "arguments_articles",
             json!({ "filter_name_": "dune", "page_size_": 5 }),
-            &nobody(),
         )
         .await;
 
@@ -468,7 +468,6 @@ async fn a_joined_value_that_holds_its_separator_is_a_mistake_of_the_model() {
         .call(
             "arguments_tagged",
             json!({ "tags": ["a", "b,c"], "ids": [1] }),
-            &nobody(),
         )
         .await;
 
@@ -482,13 +481,11 @@ async fn a_joined_value_that_holds_its_separator_is_a_mistake_of_the_model() {
 #[tokio::test]
 async fn a_form_body_is_written_as_a_form() {
     let tools = tools().all();
-    let (none, ()) = http::Request::new(()).into_parts();
 
     let output = tools
         .call(
             "arguments_token",
             json!({ "body": { "user": "ana", "password": "pw" } }),
-            &none,
         )
         .await;
 
@@ -498,7 +495,6 @@ async fn a_form_body_is_written_as_a_form() {
         .call(
             "arguments_token",
             json!({ "body": { "user": "ana", "password": "no" } }),
-            &none,
         )
         .await;
 
@@ -510,7 +506,8 @@ async fn the_arguments_may_be_the_json_text_of_an_object() {
     let tools = tools().all();
 
     let output = tools
-        .call("books_get", r#"{"id": 2}"#, &bearer("secret"))
+        .for_request(&bearer("secret"))
+        .call("books_get", r#"{"id": 2}"#)
         .await;
 
     assert_eq!(json_of(&output)["id"], 2);
@@ -522,7 +519,10 @@ async fn a_mistake_of_the_model_reaches_no_route() {
     let caller = bearer("secret");
 
     for arguments in [json!([3]), json!(3), json!("[3]")] {
-        let output = tools.call("books_get", arguments, &caller).await;
+        let output = tools
+            .for_request(&caller)
+            .call("books_get", arguments)
+            .await;
 
         assert!(output.is_error());
         assert_eq!(output.status(), None);
@@ -543,7 +543,10 @@ async fn a_mistake_of_the_model_reaches_no_route() {
             "the argument `id`: the path parameter `id` of `books_get` is `..`, which is not a segment of a path: it would call another route",
         ),
     ] {
-        let output = tools.call("books_get", arguments, &caller).await;
+        let output = tools
+            .for_request(&caller)
+            .call("books_get", arguments)
+            .await;
 
         assert_eq!(output.status(), None);
         assert_eq!(output.text(), refusal);
@@ -564,14 +567,21 @@ async fn a_route_gets_the_credentials_of_its_own_schemes_alone() {
     );
 
     // A public route reads no credential of the caller's, a header named as a scheme's included.
-    let peek = tools.call("arguments_peek", json!({}), &caller).await;
+    let peek = tools
+        .for_request(&caller)
+        .call("arguments_peek", json!({}))
+        .await;
 
     assert_eq!(peek.text(), r#""none""#);
 
     // A route of a header scheme gets its header, and one of a cookie scheme the caller's whole `Cookie`.
-    let key = tools.call("schemes_key", json!({}), &caller).await;
+    let key = tools
+        .for_request(&caller)
+        .call("schemes_key", json!({}))
+        .await;
     let session = tools
-        .call("schemes_session", json!({ "body": "hi" }), &caller)
+        .for_request(&caller)
+        .call("schemes_session", json!({ "body": "hi" }))
         .await;
 
     assert_eq!(key.text(), r#""ana""#);
@@ -581,19 +591,19 @@ async fn a_route_gets_the_credentials_of_its_own_schemes_alone() {
 #[tokio::test]
 async fn a_json_body_of_null_is_the_routes_to_take() {
     let tools = tools().all();
-    let (none, ()) = http::Request::new(()).into_parts();
 
     // An `Option<T>` body takes `null`, as it does over HTTP.
-    let output = tools
-        .call("arguments_tidy", json!({ "body": null }), &none)
-        .await;
+    let output = tools.call("arguments_tidy", json!({ "body": null })).await;
 
     assert_eq!(output.status(), Some(StatusCode::OK));
     assert_eq!(json_of(&output)["body"], "none");
 
     // A body that is no `Option<T>` refuses it itself, missing as `null`.
     for arguments in [json!({ "body": null }), json!({})] {
-        let output = tools.call("books_add", arguments, &bearer("secret")).await;
+        let output = tools
+            .for_request(&bearer("secret"))
+            .call("books_add", arguments)
+            .await;
 
         assert!(
             output
@@ -603,9 +613,7 @@ async fn a_json_body_of_null_is_the_routes_to_take() {
     }
 
     // A text has no `null`: the model forgot its body.
-    let output = tools
-        .call("arguments_note", json!({ "body": null }), &none)
-        .await;
+    let output = tools.call("arguments_note", json!({ "body": null })).await;
 
     assert_eq!(output.status(), None);
     assert_eq!(
@@ -626,7 +634,9 @@ async fn a_streams_window_bounds_its_head() {
         ("feeds_stuck", nobody()),
     ] {
         let started = tokio::time::Instant::now();
-        let call = tools.call(name, json!({ "max_seconds": 0.03 }), &caller);
+        let call = tools
+            .for_request(&caller)
+            .call(name, json!({ "max_seconds": 0.03 }));
         let output = tokio::time::timeout(Duration::from_secs(1), call)
             .await
             .unwrap_or_else(|_| panic!("{name} holds the call past its window"));
@@ -644,7 +654,7 @@ async fn a_server_error_of_the_route_is_logged() {
     let tools = tools().all();
     let (log, _capture) = support::log::capture(false);
 
-    let output = tools.call("schemes_upstream", json!({}), &nobody()).await;
+    let output = tools.call("schemes_upstream", json!({})).await;
 
     assert_eq!(output.status(), Some(StatusCode::BAD_GATEWAY));
     assert!(
@@ -665,7 +675,8 @@ async fn a_call_in_a_handler_is_its_own_operation_in_the_log() {
             "/chat",
             axum::routing::post(move |caller: Parts| async move {
                 tools
-                    .call("schemes_upstream", json!({}), &caller)
+                    .for_request(&caller)
+                    .call("schemes_upstream", json!({}))
                     .await
                     .text()
                     .to_owned()
@@ -697,7 +708,7 @@ async fn arguments_that_serde_cannot_write_say_why() {
     // A map whose keys are no strings, which JSON cannot write.
     let arguments = std::collections::HashMap::from([((1, 2), 3)]);
 
-    let output = tools().all().call("books_get", arguments, &nobody()).await;
+    let output = tools().all().call("books_get", arguments).await;
 
     assert_eq!(output.status(), None);
     assert_eq!(
@@ -710,8 +721,8 @@ async fn arguments_that_serde_cannot_write_say_why() {
 async fn an_unexposed_tool_answers_as_an_unknown_one() {
     let tools = tools().only(["Books"]).unwrap();
 
-    let unexposed = tools.call("schemes_key", json!({}), &nobody()).await;
-    let unknown = tools.call("schemes_nope", json!({}), &nobody()).await;
+    let unexposed = tools.call("schemes_key", json!({})).await;
+    let unknown = tools.call("schemes_nope", json!({})).await;
 
     assert_eq!(unexposed.text(), "Unknown tool: schemes_key");
     assert_eq!(unknown.text(), "Unknown tool: schemes_nope");
@@ -719,9 +730,7 @@ async fn an_unexposed_tool_answers_as_an_unknown_one() {
     assert!(unexposed.is_error());
 
     // A route of bytes, which is never a tool.
-    let bytes = tools
-        .call("covers_cover", json!({ "id": 1 }), &nobody())
-        .await;
+    let bytes = tools.call("covers_cover", json!({ "id": 1 })).await;
 
     assert_eq!(bytes.text(), "Unknown tool: covers_cover");
 }
@@ -735,7 +744,7 @@ async fn each_schemes_credential_is_passed_on() {
     key.headers
         .insert("x-api-key", HeaderValue::from_static("secret"));
 
-    let output = tools.call("schemes_key", json!({}), &key).await;
+    let output = tools.for_request(&key).call("schemes_key", json!({})).await;
 
     assert_eq!(output.text(), r#""ana""#);
 
@@ -747,17 +756,24 @@ async fn each_schemes_credential_is_passed_on() {
     );
 
     let output = tools
-        .call("schemes_session", json!({ "body": "hi" }), &session)
+        .for_request(&session)
+        .call("schemes_session", json!({ "body": "hi" }))
         .await;
 
     assert_eq!(output.text(), r#""ana: hi""#);
 
-    let output = tools.call("schemes_me", json!({}), &bearer("scoped")).await;
+    let output = tools
+        .for_request(&bearer("scoped"))
+        .call("schemes_me", json!({}))
+        .await;
 
     assert_eq!(output.text(), r#""reader""#);
 
     // The scope the route needs, which `ana` does not have.
-    let output = tools.call("schemes_me", json!({}), &bearer("secret")).await;
+    let output = tools
+        .for_request(&bearer("secret"))
+        .call("schemes_me", json!({}))
+        .await;
 
     assert_eq!(output.status(), Some(StatusCode::FORBIDDEN));
 }
@@ -775,7 +791,8 @@ async fn a_cookie_call_from_another_site_gets_the_routes_403() {
         .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
 
     let output = tools
-        .call("schemes_session", json!({ "body": "hi" }), &caller)
+        .for_request(&caller)
+        .call("schemes_session", json!({ "body": "hi" }))
         .await;
 
     assert_eq!(output.status(), Some(StatusCode::FORBIDDEN));
@@ -794,7 +811,8 @@ async fn a_cookie_call_from_another_site_gets_the_routes_403() {
         .insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
 
     let output = tools
-        .call("schemes_session", json!({ "body": "hi" }), &caller)
+        .for_request(&caller)
+        .call("schemes_session", json!({ "body": "hi" }))
         .await;
 
     assert_eq!(output.status(), Some(StatusCode::FORBIDDEN));
@@ -805,7 +823,8 @@ async fn a_cookie_call_from_another_site_gets_the_routes_403() {
     );
 
     let output = tools
-        .call("schemes_session", json!({ "body": "hi" }), &caller)
+        .for_request(&caller)
+        .call("schemes_session", json!({ "body": "hi" }))
         .await;
 
     assert_eq!(output.status(), Some(StatusCode::OK));
@@ -821,13 +840,17 @@ async fn a_header_argument_wins_over_the_callers_header() {
         .insert("x-page", HeaderValue::from_static("9"));
 
     let output = tools
-        .call("arguments_headers", json!({ "X-Page": 4 }), &caller)
+        .for_request(&caller)
+        .call("arguments_headers", json!({ "X-Page": 4 }))
         .await;
 
     assert_eq!(json_of(&output)["page"], 4);
 
     // A header that no scheme reads is not passed on.
-    let output = tools.call("arguments_headers", json!({}), &caller).await;
+    let output = tools
+        .for_request(&caller)
+        .call("arguments_headers", json!({}))
+        .await;
 
     assert_eq!(output.status(), Some(StatusCode::BAD_REQUEST));
 }
@@ -835,9 +858,8 @@ async fn a_header_argument_wins_over_the_callers_header() {
 #[tokio::test]
 async fn a_stream_gives_the_items_of_its_window() {
     let tools = tools().all();
-    let (none, ()) = http::Request::new(()).into_parts();
 
-    let output = tools.call("feeds_feed", json!({ "count": 3 }), &none).await;
+    let output = tools.call("feeds_feed", json!({ "count": 3 })).await;
 
     assert!(!output.is_error());
     assert_eq!(
@@ -853,16 +875,14 @@ async fn a_stream_gives_the_items_of_its_window() {
     );
 
     let output = tools
-        .call("feeds_lines", json!({ "count": 30, "max_items": 2 }), &none)
+        .call("feeds_lines", json!({ "count": 30, "max_items": 2 }))
         .await;
 
     assert_eq!(json_of(&output)["items"].as_array().unwrap().len(), 2);
     assert_eq!(json_of(&output)["ended"], false);
 
     // The default, 20 items.
-    let output = tools
-        .call("feeds_feed", json!({ "count": 30 }), &none)
-        .await;
+    let output = tools.call("feeds_feed", json!({ "count": 30 })).await;
 
     assert_eq!(json_of(&output)["items"].as_array().unwrap().len(), 20);
 }
@@ -872,11 +892,7 @@ async fn a_larger_window_than_the_ceiling_is_cut_to_it() {
     let tools = tools().all().stream_limits(5, Duration::from_secs(30));
 
     let output = tools
-        .call(
-            "feeds_feed",
-            json!({ "count": 30, "max_items": 1000 }),
-            &nobody(),
-        )
+        .call("feeds_feed", json!({ "count": 30, "max_items": 1000 }))
         .await;
 
     assert_eq!(json_of(&output)["items"].as_array().unwrap().len(), 5);
@@ -887,9 +903,7 @@ async fn a_larger_window_than_the_ceiling_is_cut_to_it() {
 async fn a_stream_that_does_not_end_is_read_for_its_seconds() {
     let tools = tools().all();
 
-    let output = tools
-        .call("feeds_held", json!({ "max_seconds": 3 }), &nobody())
-        .await;
+    let output = tools.call("feeds_held", json!({ "max_seconds": 3 })).await;
 
     assert!(!output.is_error());
     assert_eq!(json_of(&output)["items"].as_array().unwrap().len(), 2);
@@ -900,7 +914,7 @@ async fn a_stream_that_does_not_end_is_read_for_its_seconds() {
 async fn a_stream_that_fails_gives_its_items_and_its_problem() {
     let tools = tools().all();
 
-    let output = tools.call("feeds_failing", json!({}), &nobody()).await;
+    let output = tools.call("feeds_failing", json!({})).await;
 
     assert!(output.is_error());
     assert_eq!(output.status(), Some(StatusCode::NOT_FOUND));
@@ -911,7 +925,7 @@ async fn a_stream_that_fails_gives_its_items_and_its_problem() {
     assert_eq!(json_of(&output)["ended"], true);
     assert_eq!(json_of(&output)["problem"]["detail"], "the shelf is gone");
 
-    let output = tools.call("feeds_cut", json!({}), &nobody()).await;
+    let output = tools.call("feeds_cut", json!({})).await;
 
     assert!(output.is_error());
     assert_eq!(
@@ -926,11 +940,7 @@ async fn a_wrong_window_is_a_mistake_of_the_model() {
     let tools = tools().all();
 
     let output = tools
-        .call(
-            "feeds_feed",
-            json!({ "count": 1, "max_items": "all" }),
-            &nobody(),
-        )
+        .call("feeds_feed", json!({ "count": 1, "max_items": "all" }))
         .await;
 
     assert_eq!(output.status(), None);
@@ -945,7 +955,7 @@ fn the_future_of_a_call_is_send_and_holds_nothing_it_is_given() {
     let name = String::from("books_get");
     let arguments = json!({ "id": 1 });
     let caller = bearer("secret");
-    let call = tools.call(&name, &arguments, &caller);
+    let call = tools.for_request(&caller).call(&name, &arguments);
 
     drop((name, arguments, caller, tools));
     is_send_static(call);
@@ -1030,7 +1040,7 @@ mod names_of_bytes {
 
         // The tool cut to 64 characters, and the tool written in the grammar of a name, each as a route of bytes's id.
         for (name, answer) in [(LONG, "long"), ("files_sanit_ze", "sanitïze")] {
-            let output = tools().all().call(name, json!({}), &super::nobody()).await;
+            let output = tools().all().call(name, json!({})).await;
 
             assert_eq!(output.status(), Some(StatusCode::OK), "{}", output.text());
             assert_eq!(super::json_of(&output), json!(answer));
@@ -1074,7 +1084,6 @@ mod refused_arguments {
             .call(
                 "items_sorted",
                 json!({ "sort_by_": ["name", "price,date"] }),
-                &super::nobody(),
             )
             .await;
 
@@ -1208,9 +1217,7 @@ mod windows {
 
     #[tokio::test]
     async fn a_window_gives_the_routes_status() {
-        let output = tools()
-            .call("ticks_empty", json!({}), &super::nobody())
-            .await;
+        let output = tools().call("ticks_empty", json!({})).await;
 
         assert_eq!(output.status(), Some(StatusCode::NO_CONTENT));
         assert!(!output.is_error());
@@ -1219,9 +1226,7 @@ mod windows {
     #[tokio::test]
     async fn a_window_of_no_seconds_sends_nothing() {
         // Its end is the call's start: an end already past, as a deadline that has passed.
-        let output = tools()
-            .call("ticks_fed", json!({ "max_seconds": 0 }), &super::nobody())
-            .await;
+        let output = tools().call("ticks_fed", json!({ "max_seconds": 0 })).await;
 
         assert_eq!(output.text(), r#"{"ended":false,"items":[]}"#);
         assert_eq!(output.status(), None);
@@ -1259,7 +1264,7 @@ mod windows {
         let tools = tools();
 
         for name in ["ticks_held", "ticks_count", "ticks_create"] {
-            let output = tools.call(name, json!({}), &caller).await;
+            let output = tools.for_request(&caller).call(name, json!({})).await;
 
             assert_eq!(
                 output.status(),
@@ -1284,7 +1289,8 @@ mod windows {
                 "/chat",
                 axum::routing::post(move |caller: Parts| async move {
                     tools
-                        .call("ticks_held", json!({ "max_seconds": 5 }), &caller)
+                        .for_request(&caller)
+                        .call("ticks_held", json!({ "max_seconds": 5 }))
                         .await
                         .text()
                         .to_owned()
@@ -1346,7 +1352,8 @@ mod paths_of_the_caller {
             "/chat/{case}",
             axum::routing::get(|parts: Parts| async move {
                 tools()
-                    .call("echo_echo", json!({ "word": "hi" }), &parts)
+                    .for_request(&parts)
+                    .call("echo_echo", json!({ "word": "hi" }))
                     .await
                     .into_text()
             }),

@@ -1,4 +1,4 @@
-use axum::http::{Request, StatusCode, request::Parts};
+use axum::http::{Request, StatusCode};
 use notes_server::User;
 use quoll::tools::Format;
 use serde_json::{Value, json};
@@ -48,10 +48,10 @@ async fn a_tool_call_carries_the_users_token() -> anyhow::Result<()> {
         .insert("authorization", format!("Bearer {token}").parse()?);
 
     let created = tools
+        .for_request(&caller)
         .call(
             "notes_create",
             json!({ "body": { "title": "Milk", "body": "" } }),
-            &caller,
         )
         .await;
 
@@ -59,18 +59,14 @@ async fn a_tool_call_carries_the_users_token() -> anyhow::Result<()> {
 
     let note: Value = serde_json::from_str(created.text())?;
     let read = tools
-        .call("notes_get", json!({ "id": note["id"] }), &caller)
+        .for_request(&caller)
+        .call("notes_get", json!({ "id": note["id"] }))
         .await;
 
     assert_eq!(serde_json::from_str::<Value>(read.text())?["title"], "Milk");
 
-    let refused = tools.call("notes_get", json!({ "id": 1 }), &nobody()).await;
+    let refused = tools.call("notes_get", json!({ "id": 1 })).await;
 
     assert_eq!(refused.status(), Some(StatusCode::UNAUTHORIZED));
     Ok(())
-}
-
-/// The head of an empty request: a caller with no credential.
-fn nobody() -> Parts {
-    Request::new(()).into_parts().0
 }

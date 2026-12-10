@@ -499,11 +499,8 @@ async fn chat_server(ms: u64) -> String {
             let case = call["case"].as_str().unwrap().to_owned();
             let started = Instant::now();
             let output = tools()
-                .call(
-                    call["name"].as_str().unwrap(),
-                    call["arguments"].clone(),
-                    &parts,
-                )
+                .for_request(&parts)
+                .call(call["name"].as_str().unwrap(), call["arguments"].clone())
                 .await;
 
             slots()
@@ -675,18 +672,14 @@ async fn observe(entry: Entry, tool: Tool, case: String, servers: &Servers) -> O
     let message = tools_call(name, arguments.clone());
     let within = |extra: u64, call| tokio::time::timeout(Duration::from_millis(4500 + extra), call);
     let (given, elapsed) = match entry {
-        Entry::Free => {
-            let (parts, ()) = http::Request::new(()).into_parts();
-
-            timed(tools().call(name, arguments, &parts)).await
-        }
+        Entry::Free => timed(tools().call(name, arguments)).await,
         Entry::Past => {
             reqwest::get(format!("{}/keep", servers.keeper))
                 .await
                 .unwrap();
             let parts = KEPT.get().unwrap().lock().unwrap().clone().expect("kept");
 
-            timed(tools().call(name, arguments, &parts)).await
+            timed(tools().for_request(&parts).call(name, arguments)).await
         }
         Entry::Handler(ms) => {
             let url = format!("{}/chat", servers.chat[&ms]);

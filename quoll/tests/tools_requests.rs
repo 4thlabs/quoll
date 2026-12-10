@@ -276,7 +276,7 @@ async fn a_tool_call_sends_the_request_of_the_contracts_client() {
         }
 
         let sent = taken(&recorded, &format!("the client's {name}"));
-        let output = tools.call(name, arguments, &caller).await;
+        let output = tools.for_request(&caller).call(name, arguments).await;
         let bridged = taken(&recorded, &format!("{name}: {}", output.text()));
 
         assert_eq!(bridged, sent, "{name}: {}", output.text());
@@ -307,11 +307,7 @@ async fn an_integral_float_is_written_as_its_integer() {
     let tools = Tools::new(Shop::openapi(), router).all();
 
     tools
-        .call(
-            "items_get",
-            json!({ "id": 3.0, "name": "n", "page": 2.0 }),
-            &nobody(),
-        )
+        .call("items_get", json!({ "id": 3.0, "name": "n", "page": 2.0 }))
         .await;
 
     assert_eq!(
@@ -329,7 +325,6 @@ async fn the_keys_of_a_flattened_map_reach_the_route() {
         .call(
             "items_loose",
             json!({ "filter": { "label": "a", "x": "1" } }),
-            &nobody(),
         )
         .await;
 
@@ -349,7 +344,7 @@ async fn a_number_or_a_boolean_is_the_text_of_a_text_body() {
 
     for (body, text) in [(json!(42), "42"), (json!(true), "true"), (json!(2.0), "2")] {
         let output = tools
-            .call("items_note", json!({ "id": 4, "body": body }), &nobody())
+            .call("items_note", json!({ "id": 4, "body": body }))
             .await;
 
         assert_eq!(
@@ -364,7 +359,7 @@ async fn a_number_or_a_boolean_is_the_text_of_a_text_body() {
     // A text has no `None`, and a list or an object is no text: the model wrote what the route cannot read.
     for body in [json!(null), json!(["a"]), json!({ "a": 1 })] {
         let output = tools
-            .call("items_note", json!({ "id": 4, "body": body }), &nobody())
+            .call("items_note", json!({ "id": 4, "body": body }))
             .await;
 
         assert_eq!(output.status(), None, "{body}");
@@ -375,9 +370,7 @@ async fn a_number_or_a_boolean_is_the_text_of_a_text_body() {
         );
     }
 
-    let output = tools
-        .call("items_note", json!({ "id": 4 }), &nobody())
-        .await;
+    let output = tools.call("items_note", json!({ "id": 4 })).await;
 
     assert_eq!(output.status(), None);
     assert!(recorded.lock().unwrap().is_empty());
@@ -398,13 +391,8 @@ async fn query_keys_that_differ_by_case_keep_their_own_schemas() {
     assert_eq!(schema["required"], json!(["id"]), "{schema}");
 
     tools
-        .call("items_cased", json!({ "id": 1, "ID": "a" }), &nobody())
+        .call("items_cased", json!({ "id": 1, "ID": "a" }))
         .await;
 
     assert_eq!(taken(&recorded, "items_cased").1, "/shop/cased?id=1&ID=a");
-}
-
-/// The head of an empty request: a caller with no credential.
-fn nobody() -> http::request::Parts {
-    http::Request::new(()).into_parts().0
 }
