@@ -1,10 +1,11 @@
-error[E0277]: `App` does not implement `Authenticate<Basic>`, which a group it serves takes
+error[E0277]: `App` does not implement `Authenticate<Basic>`, which a group it serves, or a caller given to it, takes
   --> tests/compile_fail_server/caller_of_a_scheme_not_authenticated.rs:34:19
    |
 34 |     let _ = tools.with_caller::<App, Basic>(User);
    |                   ^^^^^^^^^^^ this service authenticates no `Basic` credential
    |
    = note: a group or a route with `#[auth(Basic)]` gives each handler its caller: implement `quoll::Authenticate<Basic>` for `App`, with its `type Caller` and its `async fn authenticate`
+   = note: `Tools::with_caller` takes a scheme that the routes of `App` take
 help: the trait `Authenticate<Basic>` is not implemented for `App`
       but trait `Authenticate<Bearer>` is implemented for it
   --> tests/compile_fail_server/caller_of_a_scheme_not_authenticated.rs:18:1

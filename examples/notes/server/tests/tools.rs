@@ -41,14 +41,14 @@ async fn a_tool_call_carries_the_users_token() -> anyhow::Result<()> {
         name: "ana".into(),
     });
     let tools = notes_server::tools(&notes_server::router(app))?;
-    let (mut caller, ()) = Request::new(()).into_parts();
+    let (mut request, ()) = Request::new(()).into_parts();
 
-    caller
+    request
         .headers
         .insert("authorization", format!("Bearer {token}").parse()?);
 
-    let created = tools
-        .for_request(&caller)
+    let anas = tools.for_request(&request);
+    let created = anas
         .call(
             "notes_create",
             json!({ "body": { "title": "Milk", "body": "" } }),
@@ -58,10 +58,7 @@ async fn a_tool_call_carries_the_users_token() -> anyhow::Result<()> {
     assert_eq!(created.status(), Some(StatusCode::CREATED));
 
     let note: Value = serde_json::from_str(created.text())?;
-    let read = tools
-        .for_request(&caller)
-        .call("notes_get", json!({ "id": note["id"] }))
-        .await;
+    let read = anas.call("notes_get", json!({ "id": note["id"] })).await;
 
     assert_eq!(serde_json::from_str::<Value>(read.text())?["title"], "Milk");
 

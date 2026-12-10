@@ -181,17 +181,19 @@ impl Caches {
         };
 
         quote! {
-            #cache
-                .answer::<#challenges, _, _, _, _>(
-                    #key_type(#credential_field #(#args),*),
-                    #request.detached(),
-                    ::std::sync::Arc::clone(&#service),
-                    #given_caller,
-                    move |#service, #caller_pattern, #key_type(#credential_pattern #(#args),*)| {
-                        async move { #answer }
-                    },
-                )
-                .await
+            ::core::result::Result::Ok(
+                #cache
+                    .answer::<#challenges, _, _, _, _>(
+                        #key_type(#credential_field #(#args),*),
+                        #request.detached(),
+                        ::std::sync::Arc::clone(&#service),
+                        #given_caller,
+                        move |#service, #caller_pattern, #key_type(#credential_pattern #(#args),*)| {
+                            async move { #answer }
+                        },
+                    )
+                    .await
+            )
         }
     }
 

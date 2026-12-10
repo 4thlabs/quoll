@@ -319,8 +319,8 @@ impl Tools {
     ///   with their 403.
     /// - A `#[cache]` route whose caller is given neither reads nor fills its cache, whose key is the credential. A
     ///   write still forgets its group's answers.
-    /// - A call made in a handler keeps the `RequestId` of its request, in a task it spawns too, and not its deadline:
-    ///   what awaits the call bounds it.
+    /// - Tools given a caller in a handler keep the `RequestId` of its request, in a task that it spawns afterwards
+    ///   too, and not its deadline: what awaits the call bounds it.
     ///
     /// Give the caller for each request: tools given one as a server starts make every user of that server that
     /// caller. The MCP endpoint refuses them.
@@ -385,21 +385,24 @@ impl Tools {
     /// call](self#the-time-bound-of-a-call) says.
     ///
     /// A caller that [`with_caller`](Self::with_caller) gives, before or after, stays given, and its routes read none
-    /// of the request's credentials. A second request replaces the first.
+    /// of the request's credentials. A second request replaces the first. A request that a tool call made, as a layer
+    /// of the api's router sees it, keeps the caller given to that call.
     ///
     /// Tools kept after their request, as in a loop in the background, keep its deadline, which has passed, so that
     /// each later call answers a 503 at once.
     ///
     /// ```
+    /// use axum::Extension;
     /// use http::request::Parts;
     /// use quoll::tools::Tools;
     ///
     /// /// An axum handler, whose user the agent acts for.
-    /// async fn chat(tools: Tools, request: Parts) -> String {
+    /// async fn chat(Extension(tools): Extension<Tools>, request: Parts) -> String {
     ///     let tools = tools.for_request(&request);
     ///
     ///     tools.call("notes_get", serde_json::json!({ "id": 3 })).await.into_text()
     /// }
+    /// # let _: axum::Router = axum::Router::new().route("/chat", axum::routing::post(chat));
     /// ```
     #[must_use]
     pub fn for_request(&self, request: &http::request::Parts) -> Self {

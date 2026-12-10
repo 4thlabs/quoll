@@ -443,6 +443,8 @@
 //! - The key is the credential the request carries and the route's arguments: two credentials never share an answer.
 //!   A route with no authentication shares its answers between all its callers. Each argument, and the credential of
 //!   each scheme of the route, implements `Clone`, `Eq`, `Hash`, `Send` and `Sync`.
+//! - An agent's tool call whose caller [`Tools::with_caller`] gives has no credential: it neither reads nor fills the
+//!   cache, and its route runs as one that is not cached.
 //! - The readers of one key share one run of the handler, in a task of its own: the request that cancels does not stop
 //!   it. The run has the caller, the arguments, the span and the [`RequestId`] of the request that asks it. It is
 //!   bounded from its own start by the shortest [`server::timeout`] of the request's layers, or by 60 s when no
@@ -764,6 +766,14 @@
 #![cfg_attr(not(feature = "server"), doc = "[`test`]: crate#features")]
 #![cfg_attr(feature = "server", doc = "[`tools`]: tools")]
 #![cfg_attr(not(feature = "server"), doc = "[`tools`]: crate#features")]
+#![cfg_attr(
+    feature = "server",
+    doc = "[`Tools::with_caller`]: tools::Tools::with_caller"
+)]
+#![cfg_attr(
+    not(feature = "server"),
+    doc = "[`Tools::with_caller`]: crate#features"
+)]
 #![cfg_attr(feature = "server", doc = "[`server::timeout`]: server::timeout")]
 #![cfg_attr(feature = "server", doc = "[`RequestId`]: server::RequestId")]
 #![cfg_attr(not(feature = "server"), doc = "[`server::timeout`]: crate#features")]
