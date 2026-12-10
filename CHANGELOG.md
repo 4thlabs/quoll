@@ -17,6 +17,11 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.16.0" }
 
 ## [Unreleased]
 
+### Added
+
+- **The tools served as MCP over stdio**: `Tools::stdio()`, with the feature `mcp`, for an agent that runs the app's
+  command line as a child process ([#203](https://github.com/4thlabs/quoll/issues/203)).
+
 ### Changed
 
 - **Breaking: a tool call is given its `Caller`**: `Tools::with_caller::<App, Bearer>(user)` needs no request and no

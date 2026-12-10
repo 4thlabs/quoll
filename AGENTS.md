@@ -60,8 +60,8 @@ cargo quoll dev                                                    # the notes s
 ## Layout
 
 - `quoll/`: the crate users depend on. Its features `server` (axum), `client` (reqwest) and `mcp` (`server` and rmcp)
-  are each off by default. `quoll::tools`, with `server`, gives the routes to agents as tools, and its MCP endpoint
-  needs `mcp`: its spec is the section "Tools for agents" of `docs/spec.md`.
+  are each off by default. `quoll::tools`, with `server`, gives the routes to agents as tools, and serving
+  them as MCP, over HTTP or stdio, needs `mcp`: its spec is the section "Tools for agents" of `docs/spec.md`.
 - `quoll-macros/`: the proc macro behind `quoll::api!`. `quoll` re-exports it, and users never name it.
 - `quoll-cache/`: values kept in memory, `Cache` and its builder, with no dependency on `quoll`. Users depend on it
   from git, at the same tag as `quoll`. `quoll`'s feature `server` depends on it, for `From<quoll_cache::Error>`. Its
