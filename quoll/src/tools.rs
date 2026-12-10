@@ -64,6 +64,7 @@
 //!   authenticate it.
 //!
 //! Give the caller for each request: tools given one as a server starts make every user of that server that caller.
+//! The one exception is `Tools::stdio`, whose process serves one user.
 //!
 //! # Exposing
 //!
@@ -71,8 +72,8 @@
 //! [`Tools::all`] exposes every one; [`Tools::without`] and [`Tools::read_only`] narrow either.
 //!
 //! An app that runs its own LLM loop gives the model [`Tools::definitions`] and runs each call with
-//! [`Tools::call`]. The feature `mcp` serves the tools as an MCP endpoint on the server's own router, with
-//! `Tools::mcp`.
+//! [`Tools::call`]. The feature `mcp` serves the tools as MCP: on the server's own router, with `Tools::mcp`, or on
+//! stdin and stdout, for an agent that runs the app's command line, with `Tools::stdio`.
 //!
 //! ```
 //! use quoll::tools::{Format, Tools};
@@ -324,7 +325,8 @@ impl Tools {
     ///   too, and not its deadline: what awaits the call bounds it.
     ///
     /// Give the caller for each request: tools given one as a server starts make every user of that server that
-    /// caller. The MCP endpoint refuses them.
+    /// caller. The MCP endpoint refuses them. The one exception is `Tools::stdio`, whose process serves one user,
+    /// given once: a token revoked does not stop it, as `authenticate` does not run.
     ///
     /// ```
     /// # use quoll::{Authenticate, Bearer, Error, Response, Result};

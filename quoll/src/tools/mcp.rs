@@ -3,6 +3,8 @@
 //!
 //! rmcp serves the protocol, stateless and with server-sent events, its own `Host` and `Origin` checks off. quoll's
 //! gate runs before it: the app's own `Origin` check, then the 401 of a protected tool called with no credential.
+//!
+//! [`stdio`] serves the same server, [`Bridge`], on stdin and stdout.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -38,6 +40,8 @@ use crate::__private::auth;
 use crate::server::InvalidOrigin;
 use crate::server::Origins;
 use crate::server::body_limit::{BodyLimit, too_large};
+
+mod stdio;
 
 /// The most an MCP request holds, which the gate reads whole for a `tools/call`: rmcp's own bound.
 const REQUEST_LIMIT: usize = 4 * 1024 * 1024;
@@ -504,11 +508,12 @@ struct Shared {
     exposed: Exposed,
     /// Their definitions, as `tools/list` gives them.
     tools: Vec<McpTool>,
-    /// The sign-in of the endpoint's clients.
+    /// The sign-in of the endpoint's clients: none on stdin and stdout, which have no URL to point them at.
     sign_in: Option<SignIn>,
 }
 
-/// The MCP server of the exposed tools, which rmcp runs for each request of the endpoint.
+/// The MCP server of the exposed tools, which rmcp runs for each request of the endpoint, or once on
+/// stdin and stdout.
 #[derive(Clone)]
 struct Bridge(Arc<Shared>);
 
