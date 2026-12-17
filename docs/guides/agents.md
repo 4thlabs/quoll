@@ -14,7 +14,7 @@ Two ways to use it:
 
 ```toml
 [dependencies]
-quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.17.0", features = ["mcp"] }
+quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.18.0", features = ["mcp"] }
 ```
 
 `definitions()` and `call()` need only the feature `server`.
