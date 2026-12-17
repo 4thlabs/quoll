@@ -146,7 +146,8 @@ naming it, or a group of such routes alone, is the same error, with the reason.
   `#[serde(flatten)]` map, is one argument, an object of its fields and its other keys. The body is the argument
   `body`. The fixed fields of a body, `#[body("kind" = "a")]`, are no part of it: the call writes them, as the
   client does. Nor is a header that a scheme of the route reads, as an app's own scheme's header, or `Origin` and
-  `Sec-Fetch-Site` on a cookie route: the call always gives the caller's.
+  `Sec-Fetch-Site` on a cookie route: the call always gives the caller's. Nor is a header that `.from_request` names,
+  as [Headers from the caller's request](#headers-from-the-callers-request) says.
 - **A name the tool's schema cannot hold** is written in its grammar, as the Messages API takes a key: each character
   outside `A-Z`, `a-z`, `0-9`, `_`, `.` and `-` is `_`, and 64 characters at most. `filter[name]` is the argument
   `filter_name_`, and the request still sends `filter[name]`.
@@ -379,6 +380,50 @@ passed: each later call answers a 503 at once, without sending anything.
 `with_caller` and `for_request` hold together, in either order. A route whose caller is given takes it, and any other
 reads the request. The call gets the request's own `RequestId`, or the one that `with_caller` keeps when the request
 has none.
+
+### Headers from the caller's request
+
+A header parameter of a route is an argument of its tool, as it is an argument of the client's method: the model
+chooses it on each call, as the `If-Match` of a note it has read. Some headers are not the model's to choose: they
+come with the caller, as the run an agent works for, which the agent's MCP config writes in each of its requests.
+`.from_request(names)` names them:
+
+```rust
+# use quoll::tools::Tools;
+# use quoll::{Response, Result, Text};
+quoll::api! {
+    pub api Api = "/api";
+
+    pub group Tasks {
+        /// Reports the progress of the run.
+        POST "/report" => report(header("X-Run") run: String, text: Text) -> String;
+    }
+}
+
+# struct App;
+# impl TasksServer for App {
+#     async fn report(&self, run: String, text: Text) -> Result<Response<String>> {
+#         Ok(Response::new(format!("{run}: {}", text.0)))
+#     }
+# }
+# fn main() -> std::result::Result<(), quoll::tools::Error> {
+# let api = Api::router(ApiServices { tasks: App });
+let tools = Tools::new(Api::openapi(), api)
+    .all()
+    .from_request(["X-Run"])?;
+# Ok(())
+# }
+```
+
+- The header is no argument of any tool: the model does not see it.
+- A call gives the route the values of the request it is made for: the header of the MCP request, or of the head
+  that `for_request` gives. What the arguments or a fixed header of the contract write there is taken out first.
+- A request without the header, or no request, as over stdio or with `with_caller` alone, gives the route a request
+  without it, which the route answers as over HTTP: a required header gets its 400.
+- The route, its server, its client and the OpenAPI document do not change.
+
+A name that is no header parameter of a route, or a header that a scheme reads, which the call passes on already, is
+an error that names it, with the closest header for an unknown one. A name is read without case, as HTTP reads it.
 
 ## Streams
 

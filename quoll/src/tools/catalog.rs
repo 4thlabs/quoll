@@ -13,7 +13,7 @@ use http::request::Parts;
 use http::{HeaderName, Method};
 use serde_json::{Map, Value, json};
 
-use super::error::{Error, unknown_names};
+use super::error::{Error, invalid_headers, unknown_names};
 use super::window::{self, Limits};
 use crate::__private::auth::{self, pair_key};
 use crate::__private::join::Join;
@@ -87,6 +87,12 @@ pub(super) struct Catalog {
         expect(dead_code, reason = "the MCP endpoint says it to its clients")
     )]
     pub(super) info: Info,
+    /// The document the tools are read from, read again when [`Tools::from_request`](super::Tools::from_request)
+    /// names more headers.
+    pub(super) document: Document,
+    /// The headers whose value is the caller's, never an argument, as
+    /// [`Tools::from_request`](super::Tools::from_request) names them.
+    pub(super) from_request: Vec<HeaderName>,
 }
 
 /// The tools the steps expose, in the order of the document: where a call, over MCP or not, finds its tool by name.
@@ -169,6 +175,9 @@ pub(super) struct Tool {
     pub(super) stream: Option<Stream>,
     /// The schemes the route takes, any of them, by name, in the order of its `#[auth(...)]`.
     pub(super) schemes: Vec<(String, Scheme)>,
+    /// The route's headers whose value is the caller's, never an argument: those of its header parameters that
+    /// [`Tools::from_request`](super::Tools::from_request) names.
+    pub(super) from_caller: Vec<HeaderName>,
     /// The scopes the route needs, on each of its schemes.
     #[cfg_attr(
         not(feature = "mcp"),
@@ -269,8 +278,8 @@ const COMPONENTS: &str = "#/components/schemas/";
 const DEFS: &str = "#/$defs/";
 
 impl Catalog {
-    /// The tools of `document`, `Api::openapi()`.
-    pub(super) fn read(document: &Document) -> Self {
+    /// The tools of `document`, `Api::openapi()`, the headers of `from_request` the caller's.
+    pub(super) fn read(document: Document, from_request: Vec<HeaderName>) -> Self {
         let json = document.value();
         let schemas = json["components"]["schemas"]
             .as_object()
@@ -301,7 +310,14 @@ impl Catalog {
                     continue;
                 }
 
-                let tool = Tool::read(document.api(), group, route, path, operation, &schemas);
+                let tool = Tool::read(
+                    document.api(),
+                    group,
+                    route,
+                    (path, operation),
+                    &schemas,
+                    &from_request,
+                );
                 let name = free_name(
                     id,
                     &[],
@@ -324,7 +340,67 @@ impl Catalog {
             description: text("description"),
         };
 
-        Self { tools, bytes, info }
+        Self {
+            tools,
+            bytes,
+            info,
+            document,
+            from_request,
+        }
+    }
+
+    /// The headers `names` names, each a header parameter of a route of the document that no scheme of a route reads.
+    ///
+    /// # Errors
+    ///
+    /// An [`Error`] that names every name of `names` that is a header a scheme of a route reads, whose credential a
+    /// call takes from its caller already, and every name that is no header parameter of a route, with the closest one.
+    pub(super) fn headers(
+        &self,
+        names: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Vec<HeaderName>, Error> {
+        let mut found = Vec::new();
+        let mut unknown = Vec::new();
+        let mut credentials = Vec::new();
+
+        for name in names {
+            let name = name.as_ref();
+            let header = HeaderName::from_bytes(name.as_bytes()).ok();
+            let read_by = header.as_ref().and_then(|header| {
+                self.tools
+                    .iter()
+                    .find(|tool| Places::of(tool).headers.contains(header))
+            });
+
+            match (header, read_by) {
+                (_, Some(tool)) => credentials.push((name.to_owned(), tool.name.clone())),
+                (Some(header), None) if self.takes(&header) => {
+                    if !found.contains(&header) {
+                        found.push(header);
+                    }
+                }
+                _ => unknown.push(name.to_owned()),
+            }
+        }
+
+        if unknown.is_empty() && credentials.is_empty() {
+            return Ok(found);
+        }
+
+        let known: BTreeSet<&str> = self
+            .tools
+            .iter()
+            .flat_map(|tool| header_params(tool.route))
+            .collect();
+
+        Err(invalid_headers(&unknown, &credentials, &known))
+    }
+
+    /// Whether a route of the document takes `header` as a parameter.
+    fn takes(&self, header: &HeaderName) -> bool {
+        self.tools.iter().any(|tool| {
+            header_params(tool.route).any(|name| name.eq_ignore_ascii_case(header.as_str()))
+        })
     }
 
     /// The indices of the tools `names` names. Each name names one kind, the first that has it: a tool's name, then an
@@ -438,14 +514,15 @@ impl Scheme {
 
 impl Tool {
     /// The tool of `route`, of `group` in `api`, which the document writes at `path` as `operation`, whose references
-    /// point into `schemas`. Its name is its operation id, which [`Catalog::read`] rewrites.
+    /// point into `schemas`, the headers of `from_request` the caller's. Its name is its operation id, which
+    /// [`Catalog::read`] rewrites.
     fn read(
         api: &'static Api,
         group: &'static Group,
         route: &'static Route,
-        path: &str,
-        operation: &Value,
+        (path, operation): (&str, &Value),
         schemas: &Map<String, Value>,
+        from_request: &[HeaderName],
     ) -> Self {
         let method = route.info.method.method();
         let text: Vec<&str> = ["summary", "description"]
@@ -501,6 +578,7 @@ impl Tool {
             body,
             stream,
             schemes,
+            from_caller: Vec::new(),
             scopes,
             public: route.auth.as_ref().is_none_or(|auth| auth.optional),
             properties: Map::new(),
@@ -513,6 +591,7 @@ impl Tool {
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default(),
+            from_request,
         );
 
         if let Some(schema) = body_schema {
@@ -530,8 +609,9 @@ impl Tool {
 
     /// Reads the route's parameters, with the schema of each from `described`, the document's parameters of the
     /// operation: the path's first, then the query's and the headers', so that a path parameter keeps its key when a
-    /// query struct's field shares it. A header that a scheme of the route reads is left out.
-    fn read_parameters(&mut self, described: &[Value]) {
+    /// query struct's field shares it. A header that a scheme of the route reads is left out, and so is a header of
+    /// `from_request`, which the call takes from the caller.
+    fn read_parameters(&mut self, described: &[Value], from_request: &[HeaderName]) {
         let replaced = Places::of(self).headers;
         let mut taken: BTreeSet<String> = BTreeSet::new();
 
@@ -553,12 +633,23 @@ impl Tool {
         read.sort_by_key(|(place, _, _)| place.rank());
 
         for (place, wire, parameter) in read {
+            let header = match place {
+                Place::Header => HeaderName::from_bytes(wire.as_bytes()).ok(),
+                _ => None,
+            };
+
             // A header a scheme of the route reads is always the caller's, whatever the model writes: it is not
             // offered.
-            if place == Place::Header
-                && HeaderName::from_bytes(wire.as_bytes())
-                    .is_ok_and(|name| replaced.contains(&name))
-            {
+            if header.as_ref().is_some_and(|name| replaced.contains(name)) {
+                continue;
+            }
+
+            // Nor is a header the app gives from the caller's request, which the model never writes.
+            if let Some(name) = header.filter(|name| from_request.contains(name)) {
+                if !self.from_caller.contains(&name) {
+                    self.from_caller.push(name);
+                }
+
                 continue;
             }
 
@@ -614,6 +705,14 @@ impl Tool {
             None => self.description.clone(),
         }
     }
+}
+
+/// The names of `route`'s header parameters, as the contract writes them.
+fn header_params(route: &Route) -> impl Iterator<Item = &'static str> {
+    route.params.iter().filter_map(|param| match param.place {
+        RoutePlace::Header { .. } => Some(param.name),
+        _ => None,
+    })
 }
 
 /// Why `route` is never a tool, when it reads or writes bytes.

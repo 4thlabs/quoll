@@ -10,7 +10,7 @@
 //! - **Its input** is one JSON object: each path, query and header parameter by its name, and `body` for the route's
 //!   body, each with the schema of the document, the schemas it refers to under `$defs`. A body's fixed fields,
 //!   `#[body("kind" = "a")]`, are no part of it: the call writes them. Nor is a header that a scheme of the route
-//!   reads, which the call takes from the caller. A name's characters outside `[A-Za-z0-9_.-]` are written `_`, 64
+//!   reads, nor one that [`Tools::from_request`] names, which the call takes from the caller. A name's characters outside `[A-Za-z0-9_.-]` are written `_`, 64
 //!   at most, as the Messages API takes a key: `filter[name]` is `filter_name_`. A parameter whose name is taken, as
 //!   `body` on a route with a body, or by another parameter, is named with its place after two underscores:
 //!   `id__query`, then `id__query_2`.
@@ -199,7 +199,7 @@ impl Tools {
     /// the MCP endpoint goes through those, and each tool call then goes to the route.
     pub fn new(document: Document, router: Router) -> Self {
         Self {
-            catalog: Arc::new(Catalog::read(&document)),
+            catalog: Arc::new(Catalog::read(document, Vec::new())),
             router,
             chosen: Chosen::default(),
             limits: Limits::default(),
@@ -254,6 +254,85 @@ impl Tools {
     pub fn read_only(mut self) -> Self {
         self.chosen.read_only = true;
         self
+    }
+
+    /// Gives the routes the headers `names` names from the caller's request, never from the model: the MCP request
+    /// of the endpoint, or the head that [`for_request`](Self::for_request) gives.
+    ///
+    /// Each name is a header parameter of a route, `header("X-Flow-Run") run: String`, which is then no argument of
+    /// its tool. A call sends the route the caller's values of it, as it sends a scheme's credential: what the
+    /// arguments or the contract's fixed headers write there is taken out first. A request without it, or no request,
+    /// as over stdio or with [`with_caller`](Self::with_caller) alone, gives the route none, and the route answers as
+    /// it answers a request without the header. A header given from the request is a
+    /// value of the caller's context that the model must not choose, as the run an agent works for, which the agent's
+    /// MCP config writes in each request. The route, its server, its client and its document are unchanged.
+    ///
+    /// ```
+    /// use quoll::tools::{Format, Tools};
+    /// use quoll::{Response, Result, Text};
+    ///
+    /// quoll::api! {
+    ///     pub api Api = "/api";
+    ///
+    ///     pub group Tasks {
+    ///         /// Reports the progress of the run.
+    ///         POST "/report" => report(header("X-Run") run: String, text: Text) -> String;
+    ///     }
+    /// }
+    ///
+    /// struct App;
+    ///
+    /// impl TasksServer for App {
+    ///     async fn report(&self, run: String, text: Text) -> Result<Response<String>> {
+    ///         Ok(Response::new(format!("{run}: {}", text.0)))
+    ///     }
+    /// }
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> std::result::Result<(), quoll::tools::Error> {
+    /// let api = Api::router(ApiServices { tasks: App });
+    /// let tools = Tools::new(Api::openapi(), api)
+    ///     .all()
+    ///     .from_request(["X-Run"])?;
+    ///
+    /// let definitions = serde_json::to_value(tools.definitions(Format::Anthropic)).unwrap();
+    ///
+    /// assert_eq!(definitions[0]["input_schema"]["required"], serde_json::json!(["body"]));
+    ///
+    /// let (mut caller, ()) = http::Request::new(()).into_parts();
+    ///
+    /// caller.headers.insert("x-run", "run-12".parse().unwrap());
+    ///
+    /// let arguments = serde_json::json!({ "body": "done", "X-Run": "run-13" });
+    /// let output = tools.for_request(&caller).call("tasks_report", arguments).await;
+    ///
+    /// assert_eq!(output.text(), r#""run-12: done""#);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// An [`Error`] of [`ErrorKind::InvalidHeader`] that names every name of `names` that is no header parameter of a
+    /// route of the document, with the closest one, and every header a scheme of a route reads, whose credential a call
+    /// takes from its caller already.
+    pub fn from_request(
+        mut self,
+        names: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Self, Error> {
+        let mut from_request = self.catalog.from_request.clone();
+
+        for header in self.catalog.headers(names)? {
+            if !from_request.contains(&header) {
+                from_request.push(header);
+            }
+        }
+
+        let document = self.catalog.document.clone();
+
+        // The document is read again in the same order: the steps' indices still name the same tools.
+        self.catalog = Arc::new(Catalog::read(document, from_request));
+        Ok(self)
     }
 
     /// The ceiling of a stream tool's window: the most items it reads, and the longest it waits for them, 100 items
