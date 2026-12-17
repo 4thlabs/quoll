@@ -17,6 +17,11 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.17.0" }
 
 ## [Unreleased]
 
+### Added
+
+- **Headers from the caller's request**: `Tools::from_request(names)` gives the routes headers of the MCP request or
+  of `call()`'s caller, which are no arguments of the tools ([#216](https://github.com/4thlabs/quoll/issues/216)).
+
 ## [0.17.0] - 2026-12-10
 
 ### Added

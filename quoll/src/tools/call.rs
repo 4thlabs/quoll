@@ -579,6 +579,16 @@ fn request(
 
     headers.extend(credentials);
 
+    // A header the app gives from the caller's request is the caller's alone, as a credential is: the model never
+    // writes it, nor does a fixed header of the contract.
+    for name in &tool.from_caller {
+        headers.remove(name);
+
+        for value in outer.get_all(name) {
+            headers.append(name.clone(), value.clone());
+        }
+    }
+
     let query = query
         .iter()
         .flat_map(|query| query.split('&'))

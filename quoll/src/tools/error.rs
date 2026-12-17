@@ -5,7 +5,8 @@ use std::error::Error as StdError;
 use std::fmt;
 
 /// A step of [`Tools`](super::Tools) given what the document or the router does not take: a name of
-/// [`only`](super::Tools::only) or [`without`](super::Tools::without) that matches nothing, or, with the feature
+/// [`only`](super::Tools::only) or [`without`](super::Tools::without) that matches nothing, a header of
+/// [`from_request`](super::Tools::from_request) that no route takes or that a scheme reads, or, with the feature
 /// `mcp`, a path, a scheme or a caller the endpoint cannot serve.
 ///
 /// Its message says what to write instead:
@@ -47,6 +48,9 @@ pub enum ErrorKind {
     /// A name of [`only`](super::Tools::only) or [`without`](super::Tools::without) that is no operation and no
     /// group of the document, or a route of bytes named by [`only`](super::Tools::only), which is never a tool.
     UnknownTool,
+    /// A name of [`from_request`](super::Tools::from_request) that is no header parameter of a route of the document,
+    /// or a header that a scheme of a route reads, whose credential a call takes from its caller already.
+    InvalidHeader,
     /// A path of the MCP endpoint that the router cannot serve, or that has a parameter.
     InvalidPath,
     /// Tools of an MCP endpoint that a caller was given, by [`with_caller`](super::Tools::with_caller) or
@@ -88,17 +92,9 @@ pub(super) fn unknown_names(
     let mut parts = Vec::new();
 
     if !unknown.is_empty() {
-        let names: Vec<String> = unknown
-            .iter()
-            .map(|name| match closest(name, known) {
-                Some(close) => format!("`{name}` (did you mean `{close}`?)"),
-                None => format!("`{name}`"),
-            })
-            .collect();
-
         parts.push(format!(
             "no operation or group of the document is named {}",
-            names.join(", ")
+            with_closest(unknown, known)
         ));
     }
 
@@ -109,6 +105,44 @@ pub(super) fn unknown_names(
     );
 
     Error::new(ErrorKind::UnknownTool, parts.join("; "))
+}
+
+/// The error of the headers `unknown`, which no route takes, each with the closest header of `known`, and of the
+/// headers `credentials` names, each with a route whose scheme reads it.
+pub(super) fn invalid_headers(
+    unknown: &[String],
+    credentials: &[(String, String)],
+    known: &BTreeSet<&str>,
+) -> Error {
+    let mut parts = Vec::new();
+
+    if !unknown.is_empty() {
+        parts.push(format!(
+            "no route of the document takes a header named {}",
+            with_closest(unknown, known)
+        ));
+    }
+
+    parts.extend(credentials.iter().map(|(name, tool)| {
+        format!(
+            "`{name}` is read by a scheme of `{tool}`, whose credential a call takes from its caller already"
+        )
+    }));
+
+    Error::new(ErrorKind::InvalidHeader, parts.join("; "))
+}
+
+/// The names `unknown`, each with the closest name of `known` when there is one.
+fn with_closest(unknown: &[String], known: &BTreeSet<&str>) -> String {
+    let names: Vec<String> = unknown
+        .iter()
+        .map(|name| match closest(name, known) {
+            Some(close) => format!("`{name}` (did you mean `{close}`?)"),
+            None => format!("`{name}`"),
+        })
+        .collect();
+
+    names.join(", ")
 }
 
 /// The name of `known` closest to `name`, when it is close enough to be a typo of it: a third of its letters wrong
