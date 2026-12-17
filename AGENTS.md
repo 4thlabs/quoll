@@ -27,7 +27,7 @@ quoll is used from git, at the tag of a version: `quoll = { git = "https://githu
 The versions are in [`CHANGELOG.md`](CHANGELOG.md), with the rule they follow.
 What comes next is in the milestone [Later](https://github.com/4thlabs/quoll/milestone/5), one issue per piece of work.
 The spec is **Validated** by the maintainer. It changes only by their decision, made in the pull request that updates
-it, with its new date.
+it: that pull request edits the spec's sections, and adds no dated entry under "Decided by the maintainer".
 
 ## Build and test
 
