@@ -48,6 +48,7 @@ client = [
     "dep:backon",
     "dep:fastrand",
     "dep:httpdate",
+    "dep:js-sys",
     "dep:reqwest-tracing",
     "dep:send_wrapper",
     "dep:serde_html_form",
@@ -135,12 +136,15 @@ tracing = { version = "0.1", optional = true }
 # The origin of the api, which the client compares with each request's.
 url = { version = "2", optional = true }
 
-# A browser, which the client runs in on wasm32: its fetch, its timers and its randomness.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+# A browser, which the client runs in on wasm32: its fetch, its timers and its randomness. The condition is reqwest's
+# for its `fetch`, which `build.rs` gives the code as the cfg `browser`.
+[target.'cfg(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none")))'.dependencies]
 # The jitter of `client::follow` and of `client::retry`, and the request ids, drawn from the browser's randomness.
 fastrand = { version = "2", features = ["js"], optional = true }
 # The body of an answer as its chunks come, rather than whole.
 reqwest = { version = "0.13", default-features = false, features = ["stream"], optional = true }
+# The origin of the page, which tells whether an answer's `Content-Encoding` can be seen.
+js-sys = { version = "0.3", optional = true }
 # What the browser gives, polled on the page's one thread, inside the `Send` futures of the client.
 send_wrapper = { version = "0.6", features = ["futures"], optional = true }
 # The browser's timers and clocks: tokio's and std's panic there.

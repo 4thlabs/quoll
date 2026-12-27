@@ -249,13 +249,13 @@ impl HeadDeadline {
     fn new(duration: Duration) -> Self {
         Self {
             duration,
-            at: Arc::new(Mutex::new(Instant::now() + duration)),
+            at: Arc::new(Mutex::new(time::after(duration))),
         }
     }
 
     /// Starts the deadline again, from now.
     pub(super) fn restart(&self) {
-        *self.at() = Instant::now() + self.duration;
+        *self.at() = time::after(self.duration);
     }
 
     /// Ends once the deadline has passed, as it stands when it is reached: a restart pushes it back.

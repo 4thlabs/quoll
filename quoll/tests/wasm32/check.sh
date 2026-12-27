@@ -11,7 +11,7 @@ message='error[E0277]: a route `-> TcpTunnel` has no client in a browser'
 cargo fmt --check
 cargo clippy --target "$target" -- -D warnings
 
-if output=$(cargo check --target "$target" --features tunnel --message-format short 2>&1); then
+if output=$(cargo check --target "$target" --features tunnel --message-format short --color never 2>&1); then
     echo "a route \`-> TcpTunnel\` built for $target with the client" >&2
     exit 1
 fi

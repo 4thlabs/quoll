@@ -777,7 +777,7 @@ impl Answer {
     }
 
     /// The connection of the answer, as [`Answer::tcp_tunnel`] takes it.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(browser))]
     async fn read_tcp_tunnel<T: IsTcpTunnel>(self) -> Result<T> {
         let content_type = self.content_type();
         let upgraded = self.upgraded(TCP).await?;
@@ -787,7 +787,7 @@ impl Answer {
 
     /// No connection: a browser gives none to switch. No contract that builds for wasm32 comes here, as a route
     /// `-> TcpTunnel` does not compile there with the client.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(browser)]
     async fn read_tcp_tunnel<T: IsTcpTunnel>(self) -> Result<T> {
         Err(no_answer(
             self.route,
@@ -800,7 +800,7 @@ impl Answer {
     /// The connection the `101` of the answer switched to `upgrade`, checked strictly: a 101 whose `Upgrade` names
     /// its token alone, its case and the blanks around it ignored. An answer that is not that 101 is dropped, which
     /// closes its connection.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(browser))]
     async fn upgraded(self, upgrade: Upgrade) -> Result<reqwest::Upgraded> {
         let Self { response, route } = self;
         let Upgrade { token, gives } = upgrade;

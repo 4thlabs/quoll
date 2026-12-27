@@ -57,7 +57,7 @@ impl TcpTunnel {
     }
 
     /// The tunnel of a connection reqwest gave back, of the content type of its 101.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(browser))]
     pub(crate) fn upgraded(upgraded: reqwest::Upgraded, content_type: Cow<'static, str>) -> Self {
         Self {
             content_type,

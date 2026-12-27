@@ -79,7 +79,7 @@ fn of_reqwest(error: &reqwest::Error) -> ErrorKind {
 
     // A browser does not tell a server it cannot reach from a request that failed: reqwest has no `is_connect` there,
     // and such a failure is `Closed`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(browser))]
     if error.is_connect() {
         return ErrorKind::Connect;
     }
@@ -110,7 +110,7 @@ fn of_reqwest(error: &reqwest::Error) -> ErrorKind {
 /// not come by then is `is_timeout`, but a body that the abort cut is reported as `is_decode`, whose source is that
 /// reason.
 pub(crate) fn is_timeout(error: &reqwest::Error) -> bool {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(browser)]
     if aborted_at_deadline(error) {
         return true;
     }
@@ -120,7 +120,7 @@ pub(crate) fn is_timeout(error: &reqwest::Error) -> bool {
 
 /// Whether a source of `error` is the reason reqwest's fetch aborts with at its deadline, as reqwest itself reads it:
 /// the `Debug` of the browser's value, a string.
-#[cfg(target_arch = "wasm32")]
+#[cfg(browser)]
 fn aborted_at_deadline(error: &reqwest::Error) -> bool {
     const REASON: &str = "JsValue(\"reqwest::errors::TimedOut\")";
 

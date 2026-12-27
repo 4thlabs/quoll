@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use futures_util::{StreamExt, stream};
 use http::Extensions;
 use quoll::{
-    Authenticate, Bearer, ByteStream, Error, Events, Response, Result, Route, Text,
+    Authenticate, Bearer, ByteStream, Call, Error, Events, Response, Result, Route, Text,
     client::{Attempt, Retry, TokenSource},
 };
 use reqwest::StatusCode;
@@ -745,6 +745,24 @@ async fn timeout_leaves_a_stream_that_outlives_it() -> Result<()> {
     app.release.notify_one();
     assert_eq!(output.next().await.expect("a chunk")?, b"2");
     assert!(output.next().await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_deadline_too_far_to_reach_is_kept_on_a_stream() -> Result<()> {
+    let url = serve(&App::default()).await;
+    let http = ClientBuilder::new(reqwest::Client::new())
+        .with(quoll::client::timeout(Duration::MAX))
+        .build();
+    let api = client(http, &url);
+
+    let mut events = api.calls().events().await?;
+
+    assert_eq!(events.next().await.expect("an event")?, 1);
+
+    let mut events = api.calls().events().timeout(Duration::MAX).await?;
+
+    assert_eq!(events.next().await.expect("an event")?, 1);
     Ok(())
 }
 

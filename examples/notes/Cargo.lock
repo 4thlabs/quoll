@@ -1541,6 +1541,7 @@ dependencies = [
  "futures-util",
  "http",
  "httpdate",
+ "js-sys",
  "percent-encoding",
  "pin-project-lite",
  "quoll-cache",

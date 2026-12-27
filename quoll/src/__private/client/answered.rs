@@ -13,11 +13,11 @@ use reqwest_middleware::RequestBuilder;
 
 use crate::client::time;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(browser)]
 pub(crate) use browser::Answered;
 
 /// The answer of a request: reqwest's.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(browser))]
 pub(crate) type Answered = reqwest::Response;
 
 /// Sends `request` through its chain, as reqwest-middleware's own `send` does, with a deadline of `timeout`, when it
@@ -38,15 +38,15 @@ pub(crate) fn send(
         http.execute_with_extensions(built, &mut extensions).await
     };
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(browser))]
     return sent;
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(browser)]
     return send_wrapper::SendWrapper::new(async move { sent.await.map(Answered::from) });
 }
 
 /// The browser's answer, with its body as the chunks it gives.
-#[cfg(target_arch = "wasm32")]
+#[cfg(browser)]
 mod browser {
     use std::pin::Pin;
 
@@ -57,6 +57,16 @@ mod browser {
     use http::{HeaderMap, StatusCode, Version};
     use reqwest::Url;
     use send_wrapper::SendWrapper;
+
+    /// Whether `url` has the origin of the page, the `origin` of its global object, which a window and a worker both
+    /// have.
+    fn of_the_page(url: &Url) -> bool {
+        let origin = js_sys::Reflect::get(&js_sys::global(), &js_sys::JsString::from("origin"))
+            .ok()
+            .and_then(|origin| origin.as_string());
+
+        origin.is_some_and(|origin| origin == url.origin().ascii_serialization())
+    }
 
     /// The chunks of a body, as the browser reads them.
     type Chunks = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>>>>;
@@ -98,10 +108,12 @@ mod browser {
             &self.url
         }
 
-        /// The `Content-Length` of the answer, unless it has a `Content-Encoding`: the browser decodes the body, whose
-        /// length is then not the header's.
+        /// The `Content-Length` of the answer, when it is the length of the body the browser gives: an answer of the
+        /// page's own origin, with no `Content-Encoding`. The browser decodes a compressed body, whose length is then
+        /// not the header's; and an answer of another origin shows its `Content-Length` to the page, but hides its
+        /// `Content-Encoding` unless the server exposes it, so that its length is never known to be the body's.
         pub(crate) fn content_length(&self) -> Option<u64> {
-            if self.headers.contains_key(CONTENT_ENCODING) {
+            if self.headers.contains_key(CONTENT_ENCODING) || !of_the_page(&self.url) {
                 return None;
             }
 

@@ -306,7 +306,7 @@ fn taken_back(
 /// `response`, its URL without `pairs`. reqwest keeps the URL in a private field: the answer goes through
 /// `http::Response`, which keeps its extensions, the connection of a `101` among them, and comes back with the URL
 /// given by [`ResponseBuilderExt::url`](reqwest::ResponseBuilderExt::url).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(browser))]
 fn answer_without(response: Response, pairs: &[(String, String)]) -> Response {
     let mut url = response.url().clone();
 
@@ -326,7 +326,7 @@ fn answer_without(response: Response, pairs: &[(String, String)]) -> Response {
 /// `response` as it is. In a browser, reqwest's answer holds the browser's, and it has no way to build one with
 /// another URL: the URL of the answer keeps the key, and a middleware before `key` sees it there. The URL of an error
 /// is still taken back, by [`error_without`].
-#[cfg(target_arch = "wasm32")]
+#[cfg(browser)]
 fn answer_without(response: Response, _pairs: &[(String, String)]) -> Response {
     response
 }
@@ -445,7 +445,8 @@ fn own_route<'a>(request: &Request, extensions: &'a Extensions) -> Option<&'a Ro
 
 /// What a middleware's call returns: the answer of the rest of the chain. reqwest-middleware's future is `Send`
 /// natively, and not on wasm32, where what the browser gives is not: the futures that quoll returns are `Send` on both,
-/// as they wrap that one.
+/// as they wrap that one. The condition is reqwest-middleware's own, `target_arch = "wasm32"`, rather than the cfg
+/// `browser`, reqwest's, which `build.rs` writes.
 #[cfg(not(target_arch = "wasm32"))]
 type Handled<'a> = Pin<Box<dyn Future<Output = reqwest_middleware::Result<Response>> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
