@@ -17,6 +17,16 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.18.0" }
 
 ## [Unreleased]
 
+### Added
+
+- **The client in a browser**: it builds and runs on `wasm32-unknown-unknown`, for a page written in Rust, with the same
+  API and `Send` futures ([#154](https://github.com/4thlabs/quoll/issues/154)).
+
+### Fixed
+
+- **A deadline of `Duration::MAX` on a stream route** no longer panics, in `client::timeout` or a call's `.timeout`
+  ([#154](https://github.com/4thlabs/quoll/issues/154)).
+
 ## [0.18.0] - 2026-12-17
 
 ### Added

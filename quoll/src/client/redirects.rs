@@ -27,6 +27,10 @@ use super::{Failure, Rank, helper};
 /// header marked sensitive, but keeps any other, so that a header of a credential added before it is to be marked
 /// sensitive.
 ///
+/// In a browser, the browser follows every redirect itself, below every middleware, so `redirects` sees no 3xx: on a
+/// hop to another origin, it drops `Authorization` and keeps every other header, the key of a header scheme among
+/// them.
+///
 /// - 301, 302 and 303 are followed with a `GET`, a `HEAD` staying one, and without the body, as browsers do;
 /// - 307 and 308 with the method and the body, when the body can be sent twice, which a route's always can; else the
 ///   redirect is the answer;

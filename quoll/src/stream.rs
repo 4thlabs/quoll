@@ -452,7 +452,8 @@ impl ByteStream {
 
     /// How many bytes are still to come, when it is known: the length given by [`with_length`](Self::with_length),
     /// or on the client the `Content-Length` of the answer, less each chunk read since. `None` for chunks of no known
-    /// length, an answer in chunked encoding, a compressed one that the client decodes, or a 204 or a 205.
+    /// length, an answer in chunked encoding, a compressed one that the client decodes, or a 204 or a 205. In a
+    /// browser, it is known only for an answer of the page's own origin with no `Content-Encoding`.
     ///
     /// So a handler that returns a client's stream, partly read, sends the length of what is left. A chunk read past
     /// the length leaves it at 0, and the server answers such a stream with a 500, logged: its length was a lie.

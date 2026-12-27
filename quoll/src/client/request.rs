@@ -66,6 +66,8 @@ where
 ///
 /// A name that cannot be a header's value, as one with a line break, fails each call that would send it.
 ///
+/// In a browser it has no effect: the browser sends its own `User-Agent`.
+///
 /// ```no_run
 /// # use quoll::client;
 /// let http = client::builder()
@@ -136,6 +138,9 @@ pub fn request_id() -> impl Middleware {
 ///
 /// A call given a deadline of its own, with [`quoll::Call::timeout`](crate::Call::timeout), has it in place of
 /// `duration`.
+///
+/// In a browser, the browser aborts the fetch and its body at the deadline, which is capped at `i32::MAX`
+/// milliseconds, about 24.8 days.
 ///
 /// ```no_run
 /// # use std::time::Duration;

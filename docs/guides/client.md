@@ -708,6 +708,69 @@ async fn main() -> quoll::Result<()> {
 }
 ```
 
+## In a browser
+
+The client also builds for a page written in Rust, on the target `wasm32-unknown-unknown`, with the feature
+`client`. The API is the same, and its futures are still `Send`. The page calls through the browser's `fetch`, on its
+one thread: a page with wasm threads is not supported.
+
+The page makes its client with the origin it was served from, `location.origin` in the browser:
+
+```rust,no_run
+use quoll::server;
+
+quoll::api! {
+    pub api Api = "/api";
+
+    pub group Notes {
+        GET "/notes/{id}" => get(id: i64) -> String;
+    }
+}
+
+/// The client of the server that served the page, given the page's `location.origin`.
+fn page_client(origin: &str) -> quoll::Result<ApiClient> {
+    Api::client(origin)
+}
+
+/// On the server, the layer that lets a page of another origin call it.
+fn pages() -> Result<server::Builder, server::InvalidOrigin> {
+    Ok(server::builder().with(server::cors(["https://app.example.com"])?))
+}
+```
+
+A page of another origin needs `server::cors` on the server: [Layers](server.md#layers) shows it.
+
+What a browser does otherwise, and what to do:
+
+- **Redirects.** The browser follows them itself, below every middleware, so `client::redirects` sees no 3xx. On a hop
+  to another origin, it drops only `Authorization`. `bearer`, `bearer_from`, `basic` and an `openid` scheme send
+  nothing there. The key of a header scheme reaches the other origin when that origin allows the header by CORS:
+  give it only to an api whose redirects stay on its own origin.
+- **The key of a query scheme** stays in the answer's URL, which a middleware of the page's before `key` sees in
+  `response.url()`. The error of a failed call never shows it. Do not log the answer's URL in a middleware of the
+  page's.
+- **Cookies.** The browser sends the cookies the server set, and drops a `Cookie` header that the page writes. So
+  `key` of a cookie scheme fails each call before it is sent, with an error of the kind `Middleware` that says so.
+  Let the server set the cookie, at a login: the calls to its origin then carry it, with no `key`. A call to another
+  origin carries no cookie.
+- **`client::user_agent`** has no effect: the browser sends its own `User-Agent`.
+- **No answer.** A server that cannot be reached, a refusal by CORS and a request blocked as mixed content are all
+  `ErrorKind::Closed`, never `Connect`: the browser does not tell them apart. `retry` tries `Closed` again on the
+  methods it retries, so a refusal by CORS costs every attempt. When a call is `Closed`, check the server's `cors`
+  list, and that an `https` page calls an `https` api.
+- **Deadlines.** `client::timeout` and a call's `.timeout` hold: the browser aborts the fetch and its body. A deadline
+  is capped at `i32::MAX` milliseconds, about 24.8 days. Dropping a call aborts its fetch too.
+- **The whole answer.** `.response()` gives `version()` as HTTP/1.1, as the browser does not say it.
+- **Streams.** `Events`, `JsonLines` and `ByteStream` come chunk by chunk, and `follow` reconnects as it does
+  natively. Over HTTP/1.1 the browser opens six connections per origin, and each open stream holds one: keep few open
+  at once. `ByteStream::length` is known only for an answer of the page's own origin with no `Content-Encoding`.
+- **`TcpTunnel`.** A route `-> TcpTunnel` does not compile for a browser with `client`: a browser gives no connection
+  to switch. Build that client for a native target, or move the route into a contract the page does not use. A
+  contract built without `client` still compiles.
+
+The docs of `quoll::client::key`, `redirects`, `timeout` and `user_agent`, of `quoll::ErrorKind` and of
+`quoll::ByteStream::length` say what each does in a browser.
+
 ## Fakes
 
 The trait of a group, `Notes`, is implemented by the client and by a fake. Code written for `&impl Notes` takes

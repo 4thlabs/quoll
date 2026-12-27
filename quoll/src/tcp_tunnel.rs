@@ -25,7 +25,9 @@ mod io;
 /// [`quoll::Error`](crate::Error): the tunnel is a pipe of bytes, with no deadline.
 ///
 /// A route `-> TcpTunnel` compiles only in a contract with `#[server(none)]`: quoll's server does not open a tunnel
-/// yet.
+/// yet. Its client does not compile for a browser, which gives no connection to switch: a contract built for
+/// wasm32-unknown-unknown with the feature `client` fails on each such route, and one built without `client`
+/// compiles.
 ///
 /// ```
 /// use quoll::TcpTunnel;
