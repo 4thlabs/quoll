@@ -84,6 +84,8 @@ async fn run() {
         longest_timeout_on_a_stream,
         follow_reconnects,
         follow_with_the_longest_wait,
+        follow_through_a_cut,
+        traced,
         json_lines,
         byte_stream_of_the_page,
         byte_stream_of_another_origin,
@@ -123,11 +125,6 @@ fn expect(holds: bool, what: impl FnOnce() -> String) -> Result<(), String> {
 /// The debug form of an error, as a check gives it.
 fn shown(error: impl Debug) -> String {
     format!("{error:?}")
-}
-
-/// Waits `wait`.
-async fn sleep(wait: Duration) {
-    wasmtimer::tokio::sleep(wait).await;
 }
 
 /// Every request the servers got.
@@ -425,6 +422,61 @@ async fn follow_with_the_longest_wait(cx: &Cx) -> Checked {
     followed(cx, "longest", reconnect).await
 }
 
+async fn follow_through_a_cut(cx: &Cx) -> Checked {
+    let raw = cx.raw.clone();
+    let reconnect = Reconnect::new().first(Duration::from_millis(50));
+    let followed = reconnect.follow(async move || raw.hand().cut("follow").await);
+    let mut followed = pin!(followed);
+    let mut states = Vec::new();
+    let mut cut = None;
+
+    while states.len() < 5 {
+        let Some(state) = followed.next().await else {
+            states.push("the end".to_owned());
+            break;
+        };
+        let state = match state {
+            Followed::Connected => "connected".to_owned(),
+            Followed::Item(1) => {
+                cx.api.plain().mark("cut-follow").await.map_err(shown)?;
+                "1".to_owned()
+            }
+            Followed::Item(item) => item.to_string(),
+            Followed::Reconnecting {
+                error: Some(error), ..
+            } => {
+                cut = Some(format!("{:?}: {error}", error.kind()));
+                "reconnecting after an error".to_owned()
+            }
+            other => format!("{other:?}"),
+        };
+
+        states.push(state);
+    }
+
+    let wanted = [
+        "connected",
+        "1",
+        "reconnecting after an error",
+        "connected",
+        "2",
+    ];
+
+    expect(states == wanted, || format!("{states:?}"))?;
+    Ok(cut.map(|cut| format!("a stream cut is {cut}")))
+}
+
+async fn traced(cx: &Cx) -> Checked {
+    let api = client::builder()
+        .with(client::trace())
+        .build::<Api>(&cx.origin)
+        .map_err(shown)?;
+    let note = api.plain().note(8).await.map_err(shown)?;
+
+    expect(note.id == 8, || format!("{note:?}"))?;
+    Ok(None)
+}
+
 async fn json_lines(cx: &Cx) -> Checked {
     let lines = cx.api.plain().lines().await.map_err(shown)?;
     let lines: Vec<_> = lines.map(|line| line.map_err(shown)).collect().await;
@@ -494,19 +546,26 @@ async fn bearer_from(cx: &Cx) -> Checked {
 async fn dropped_call(cx: &Cx) -> Checked {
     let plain = cx.api.plain();
 
-    // The call is dropped at the end of the block, before the server is asked whether its handler was.
+    // The call is dropped at the end of the block, once its handler runs, before the server is asked whether the
+    // handler was dropped.
     {
         let call = pin!(plain.held("dropped").into_future());
-        let waited = pin!(sleep(Duration::from_millis(500)));
+        let started = pin!(plain.marked("held-dropped").into_future());
 
-        if let Either::Left((answered, _)) = select(call, waited).await {
-            return Err(format!("a held call answered: {answered:?}"));
+        match select(call, started).await {
+            Either::Left((answered, _)) => {
+                return Err(format!("a held call answered: {answered:?}"));
+            }
+            Either::Right((Ok(true), _)) => {}
+            Either::Right((started, _)) => {
+                return Err(format!("the held call never ran: {started:?}"));
+            }
         }
     }
 
-    let cancelled = plain.cancelled("dropped").await.map_err(shown)?;
+    let dropped = plain.marked("dropped-dropped").await.map_err(shown)?;
 
-    expect(cancelled, || {
+    expect(dropped, || {
         "the server's handler was not dropped".to_owned()
     })?;
     Ok(None)
@@ -538,6 +597,10 @@ async fn query_key(cx: &Cx) -> Checked {
     let [(200, url)] = answers.as_slice() else {
         return Err(format!("the middleware before `key` saw {answers:?}"));
     };
+
+    expect(url.contains("token=q-1"), || {
+        format!("the middleware before `key` saw the URL {url}")
+    })?;
 
     Ok(Some(format!(
         "the middleware before `key` sees the answer's URL {url}"
@@ -685,12 +748,25 @@ async fn cookie_set_by_the_server(cx: &Cx) -> Checked {
 }
 
 async fn user_agent(cx: &Cx) -> Checked {
+    // `on_request` runs after `user_agent`: it sees whether the request leaves with one, which Chromium would drop.
+    let written = Arc::new(AtomicBool::new(false));
+    let seen_by_the_page = Arc::clone(&written);
     let api = client::builder()
         .with(client::user_agent("quoll-page/1"))
+        .with(client::on_request(
+            move |request: &mut Request, _: &quoll::Route| {
+                if request.headers().contains_key("user-agent") {
+                    seen_by_the_page.store(true, Ordering::SeqCst);
+                }
+            },
+        ))
         .build::<Api>(&cx.origin)
         .map_err(shown)?;
 
     api.plain().note(5).await.map_err(shown)?;
+    expect(!written.load(Ordering::SeqCst), || {
+        "`user_agent` wrote a User-Agent".to_owned()
+    })?;
 
     let agent = seen(cx)
         .await?
@@ -699,7 +775,14 @@ async fn user_agent(cx: &Cx) -> Checked {
         .find(|seen| seen.uri == "/api/notes/5")
         .and_then(|seen| seen.headers.get("user-agent").cloned());
 
+    let Some(agent) = agent else {
+        return Err("the browser sent no User-Agent".to_owned());
+    };
+
+    expect(!agent.contains("quoll-page"), || {
+        format!("the server saw {agent}")
+    })?;
     Ok(Some(format!(
-        "`client::user_agent(\"quoll-page/1\")` sent the User-Agent {agent:?}"
+        "`client::user_agent(\"quoll-page/1\")` left the browser's User-Agent, {agent}"
     )))
 }

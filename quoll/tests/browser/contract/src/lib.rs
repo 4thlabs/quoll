@@ -43,10 +43,13 @@ quoll::api! {
         GET  "/notes/{id}"       => note(id: i64) -> Note;
         /// 503 on the first call of a key, then the note.
         GET  "/flaky/{key}"      => flaky(key: &str) -> Note;
-        /// Never answers: its handler marks the key cancelled once it is dropped.
+        /// Never answers: its handler sets the mark `held-<key>` once it runs, and `dropped-<key>` once it is
+        /// dropped.
         GET  "/held/{key}"       => held(key: &str) -> Note;
-        /// Whether the handler of `held` for the key was dropped, waiting for it a few seconds.
-        GET  "/cancelled/{key}"  => cancelled(key: &str) -> bool;
+        /// Whether the mark is set, waiting 5 s at most for it.
+        GET  "/marked/{mark}"    => marked(mark: &str) -> bool;
+        /// Sets the mark.
+        POST "/marks/{mark}"     => mark(mark: &str);
         /// One event, the number of the call for the key, then the end of the stream.
         GET  "/events/{key}"     => events(key: &str) -> Events<u32>;
         GET  "/lines"            => lines() -> JsonLines<u32>;
@@ -90,6 +93,9 @@ quoll::api! {
         GET  "/dead"         => dead() -> u16;
         /// Every request both servers got, in order.
         GET  "/seen"         => seen() -> Vec<Seen>;
+        /// The event of the number of the call for the key. On the first call, the connection is then cut once the
+        /// mark `cut-<key>` is set; on the others, nothing more comes.
+        GET  "/cut/{key}"    => cut(key: &str) -> Events<u32>;
         /// A 307 to the bytes of the other origin.
         GET  "/away/bytes"   => away_bytes() -> ByteStream;
         POST "/results"      => results(outcomes: Vec<Outcome>);

@@ -932,7 +932,6 @@ dependencies = [
  "reqwest-middleware",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "wasmtimer",
  "web-sys",
 ]
 

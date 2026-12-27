@@ -66,7 +66,7 @@ where
 ///
 /// A name that cannot be a header's value, as one with a line break, fails each call that would send it.
 ///
-/// In a browser it has no effect: the browser sends its own `User-Agent`.
+/// In a browser it has no effect, a name that cannot be sent included: the browser sends its own `User-Agent`.
 ///
 /// ```no_run
 /// # use quoll::client;
@@ -79,18 +79,21 @@ pub fn user_agent(name: impl Into<String>) -> impl Middleware {
     let value = HeaderValue::try_from(name.into()).ok();
 
     helper(Rank::UserAgent, move |mut request, extensions, next| {
-        if !request.headers().contains_key(USER_AGENT) {
-            let Some(value) = value.clone() else {
-                return Box::pin(async {
-                    Err(Failure::fail(
-                        "the user agent cannot be sent: it holds a control character or a line break",
-                    ))
-                });
-            };
-
-            request.headers_mut().insert(USER_AGENT, value);
+        // A browser sends its own `User-Agent`. Chromium drops the one a page writes, but Firefox sends it, and then a
+        // call to another origin needs a preflight, as `User-Agent` is not safelisted by CORS: a server may refuse it.
+        if cfg!(browser) || request.headers().contains_key(USER_AGENT) {
+            return next.run(request, extensions);
         }
 
+        let Some(value) = value.clone() else {
+            return Box::pin(async {
+                Err(Failure::fail(
+                    "the user agent cannot be sent: it holds a control character or a line break",
+                ))
+            });
+        };
+
+        request.headers_mut().insert(USER_AGENT, value);
         next.run(request, extensions)
     })
 }

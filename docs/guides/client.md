@@ -753,6 +753,8 @@ What a browser does otherwise, and what to do:
   `key` of a cookie scheme fails each call before it is sent, with an error of the kind `Middleware` that says so.
   Let the server set the cookie, at a login: the calls to its origin then carry it, with no `key`. A call to another
   origin carries no cookie.
+- **A `TokenSource`** that calls quoll's client builds in a browser. One that calls reqwest directly does not, as
+  reqwest's futures are not `Send` there: give it a contract of the token's server.
 - **`client::user_agent`** has no effect: the browser sends its own `User-Agent`.
 - **No answer.** A server that cannot be reached, a refusal by CORS and a request blocked as mixed content are all
   `ErrorKind::Closed`, never `Connect`: the browser does not tell them apart. `retry` tries `Closed` again on the

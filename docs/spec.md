@@ -655,6 +655,7 @@ Ok(Some(response.into_value()?))
   - dropping a call aborts its fetch;
   - a `ByteStream` has a `length()` only for an answer of the page's own origin with no `Content-Encoding`;
   - a call to another origin carries no cookie, fetch's default credentials being `same-origin`;
+  - a `TokenSource` that calls quoll's client builds, and one that calls reqwest directly does not, reqwest's futures not being `Send` there;
   - over HTTP/1.1 the browser opens six connections per origin, and each open stream holds one.
 
   The middleware that differ are said in [Client](#client-quollclient).

@@ -24,6 +24,8 @@ const CHECKS: &[&str] = &[
     "longest_timeout_on_a_stream",
     "follow_reconnects",
     "follow_with_the_longest_wait",
+    "follow_through_a_cut",
+    "traced",
     "json_lines",
     "byte_stream_of_the_page",
     "byte_stream_of_another_origin",

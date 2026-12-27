@@ -21,7 +21,7 @@ use contract::{
     Api, ApiServices, KeyedServer, MeServer, Note, Outcome, PlainServer, Seen, Session,
     SessionsServer, Token,
 };
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use quoll::{Authenticate, Bearer, ByteStream, Error, Events, JsonLines, Response, Result, server};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
@@ -35,8 +35,8 @@ struct Inner {
     seen: Mutex<Vec<Seen>>,
     /// The number of calls of each counted route, by its key.
     calls: Mutex<HashMap<String, u32>>,
-    /// The keys whose `held` handler was dropped.
-    cancelled: watch::Sender<BTreeSet<String>>,
+    /// The marks that the handlers and the page set, which the page awaits.
+    marks: watch::Sender<BTreeSet<String>>,
     /// Where the page's outcomes go, once.
     outcomes: Mutex<Option<oneshot::Sender<Vec<Outcome>>>>,
     /// The origin of `b`, where `a` redirects.
@@ -70,7 +70,7 @@ pub async fn start(page: &Path) -> Servers {
     let app = App(Arc::new(Inner {
         seen: Mutex::default(),
         calls: Mutex::default(),
-        cancelled: watch::Sender::new(BTreeSet::new()),
+        marks: watch::Sender::new(BTreeSet::new()),
         outcomes: Mutex::new(Some(sender)),
         b: format!("http://{b_address}"),
     }));
@@ -96,6 +96,19 @@ pub async fn start(page: &Path) -> Servers {
 impl App {
     fn seen(&self) -> MutexGuard<'_, Vec<Seen>> {
         self.0.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets `mark`, and wakes whoever awaits it.
+    fn set(&self, mark: String) {
+        self.0.marks.send_modify(|marks| {
+            marks.insert(mark);
+        });
+    }
+
+    /// Waits until `mark` is set.
+    async fn until(&self, mark: &str) {
+        let mut marks = self.0.marks.subscribe();
+        let _ = marks.wait_for(|marks| marks.contains(mark)).await;
     }
 
     /// The number of this call of `route`, from 1.
@@ -163,6 +176,7 @@ fn a_routes(app: &App) -> Router {
         .route("/raw/dead", get(dead))
         .route("/raw/seen", get(all_seen))
         .route("/raw/away/bytes", get(away_bytes))
+        .route("/raw/cut/{key}", get(cut))
         .route("/raw/results", post(results))
         .route("/raw/away", get(away))
         .route("/raw/near", get(|| async { redirect("/raw/echo") }))
@@ -200,6 +214,28 @@ async fn trickle() -> AxumResponse {
     (
         [(CONTENT_TYPE, "text/plain; charset=utf-8")],
         Body::from_stream(bytes),
+    )
+        .into_response()
+}
+
+/// The event of the number of this call for `key`. After the first, the connection is cut once the page sets the mark
+/// `cut-<key>`, which it does when it has read the event: the body fails, and the server drops the connection.
+async fn cut(state: State, axum::extract::Path(key): axum::extract::Path<String>) -> AxumResponse {
+    let app = state.0;
+    let call = app.count(format!("cut/{key}"));
+    let event = stream::once(async move { Ok(format!("data: {call}\n\n")) });
+    let end = stream::once(async move {
+        if call > 1 {
+            std::future::pending::<()>().await;
+        }
+
+        app.until(&format!("cut-{key}")).await;
+        Err(std::io::Error::other("the connection is cut"))
+    });
+
+    (
+        [(CONTENT_TYPE, "text/event-stream")],
+        Body::from_stream(event.chain(end)),
     )
         .into_response()
 }
@@ -252,16 +288,12 @@ async fn results(state: State, Json(outcomes): Json<Vec<Outcome>>) -> StatusCode
     StatusCode::NO_CONTENT
 }
 
-/// Marks its key cancelled once dropped, as when the client drops its call.
+/// Sets the mark `dropped-<key>` once dropped, as when the client drops its call.
 struct Held(App, String);
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let key = std::mem::take(&mut self.1);
-
-        self.0.0.cancelled.send_modify(|cancelled| {
-            cancelled.insert(key);
-        });
+        self.0.set(format!("dropped-{}", self.1));
     }
 }
 
@@ -286,17 +318,22 @@ impl PlainServer for App {
     }
 
     async fn held(&self, key: String) -> Result<Response<Note>> {
+        self.set(format!("held-{key}"));
+
         let _held = Held(self.clone(), key);
 
         std::future::pending().await
     }
 
-    async fn cancelled(&self, key: String) -> Result<Response<bool>> {
-        let mut cancelled = self.0.cancelled.subscribe();
-        let dropped = cancelled.wait_for(|cancelled| cancelled.contains(&key));
-        let dropped = tokio::time::timeout(Duration::from_secs(5), dropped).await;
+    async fn marked(&self, mark: String) -> Result<Response<bool>> {
+        let set = tokio::time::timeout(Duration::from_secs(5), self.until(&mark)).await;
 
-        Ok(Response::new(matches!(dropped, Ok(Ok(_)))))
+        Ok(Response::new(set.is_ok()))
+    }
+
+    async fn mark(&self, mark: String) -> Result<Response<()>> {
+        self.set(mark);
+        Ok(Response::new(()))
     }
 
     async fn events(&self, key: String) -> Result<Response<Events<u32>>> {
