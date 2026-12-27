@@ -208,9 +208,18 @@ jobs:
           workspaces: |
             . -> target
             quoll/tests/wasm32 -> target
+            quoll/tests/browser -> target
       - run: cargo clippy --package quoll --features client --target wasm32-unknown-unknown -- -D warnings
       - run: cargo doc --package quoll --no-deps --features client --target wasm32-unknown-unknown
       - run: quoll/tests/wasm32/check.sh
+      # The version the page pins with `=`: `wasm-bindgen` writes the JavaScript of its own version alone.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+      # The client in a real browser, the runner's Chrome.
+      - run: quoll/tests/browser/run.sh
+        env:
+          CHROME: google-chrome
 
   # The notes example's page: `cargo quoll build` writes the document, runs orval through its `after`, then checks the
   # types of the page and bundles it, so that a change of the contract that breaks the page breaks the pull request.

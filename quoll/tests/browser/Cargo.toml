@@ -1,0 +1,14 @@
+# The client of a contract in a real browser: a page built for wasm32, served with a server of the contract, which a
+# headless Chrome opens. `run.sh` builds and runs it, here and in CI's job `wasm32`. A workspace of its own, out of the
+# root's, with its own lock.
+[workspace]
+members = ["contract", "page", "server"]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

@@ -246,6 +246,9 @@ pub fn key<S: ClientScheme>(secret: impl Into<S::Secret>) -> impl Middleware {
             S::write(&secret, &mut outgoing).map(|()| outgoing.added)
         };
 
+        #[cfg(browser)]
+        let written = written.and_then(sent_by_a_browser);
+
         match written {
             Ok(added) if added.query.is_empty() => {
                 apply(&mut request, added);
@@ -262,6 +265,19 @@ pub fn key<S: ClientScheme>(secret: impl Into<S::Secret>) -> impl Middleware {
             }
         }
     })
+}
+
+/// What a scheme wrote, unless it holds a cookie. A browser drops a `Cookie` header that a page writes, a forbidden
+/// header of fetch, and sends the cookies it keeps instead: the call would go without the credential.
+#[cfg(browser)]
+fn sent_by_a_browser(added: Added) -> Result<Added, crate::auth::Unsendable> {
+    if added.cookies.is_empty() {
+        return Ok(added);
+    }
+
+    Err(crate::auth::Unsendable::new(
+        "a browser sends the cookies the server set, and no `Cookie` that a page writes: let the server set this one, and give no `key` for its scheme",
+    ))
 }
 
 /// Puts on `request` what a scheme wrote.

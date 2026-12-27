@@ -1,0 +1,20 @@
+[package]
+name = "server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+contract = { path = "../contract" }
+futures-util = { version = "0.3", default-features = false }
+quoll = { path = "../../..", features = ["server"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+# The profile of the browser, made for the test and removed after it.
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "process"] }
+
+[lints]
+workspace = true
