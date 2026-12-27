@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 
 use http::{HeaderMap, Version};
 
-use super::{Shape, no_answer, read_problem, unread_body};
+use super::{Answered, Shape, no_answer, read_problem, unread_body};
 use crate::__private::framing::{Framing, Piece, TooLong, problem_status};
 use crate::__private::known::Items;
 use crate::{Error, ErrorKind, Response, Route};
@@ -18,11 +18,7 @@ use crate::{Error, ErrorKind, Response, Route};
 /// an `event: problem` whose data is not a problem. A problem, an item longer than
 /// [`ITEM_LIMIT`](crate::__private::framing::ITEM_LIMIT), and a body that cannot be read, are an error of another
 /// kind, and the stream ends after it, dropping the answer and what it had of an item. Dropping the stream drops the answer too, which closes its connection.
-pub(crate) fn items<T, F>(
-    response: reqwest::Response,
-    route: &'static Route,
-    framing: F,
-) -> Items<T>
+pub(crate) fn items<T, F>(response: Answered, route: &'static Route, framing: F) -> Items<T>
 where
     T: DeserializeOwned + Send + 'static,
     F: Framing,
@@ -80,7 +76,7 @@ where
 ///
 /// A body that cannot be read is an error, and the stream ends after it, dropping the answer. Dropping the stream
 /// drops the answer too, which closes its connection.
-pub(crate) fn chunks(response: reqwest::Response, route: &'static Route) -> Items<Vec<u8>> {
+pub(crate) fn chunks(response: Answered, route: &'static Route) -> Items<Vec<u8>> {
     // A 204 or a 205 says there is no body: a 205's that a server sends anyway is dropped with the answer.
     let response = (!crate::no_content(response.status())).then_some(response);
     let chunks = stream::unfold(response, move |response| async move {

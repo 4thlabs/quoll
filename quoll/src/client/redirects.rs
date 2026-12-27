@@ -166,7 +166,11 @@ fn without_body(request: &Request) -> Request {
 
     *hop.headers_mut() = headers;
     *hop.timeout_mut() = request.timeout().copied();
-    *hop.version_mut() = request.version();
+    // A browser chooses the version itself, and reqwest has none to set there.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        *hop.version_mut() = request.version();
+    }
     hop
 }
 

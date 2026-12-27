@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::{HeaderMap, HeaderValue, StatusCode, Version, header};
+use http::{HeaderMap, StatusCode, header};
 use reqwest::Url;
 use reqwest_middleware::ClientWithMiddleware;
 use serde::Serialize;
@@ -30,10 +30,13 @@ use crate::client::{CallTimeout, KeepsDeadline};
 use crate::error::BODY_LIMIT;
 use crate::{Error, ErrorKind, Problem, Result, Route};
 
+mod answered;
 mod kind;
 mod redact;
 mod stream;
 
+use answered::Answered;
+use kind::is_timeout;
 pub(crate) use kind::{kind_of, passed_on_status};
 
 pub(crate) use redact::redacted;
@@ -352,7 +355,7 @@ impl<'a> Request<'a> {
     /// # Errors
     ///
     /// An error with no status when the request got no response.
-    async fn dispatch(self) -> Result<reqwest::Response> {
+    async fn dispatch(self) -> Result<Answered> {
         let Self {
             client,
             route,
@@ -388,8 +391,7 @@ impl<'a> Request<'a> {
         }
 
         let Some(duration) = timeout else {
-            return request
-                .send()
+            return answered::send(request, None)
                 .await
                 .map_err(|error| failed_call(route, "got no response", error));
         };
@@ -399,11 +401,7 @@ impl<'a> Request<'a> {
 
         request = request.with_extension(deadline.clone());
 
-        if !route.streams {
-            request = request.timeout(duration);
-        }
-
-        let sent = request.send();
+        let sent = answered::send(request, (!route.streams).then_some(duration));
         let answer = if route.streams && !kept {
             deadline.kept_or_bounding(sent).await
         } else {
@@ -495,7 +493,7 @@ impl<E> Copy for Shaped<E> {}
 ///
 /// An error with no status when the body cannot be read.
 async fn answered_error<E>(
-    response: reqwest::Response,
+    response: Answered,
     route: &Route,
     shape: Shaped<E>,
 ) -> Result<Error<E>, E> {
@@ -631,7 +629,7 @@ fn failed_call<X: StdError + Send + Sync + 'static>(route: &Route, what: &str, e
 /// that passed while it was read, and [`ErrorKind::Body`] for any other, never the kind of a call with no answer, so
 /// that a `Decode` in a stream is always an item that does not read.
 fn unread_body(route: &Route, what: &str, error: reqwest::Error) -> Error {
-    let kind = if error.is_timeout() {
+    let kind = if is_timeout(&error) {
         ErrorKind::Timeout
     } else {
         ErrorKind::Body
@@ -658,7 +656,7 @@ fn no_answer(
 
 /// An answer with a success status, read as the route's result.
 pub struct Answer {
-    response: reqwest::Response,
+    response: Answered,
     route: &'static Route,
 }
 
@@ -779,6 +777,7 @@ impl Answer {
     }
 
     /// The connection of the answer, as [`Answer::tcp_tunnel`] takes it.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn read_tcp_tunnel<T: IsTcpTunnel>(self) -> Result<T> {
         let content_type = self.content_type();
         let upgraded = self.upgraded(TCP).await?;
@@ -786,9 +785,22 @@ impl Answer {
         Ok(T::from_upgraded(upgraded, content_type))
     }
 
+    /// No connection: a browser gives none to switch. No contract that builds for wasm32 comes here, as a route
+    /// `-> TcpTunnel` does not compile there with the client.
+    #[cfg(target_arch = "wasm32")]
+    async fn read_tcp_tunnel<T: IsTcpTunnel>(self) -> Result<T> {
+        Err(no_answer(
+            self.route,
+            &format!("could not take its {}", TCP.gives),
+            ErrorKind::Closed,
+            "a browser gives no connection to switch to `tcp`",
+        ))
+    }
+
     /// The connection the `101` of the answer switched to `upgrade`, checked strictly: a 101 whose `Upgrade` names
     /// its token alone, its case and the blanks around it ignored. An answer that is not that 101 is dropped, which
     /// closes its connection.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn upgraded(self, upgrade: Upgrade) -> Result<reqwest::Upgraded> {
         let Self { response, route } = self;
         let Upgrade { token, gives } = upgrade;
@@ -802,7 +814,7 @@ impl Answer {
         };
 
         // HTTP/2 has no upgrade, and so no 101: whatever its status, the answer is no tunnel.
-        if response.version() == Version::HTTP_2 {
+        if response.version() == http::Version::HTTP_2 {
             return Err(Error::failed_from(
                 ErrorKind::Invalid,
                 format!(
@@ -821,7 +833,7 @@ impl Answer {
         }
 
         // Every value, as two `Upgrade` fields name two protocols as a list in one does.
-        let protocols: Vec<&HeaderValue> =
+        let protocols: Vec<&http::HeaderValue> =
             response.headers().get_all(header::UPGRADE).iter().collect();
 
         let [protocol] = protocols.as_slice() else {
@@ -978,7 +990,7 @@ impl Answer {
     /// once. An answer of another type is dropped at
     /// once, which closes its connection, rather than drained as [`Answer::read_as`] drains it: it may be an endless
     /// stream of its own, whose 64 KiB never come.
-    fn stream_of(self, expected: &[&str]) -> Result<reqwest::Response> {
+    fn stream_of(self, expected: &[&str]) -> Result<Answered> {
         let Self { response, route } = self;
 
         // A 204 or a 205 has no body, and so no content type: a stream that ends at once.
@@ -1051,7 +1063,7 @@ fn not_of_type(route: &Route, expected: &[&str], utf8: bool) -> Error {
 }
 
 /// The body of `response`, read up to [`BODY_LIMIT`] bytes: past them, the rest is not read.
-async fn read_up_to_limit(mut response: reqwest::Response) -> reqwest::Result<Vec<u8>> {
+async fn read_up_to_limit(mut response: Answered) -> reqwest::Result<Vec<u8>> {
     let mut body = Vec::new();
 
     while body.len() < BODY_LIMIT {
@@ -1095,7 +1107,7 @@ fn read_problem(body: &[u8]) -> Option<Problem> {
 mod tests {
     use super::*;
     use crate::__private::content_type::{FORM, JSON, TEXT_UTF8};
-    use http::Method;
+    use http::{HeaderValue, Method, Version};
     use reqwest::ResponseBuilderExt;
 
     static ROUTE: Route = Route {

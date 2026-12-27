@@ -10,10 +10,10 @@ use std::time::Duration;
 use futures_util::future::{Either, select};
 use http::HeaderValue;
 use http::header::USER_AGENT;
-use reqwest::{Request, Response};
+use reqwest::Request;
 use reqwest_middleware::Middleware;
-use tokio::time::Instant;
 
+use super::time::{self, Instant};
 use super::{Failure, Helper, Rank, helper, own_route};
 use crate::Route;
 use crate::request_id::{X_REQUEST_ID, made};
@@ -165,7 +165,7 @@ fn deadline(default: Option<Duration>) -> Helper {
         };
 
         if !extensions.get::<Route>().is_some_and(|route| route.streams) {
-            *request.timeout_mut() = Some(duration);
+            *request.timeout_mut() = Some(time::request_deadline(duration));
 
             return next.run(request, extensions);
         }
@@ -222,12 +222,12 @@ impl CallTimeout {
     /// bounded so for the whole call rather than for each attempt. In such a chain, a middleware before its `timeout`
     /// that waits longer than the deadline, a rate limiter, fails the call: a chain of `Builder`'s is marked
     /// [`KeepsDeadline`], and never comes here.
-    pub(crate) async fn kept_or_bounding(
+    pub(crate) async fn kept_or_bounding<T>(
         &self,
-        sent: impl Future<Output = reqwest_middleware::Result<Response>>,
-    ) -> reqwest_middleware::Result<Response> {
+        sent: impl Future<Output = reqwest_middleware::Result<T>>,
+    ) -> reqwest_middleware::Result<T> {
         let sent = pin!(sent);
-        let passed = pin!(tokio::time::sleep(self.duration));
+        let passed = pin!(time::sleep(self.duration));
 
         match select(sent, passed).await {
             Either::Left((answered, _)) => answered,
@@ -267,7 +267,7 @@ impl HeadDeadline {
                 return;
             }
 
-            tokio::time::sleep_until(at).await;
+            time::sleep_until(at).await;
         }
     }
 

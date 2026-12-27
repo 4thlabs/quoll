@@ -30,6 +30,8 @@ server = [
     "dep:tokio",
     # The files of a page.
     "tokio/fs",
+    # The listener a server serves on.
+    "tokio/net",
     # The signals a server stops on, and the start of its grace.
     "tokio/signal",
     "tokio/sync",
@@ -47,10 +49,15 @@ client = [
     "dep:fastrand",
     "dep:httpdate",
     "dep:reqwest-tracing",
+    "dep:send_wrapper",
     "dep:serde_html_form",
     "dep:tokio",
+    # `AsyncWriteExt`, which a `TcpTunnel` is written with, and its docs link to: reqwest turns it on natively, and not
+    # on wasm32.
+    "tokio/io-util",
     "dep:tracing",
     "dep:url",
+    "dep:wasmtimer",
 ]
 # `tools::Tools::mcp` and `stdio`: the tools of a contract served as MCP, over streamable HTTP, on the server's own
 # router, or on stdin and stdout.
@@ -110,7 +117,7 @@ serde_json = "1"
 sync_wrapper = "1"
 # `time` for the keep-alive comments of server-sent events, and the deadline of the head of a stream's answer.
 # 1.50 for `TcpStream::set_zero_linger`, the reset of a connection whose client takes no bytes.
-tokio = { version = "1.50", features = ["net", "rt", "time"], optional = true }
+tokio = { version = "1.50", features = ["rt", "time"], optional = true }
 # The span of `server::trace`, CORS and compression, each behind a layer of quoll's own, and `ServeDir`, which serves
 # the files of a page.
 tower-http = { version = "0.6", default-features = false, features = [
@@ -127,6 +134,17 @@ tower-service = { version = "0.3", optional = true }
 tracing = { version = "0.1", optional = true }
 # The origin of the api, which the client compares with each request's.
 url = { version = "2", optional = true }
+
+# A browser, which the client runs in on wasm32: its fetch, its timers and its randomness.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The jitter of `client::follow` and of `client::retry`, and the request ids, drawn from the browser's randomness.
+fastrand = { version = "2", features = ["js"], optional = true }
+# The body of an answer as its chunks come, rather than whole.
+reqwest = { version = "0.13", default-features = false, features = ["stream"], optional = true }
+# What the browser gives, polled on the page's one thread, inside the `Send` futures of the client.
+send_wrapper = { version = "0.6", features = ["futures"], optional = true }
+# The browser's timers and clocks: tokio's and std's panic there.
+wasmtimer = { version = "0.4", default-features = false, features = ["tokio"], optional = true }
 
 [dev-dependencies]
 # An error a load returns with `?`, whose logs the tests read through `log::Scrubbed`.

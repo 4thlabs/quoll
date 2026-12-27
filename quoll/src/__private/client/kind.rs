@@ -77,11 +77,14 @@ fn of_reqwest(error: &reqwest::Error) -> ErrorKind {
         return ErrorKind::Invalid;
     }
 
+    // A browser does not tell a server it cannot reach from a request that failed: reqwest has no `is_connect` there,
+    // and such a failure is `Closed`.
+    #[cfg(not(target_arch = "wasm32"))]
     if error.is_connect() {
         return ErrorKind::Connect;
     }
 
-    if error.is_timeout() {
+    if is_timeout(error) {
         return ErrorKind::Timeout;
     }
 
@@ -98,4 +101,38 @@ fn of_reqwest(error: &reqwest::Error) -> ErrorKind {
     }
 
     ErrorKind::Closed
+}
+
+/// Whether `error`, reqwest's, is a deadline that passed: reqwest's `is_timeout`, which the client reads through this
+/// function alone.
+///
+/// In a browser, reqwest's fetch aborts at its deadline, with the reason `reqwest::errors::TimedOut`: a head that did
+/// not come by then is `is_timeout`, but a body that the abort cut is reported as `is_decode`, whose source is that
+/// reason.
+pub(crate) fn is_timeout(error: &reqwest::Error) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    if aborted_at_deadline(error) {
+        return true;
+    }
+
+    error.is_timeout()
+}
+
+/// Whether a source of `error` is the reason reqwest's fetch aborts with at its deadline, as reqwest itself reads it:
+/// the `Debug` of the browser's value, a string.
+#[cfg(target_arch = "wasm32")]
+fn aborted_at_deadline(error: &reqwest::Error) -> bool {
+    const REASON: &str = "JsValue(\"reqwest::errors::TimedOut\")";
+
+    let mut source = error.source();
+
+    while let Some(cause) = source {
+        if cause.to_string() == REASON {
+            return true;
+        }
+
+        source = cause.source();
+    }
+
+    false
 }

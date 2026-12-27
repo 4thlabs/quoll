@@ -45,8 +45,8 @@ note: required because it's used within this `async` fn body
    |       async fn connect(&mut self) -> Followed<T, E> {
    |  ___________________________________________________^
    | |         match self.resume.take() {
-   | |             Some(Resume::At(at)) => tokio::time::sleep_until(at).await,
-   | |             Some(Resume::After(wait)) => tokio::time::sleep(wait).await,
+   | |             Some(Resume::At(at)) => time::sleep_until(at).await,
+   | |             Some(Resume::After(wait)) => time::sleep(wait).await,
 ...  |
    | |     }
    | |_____^

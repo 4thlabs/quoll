@@ -311,12 +311,12 @@ impl IsByteStream for ByteStream {
 )]
 pub trait IsTcpTunnel: Sized {
     /// The tunnel of the connection reqwest gave back, of the content type of its 101.
-    #[cfg(feature = "client")]
+    #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
     fn from_upgraded(upgraded: reqwest::Upgraded, content_type: Cow<'static, str>) -> Self;
 }
 
 impl IsTcpTunnel for TcpTunnel {
-    #[cfg(feature = "client")]
+    #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
     fn from_upgraded(upgraded: reqwest::Upgraded, content_type: Cow<'static, str>) -> Self {
         Self::upgraded(upgraded, content_type)
     }
@@ -350,7 +350,23 @@ pub const fn json_lines<T: IsJsonLines>() {}
 pub const fn byte_stream<T: IsByteStream>() {}
 
 /// Checks that `T`, a result named `TcpTunnel`, is the crate's.
+#[cfg(not(all(feature = "client", target_arch = "wasm32")))]
 pub const fn tcp_tunnel<T: IsTcpTunnel>() {}
+
+/// Checks that `T`, a result named `TcpTunnel`, is the crate's, and refuses it: a route `-> TcpTunnel` has no client
+/// in a browser. The error is one per route, on its type, as the contract is built, rather than one at the call.
+#[cfg(all(feature = "client", target_arch = "wasm32"))]
+pub const fn tcp_tunnel<T: IsTcpTunnel + InBrowser>() {}
+
+/// What a result is to have a client in a browser: no type implements it, so that `TcpTunnel` is refused there.
+#[cfg(all(feature = "client", target_arch = "wasm32"))]
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "a route `-> TcpTunnel` has no client in a browser",
+    label = "a browser gives no connection to switch to `tcp`",
+    note = "build this contract's client for a native target, or move the route into a contract the page does not use"
+)]
+pub trait InBrowser {}
 
 #[cfg(test)]
 mod tests {

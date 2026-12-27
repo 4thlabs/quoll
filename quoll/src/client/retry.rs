@@ -11,7 +11,7 @@ use http::{Extensions, HeaderMap, Method, StatusCode};
 use reqwest::{Request, Response};
 use reqwest_middleware::{Middleware, Next};
 
-use super::{Handled, own_route};
+use super::{Handled, own_route, time};
 use crate::__private::client::redacted;
 use crate::{ErrorKind, Route};
 
@@ -176,7 +176,7 @@ impl Retrying {
             };
 
             drop(result);
-            tokio::time::sleep(wait).await;
+            time::sleep(wait).await;
             sent = request
                 .try_clone()
                 .expect("a request cloned once, its body bytes, clones again");
@@ -409,7 +409,7 @@ impl Attempt<'_> {
             .header(DATE)
             .and_then(|date| httpdate::parse_http_date(date).ok())
         else {
-            return Some(SystemTime::now());
+            return Some(time::system_now());
         };
 
         date.checked_add(age)

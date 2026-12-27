@@ -1,9 +1,16 @@
 [workspace]
 # The library's crates. The examples are workspaces of their own, as an application's is, and the fixture of
 # quoll-cli's tests is the workspace they copy and run `cargo quoll` on. The benchmarks of quoll-cache are a workspace
-# of their own too, run by hand, so that no row of CI builds them.
+# of their own too, run by hand, so that no row of CI builds them. So is the page that quoll's tests build for
+# wasm32, which the job `wasm32` checks.
 members = ["quoll", "quoll-macros", "quoll-cache", "quoll-redact", "quoll-cli", "docs/guides"]
-exclude = ["examples/notes", "examples/docker", "quoll-cli/tests/fixture", "benches/cache"]
+exclude = [
+    "examples/notes",
+    "examples/docker",
+    "quoll-cli/tests/fixture",
+    "benches/cache",
+    "quoll/tests/wasm32",
+]
 resolver = "3"
 
 [workspace.package]
