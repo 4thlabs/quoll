@@ -1,6 +1,7 @@
 error[E0053]: method `get` has an incompatible type for trait
   --> tests/compile_fail_client/fake_wrong_argument.rs:15:23
    |
+14 | impl Notes for Fake {
 15 |     fn get(&self, id: String) -> impl Call<String> {
    |                       ^^^^^^     -----------------
    |                       |          |
@@ -11,6 +12,8 @@ error[E0053]: method `get` has an incompatible type for trait
 note: type in trait
   --> tests/compile_fail_client/fake_wrong_argument.rs:7:38
    |
+ 3 | quoll::api! {
+...
  7 |         GET "/notes/{id}" => get(id: i64) -> String;
    |                                      ^^^
    = note: expected signature `fn(&Fake, i64) -> impl Call<String>`

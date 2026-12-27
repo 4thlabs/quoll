@@ -1,12 +1,15 @@
 error[E0053]: method `get` has an incompatible type for trait
   --> tests/compile_fail_server/handler_wrong_argument.rs:15:29
    |
+14 | impl NotesServer for App {
 15 |     async fn get(&self, id: String) -> Result<Response<String>> {
    |                             ^^^^^^ expected `i64`, found `String`
    |
 note: type in trait
   --> tests/compile_fail_server/handler_wrong_argument.rs:7:38
    |
+ 3 | quoll::api! {
+...
  7 |         GET "/notes/{id}" => get(id: i64) -> String;
    |                                      ^^^
    = note: expected signature `fn(&App, i64) -> impl Future<Output = Result<Response<String>, quoll::Error>>`

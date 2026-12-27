@@ -52,13 +52,13 @@ impl Template {
             None => (rest, None),
         };
 
-        let segments = parse_segments(path).map_err(&fail)?;
+        let segments = parse_segments(path).map_err(fail)?;
         let query = match query {
-            Some(query) => parse_query(query).map_err(&fail)?,
+            Some(query) => parse_query(query).map_err(fail)?,
             None => Vec::new(),
         };
         let template = Self { segments, query };
-        template.check_names_once().map_err(&fail)?;
+        template.check_names_once().map_err(fail)?;
 
         Ok(template)
     }

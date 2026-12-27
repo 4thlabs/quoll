@@ -70,36 +70,3 @@ note: required by an implicit `Sized` bound in `quoll::__private::read::Read`
    | pub struct Read<T>(Pin<Box<dyn Future<Output = Result<T>> + Send>>);
    |                 ^ required by the implicit `Sized` requirement on this type parameter in `Read`
    = note: this error originates in the macro `quoll::api` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error[E0277]: the size for values of type `dyn Shape` cannot be known at compilation time
-  --> tests/compile_fail_server_alone/borrowed_trait.rs:15:42
-   |
-15 |         POST "/shapes" => create(shape: &dyn Shape);
-   |                                          ^^^ doesn't have a size known at compile-time
-   |
-   = help: the trait `Sized` is not implemented for `dyn Shape`
-note: required by an implicit `Sized` bound in `quoll::__private::read::Read`
-  --> src/__private/read.rs
-   |
-   | pub struct Read<T>(Pin<Box<dyn Future<Output = Result<T>> + Send>>);
-   |                 ^ required by the implicit `Sized` requirement on this type parameter in `Read`
-
-error[E0277]: the size for values of type `dyn Shape` cannot be known at compilation time
-  --> tests/compile_fail_server_alone/borrowed_trait.rs:17:1
-   |
-17 | }
-   | ^ doesn't have a size known at compile-time
-   |
-   = help: the trait `Sized` is not implemented for `dyn Shape`
-note: required by an implicit `Sized` bound in `ControlFlow`
-  --> $RUST/core/src/ops/control_flow.rs
-   = note: this error originates in the macro `quoll::api` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error[E0277]: the size for values of type `dyn Shape` cannot be known at compilation time
-  --> tests/compile_fail_server_alone/borrowed_trait.rs:15:34
-   |
-15 |         POST "/shapes" => create(shape: &dyn Shape);
-   |                                  ^^^^^ doesn't have a size known at compile-time
-   |
-   = help: the trait `Sized` is not implemented for `dyn Shape`
-   = note: all local variables must have a statically known size

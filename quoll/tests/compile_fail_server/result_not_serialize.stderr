@@ -4,14 +4,14 @@ error[E0277]: the trait bound `Note: serde::Serialize` is not satisfied
 15 |         GET "/notes/{id}"        => get(id: i64) -> Note;
    |                                                     ^^^^ unsatisfied trait bound
    |
-help: the trait `_serde::Serialize` is not implemented for `Note`
+help: the trait `serde::Serialize` is not implemented for `Note`
   --> tests/compile_fail_server/result_not_serialize.rs:7:1
    |
  7 | pub struct Note {
    | ^^^^^^^^^^^^^^^
    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `Note` type
    = note: for types from other crates check whether the crate offers a `serde` feature flag
-   = help: the following other types implement trait `_serde::Serialize`:
+   = help: the following other types implement trait `serde::Serialize`:
              &'a T
              &'a mut T
              ()
@@ -33,14 +33,14 @@ error[E0277]: the trait bound `Note: serde::Serialize` is not satisfied
 16 |         GET "/notes/{id}/events" => events(id: i64) -> Events<Note>;
    |                                                        ^^^^^^^^^^^^ unsatisfied trait bound
    |
-help: the trait `_serde::Serialize` is not implemented for `Note`
+help: the trait `serde::Serialize` is not implemented for `Note`
   --> tests/compile_fail_server/result_not_serialize.rs:7:1
    |
  7 | pub struct Note {
    | ^^^^^^^^^^^^^^^
    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `Note` type
    = note: for types from other crates check whether the crate offers a `serde` feature flag
-   = help: the following other types implement trait `_serde::Serialize`:
+   = help: the following other types implement trait `serde::Serialize`:
              &'a T
              &'a mut T
              ()

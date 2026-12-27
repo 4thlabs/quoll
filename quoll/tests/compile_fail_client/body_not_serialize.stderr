@@ -6,14 +6,14 @@ error[E0277]: the trait bound `NewNote: serde::Serialize` is not satisfied
    |                                 |
    |                                 unsatisfied trait bound
    |
-help: the trait `_serde::Serialize` is not implemented for `NewNote`
+help: the trait `serde::Serialize` is not implemented for `NewNote`
   --> tests/compile_fail_client/body_not_serialize.rs:6:1
    |
  6 | pub struct NewNote {
    | ^^^^^^^^^^^^^^^^^^
    = note: for local types consider adding `#[derive(serde::Serialize)]` to your `NewNote` type
    = note: for types from other crates check whether the crate offers a `serde` feature flag
-   = help: the following other types implement trait `_serde::Serialize`:
+   = help: the following other types implement trait `serde::Serialize`:
              &'a T
              &'a mut T
              ()

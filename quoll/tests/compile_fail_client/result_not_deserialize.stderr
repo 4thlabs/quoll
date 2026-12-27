@@ -4,13 +4,13 @@ error[E0277]: `Note` does not implement `serde::Deserialize`, which quoll reads 
 15 |         GET "/notes/{id}" => get(id: i64) -> Note;
    |                                              ^^^^ no `serde::Deserialize`
    |
-help: the trait `for<'de> _serde::Deserialize<'de>` is not implemented for `Note`
+help: the trait `for<'de> serde::Deserialize<'de>` is not implemented for `Note`
   --> tests/compile_fail_client/result_not_deserialize.rs:7:1
    |
  7 | pub struct Note {
    | ^^^^^^^^^^^^^^^
    = note: derive `serde::Deserialize` for `Note`, beside `serde::Serialize`: a type of a contract is read on one side and written on the other
-   = help: the following other types implement trait `_serde::Deserialize<'de>`:
+   = help: the following other types implement trait `serde::Deserialize<'de>`:
              &'a Path
              &'a [u8]
              &'a str
@@ -36,13 +36,13 @@ error[E0277]: `Note` does not implement `serde::Deserialize`, which quoll reads 
 16 |         GET "/export"     => export() -> JsonLines<Note>;
    |                                          ^^^^^^^^^^^^^^^ no `serde::Deserialize`
    |
-help: the trait `for<'de> _serde::Deserialize<'de>` is not implemented for `Note`
+help: the trait `for<'de> serde::Deserialize<'de>` is not implemented for `Note`
   --> tests/compile_fail_client/result_not_deserialize.rs:7:1
    |
  7 | pub struct Note {
    | ^^^^^^^^^^^^^^^
    = note: derive `serde::Deserialize` for `Note`, beside `serde::Serialize`: a type of a contract is read on one side and written on the other
-   = help: the following other types implement trait `_serde::Deserialize<'de>`:
+   = help: the following other types implement trait `serde::Deserialize<'de>`:
              &'a Path
              &'a [u8]
              &'a str
