@@ -71,6 +71,12 @@ quoll::api! {
         GET "/keyed" => keyed() -> String;
     }
 
+    #[auth(Basic)]
+    pub group Users {
+        /// Takes the user `ana` and the password `hunter2` alone, and gives the user.
+        GET "/user" => user() -> String;
+    }
+
     #[auth(Session)]
     pub group Sessions {
         /// Takes the session `s-1` alone.
@@ -98,6 +104,8 @@ quoll::api! {
         GET  "/cut/{key}"    => cut(key: &str) -> Events<u32>;
         /// A 307 to the bytes of the other origin.
         GET  "/away/bytes"   => away_bytes() -> ByteStream;
+        /// A 307 to the bytes of this origin.
+        GET  "/near/bytes"   => near_bytes() -> ByteStream;
         POST "/results"      => results(outcomes: Vec<Outcome>);
     }
 

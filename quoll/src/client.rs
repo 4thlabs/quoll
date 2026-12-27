@@ -206,11 +206,15 @@ pub fn basic(user: impl Into<String>, password: impl Into<String>) -> impl Middl
 /// is the way to follow redirects without the key: on a reqwest client that follows none, it follows each hop itself,
 /// through the middleware after it, and `key` sends the key to the api's own origin only.
 ///
-/// In a browser, the browser follows redirects itself, below every middleware, and drops only `Authorization` on a hop
-/// to another origin: the key of a header scheme reaches that origin when it allows the header by CORS. The key of a
-/// query scheme stays in the answer's URL, which a middleware before `key` sees, and the error of a failed call still
-/// never shows it. The key of a cookie scheme fails each call before it is sent: the browser sends the cookies the
-/// server set, and none that a page writes, so the server sets the cookie and the page gives no `key` for it.
+/// In a browser, the browser follows redirects itself, below every middleware. On a hop to another origin, a current
+/// browser drops only `Authorization`, and an older one may not drop it: the key of a header scheme reaches that
+/// origin when it allows the header by CORS. So any credential goes only to an api whose redirects stay on its own
+/// origin.
+///
+/// In a browser too, the key of a query scheme stays in the answer's URL, which a middleware before `key` sees, and
+/// the error of a failed call still never shows it. The key of a cookie scheme fails each call before it is sent: the
+/// browser sends the cookies the server set, and none that a page writes, so the server sets the cookie and the page
+/// gives no `key` for it.
 ///
 /// ```no_run
 /// # use quoll::client;

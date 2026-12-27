@@ -743,9 +743,9 @@ A page of another origin needs `server::cors` on the server: [Layers](server.md#
 What a browser does otherwise, and what to do:
 
 - **Redirects.** The browser follows them itself, below every middleware, so `client::redirects` sees no 3xx. On a hop
-  to another origin, it drops only `Authorization`. `bearer`, `bearer_from`, `basic` and an `openid` scheme send
-  nothing there. The key of a header scheme reaches the other origin when that origin allows the header by CORS:
-  give it only to an api whose redirects stay on its own origin.
+  to another origin, a current browser drops only `Authorization`, and an older one may not drop it. The key of a
+  header scheme reaches the other origin when that origin allows the header by CORS. So give any credential only to
+  an api whose redirects stay on its own origin.
 - **The key of a query scheme** stays in the answer's URL, which a middleware of the page's before `key` sees in
   `response.url()`. The error of a failed call never shows it. Do not log the answer's URL in a middleware of the
   page's.
@@ -765,7 +765,8 @@ What a browser does otherwise, and what to do:
 - **The whole answer.** `.response()` gives `version()` as HTTP/1.1, as the browser does not say it.
 - **Streams.** `Events`, `JsonLines` and `ByteStream` come chunk by chunk, and `follow` reconnects as it does
   natively. Over HTTP/1.1 the browser opens six connections per origin, and each open stream holds one: keep few open
-  at once. `ByteStream::length` is known only for an answer of the page's own origin with no `Content-Encoding`.
+  at once. `ByteStream::length` is known only for an answer of the page's own origin, that no redirect led to, with no
+  `Content-Encoding`.
 - **`TcpTunnel`.** A route `-> TcpTunnel` does not compile for a browser with `client`: a browser gives no connection
   to switch. Build that client for a native target, or move the route into a contract the page does not use. A
   contract built without `client` still compiles.

@@ -19,10 +19,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use contract::{
     Api, ApiServices, KeyedServer, MeServer, Note, Outcome, PlainServer, Seen, Session,
-    SessionsServer, Token,
+    SessionsServer, Token, UsersServer,
 };
 use futures_util::{StreamExt, stream};
-use quoll::{Authenticate, Bearer, ByteStream, Error, Events, JsonLines, Response, Result, server};
+use quoll::{
+    Authenticate, Basic, BasicCredential, Bearer, ByteStream, Error, Events, JsonLines, Response,
+    Result, server,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 
@@ -169,6 +172,7 @@ fn a_routes(app: &App) -> Router {
         me: app.clone(),
         keyed: app.clone(),
         sessions: app.clone(),
+        users: app.clone(),
     });
     let raw = Router::new()
         .route("/raw/slow", get(slow))
@@ -177,6 +181,7 @@ fn a_routes(app: &App) -> Router {
         .route("/raw/seen", get(all_seen))
         .route("/raw/away/bytes", get(away_bytes))
         .route("/raw/cut/{key}", get(cut))
+        .route("/raw/near/bytes", get(|| async { redirect("/api/bytes") }))
         .route("/raw/results", post(results))
         .route("/raw/away", get(away))
         .route("/raw/near", get(|| async { redirect("/raw/echo") }))
@@ -397,6 +402,24 @@ impl Authenticate<Token> for App {
 
     async fn authenticate(&self, key: String) -> Result<String> {
         only(key, "q-1")
+    }
+}
+
+impl Authenticate<Basic> for App {
+    type Caller = String;
+
+    async fn authenticate(&self, credential: BasicCredential) -> Result<String> {
+        if credential.user == "ana" && credential.password == "hunter2" {
+            Ok(credential.user)
+        } else {
+            Err(Error::unauthorized("not `ana:hunter2`"))
+        }
+    }
+}
+
+impl UsersServer for App {
+    async fn user(&self, user: &String) -> Result<Response<String>> {
+        Ok(Response::new(user.clone()))
     }
 }
 

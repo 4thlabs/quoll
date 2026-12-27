@@ -35,14 +35,25 @@ pub(crate) fn send(
             *built.timeout_mut() = Some(time::request_deadline(timeout));
         }
 
-        http.execute_with_extensions(built, &mut extensions).await
+        #[cfg(browser)]
+        browser::userinfo_as_basic(&mut built);
+        #[cfg(browser)]
+        let asked = built.url().clone();
+
+        let answered = http.execute_with_extensions(built, &mut extensions).await;
+
+        #[cfg(not(browser))]
+        return answered;
+
+        #[cfg(browser)]
+        return answered.map(|answered| Answered::new(answered, &asked));
     };
 
     #[cfg(not(browser))]
     return sent;
 
     #[cfg(browser)]
-    return send_wrapper::SendWrapper::new(async move { sent.await.map(Answered::from) });
+    return send_wrapper::SendWrapper::new(sent);
 }
 
 /// The browser's answer, with its body as the chunks it gives.
@@ -50,13 +61,49 @@ pub(crate) fn send(
 mod browser {
     use std::pin::Pin;
 
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use bytes::Bytes;
     use futures_core::Stream;
     use futures_util::StreamExt;
-    use http::header::{CONTENT_ENCODING, CONTENT_LENGTH};
+    use http::HeaderValue;
+    use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH};
     use http::{HeaderMap, StatusCode, Version};
+    use percent_encoding::percent_decode_str;
     use reqwest::Url;
     use send_wrapper::SendWrapper;
+
+    /// Moves the user and the password of the request's URL into `Authorization: Basic`, as reqwest's native client
+    /// does when it builds a request, before every middleware. A browser refuses to fetch a URL that holds them, with
+    /// an error whose text is the whole URL, the password and the key of a query scheme in it, which the error's URL
+    /// does not hold, so that quoll could not take them back out.
+    pub(super) fn userinfo_as_basic(request: &mut reqwest::Request) {
+        let url = request.url_mut();
+        let user = percent_decode_str(url.username())
+            .decode_utf8_lossy()
+            .into_owned();
+        let password = url.password().map(|password| {
+            percent_decode_str(password)
+                .decode_utf8_lossy()
+                .into_owned()
+        });
+
+        if user.is_empty() && password.is_none() {
+            return;
+        }
+
+        // A URL with a user has a host, so that neither can fail.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+
+        let encoded = STANDARD.encode(format!("{user}:{}", password.unwrap_or_default()));
+        let Ok(mut basic) = HeaderValue::try_from(format!("Basic {encoded}")) else {
+            return;
+        };
+
+        basic.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, basic);
+    }
 
     /// Whether `url` has the origin of the page, the `origin` of its global object, which a window and a worker both
     /// have.
@@ -76,21 +123,27 @@ mod browser {
         status: StatusCode,
         headers: HeaderMap,
         url: Url,
+        /// Whether the answer is of the URL asked, its query aside: no redirect led to it.
+        direct: bool,
         body: SendWrapper<Chunks>,
     }
 
-    impl From<reqwest::Response> for Answered {
-        fn from(response: reqwest::Response) -> Self {
+    impl Answered {
+        /// The browser's answer to a request of `asked`, the URL before the chain. Its query is left aside, which a
+        /// middleware may add to, as `key` does: a redirect changes the origin or the path.
+        pub(super) fn new(response: reqwest::Response, asked: &Url) -> Self {
+            let url = response.url().clone();
+            let direct = url.origin() == asked.origin() && url.path() == asked.path();
+
             Self {
                 status: response.status(),
                 headers: response.headers().clone(),
-                url: response.url().clone(),
+                url,
+                direct,
                 body: SendWrapper::new(Box::pin(response.bytes_stream())),
             }
         }
-    }
 
-    impl Answered {
         pub(crate) fn status(&self) -> StatusCode {
             self.status
         }
@@ -109,11 +162,15 @@ mod browser {
         }
 
         /// The `Content-Length` of the answer, when it is the length of the body the browser gives: an answer of the
-        /// page's own origin, with no `Content-Encoding`. The browser decodes a compressed body, whose length is then
-        /// not the header's; and an answer of another origin shows its `Content-Length` to the page, but hides its
-        /// `Content-Encoding` unless the server exposes it, so that its length is never known to be the body's.
+        /// page's own origin, that no redirect led to, with no `Content-Encoding`. The browser decodes a compressed
+        /// body, whose length is then not the header's; and an answer of another origin, or one that a redirect may
+        /// have led through another origin, shows its `Content-Length` to the page, but hides its `Content-Encoding`
+        /// unless the server exposes it, so that its length is never known to be the body's.
         pub(crate) fn content_length(&self) -> Option<u64> {
-            if self.headers.contains_key(CONTENT_ENCODING) || !of_the_page(&self.url) {
+            if !self.direct
+                || self.headers.contains_key(CONTENT_ENCODING)
+                || !of_the_page(&self.url)
+            {
                 return None;
             }
 

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use contract::{
     Api, ApiClient, Hand, Hops, Key, Keyed, Me, Outcome, Plain, Raw, RawClient, Seen, Session,
-    Sessions, Token,
+    Sessions, Token, Users,
 };
 use futures_util::future::{Either, select};
 use futures_util::{Stream, StreamExt};
@@ -89,11 +89,14 @@ async fn run() {
         json_lines,
         byte_stream_of_the_page,
         byte_stream_of_another_origin,
+        byte_stream_after_a_redirect,
         bearer_from,
         dropped_call,
         unreachable_server,
         query_key,
         query_key_of_a_failed_call,
+        userinfo_of_a_failed_call,
+        userinfo_as_basic,
         redirect_to_another_origin,
         redirect_to_the_same_origin,
         cookie_written_by_the_page,
@@ -528,6 +531,14 @@ impl TokenSource for Expired {
     }
 }
 
+async fn byte_stream_after_a_redirect(cx: &Cx) -> Checked {
+    let (length, bytes) = read(cx.raw.hand().near_bytes().await.map_err(shown)?).await?;
+
+    expect(bytes == b"abcdef", || format!("{bytes:?}"))?;
+    expect(length.is_none(), || format!("a length of {length:?}"))?;
+    Ok(None)
+}
+
 async fn bearer_from(cx: &Cx) -> Checked {
     let source = Expired::default();
     let api = client::builder()
@@ -639,6 +650,42 @@ async fn query_key_of_a_failed_call(cx: &Cx) -> Checked {
     Ok(None)
 }
 
+/// The URL of the page's origin, or of `port`, with the user `ana` and the password `hunter2` in it.
+fn with_userinfo(cx: &Cx, port: Option<u16>) -> String {
+    let host = match port {
+        Some(port) => format!("127.0.0.1:{port}"),
+        None => cx.origin.trim_start_matches("http://").to_owned(),
+    };
+
+    format!("http://ana:hunter2@{host}")
+}
+
+async fn userinfo_of_a_failed_call(cx: &Cx) -> Checked {
+    let port = cx.raw.hand().dead().await.map_err(shown)?;
+    let api = client::builder()
+        .with(client::key::<Token>("q-1"))
+        .build::<Api>(&with_userinfo(cx, Some(port)))
+        .map_err(shown)?;
+    let Err(error) = api.keyed().keyed().await else {
+        return Err("a server where nothing listens answered".to_owned());
+    };
+    let messages = every_message(&error);
+    let shown_secret = messages
+        .iter()
+        .any(|message| message.contains("hunter2") || message.contains("q-1"));
+
+    expect(!shown_secret, || format!("a secret shows in {messages:?}"))?;
+    Ok(Some(format!("the error is {:?}: {error}", error.kind())))
+}
+
+async fn userinfo_as_basic(cx: &Cx) -> Checked {
+    let api = Api::client(&with_userinfo(cx, None)).map_err(shown)?;
+    let user = api.users().user().await.map_err(shown)?;
+
+    expect(user == "ana", || user.clone())?;
+    Ok(None)
+}
+
 /// The client of `Raw` with the credentials of `Hops`, and a spy before and after them.
 fn hopping(cx: &Cx) -> Result<(RawClient, Spy, Spy), String> {
     let (first, last) = (Spy::default(), Spy::default());
@@ -671,14 +718,6 @@ async fn redirect_to_another_origin(cx: &Cx) -> Checked {
     let (raw, first, last) = hopping(cx)?;
     let seen = raw.hops().away().await.map_err(shown)?;
     let fact = credentials(&seen, &first, &last);
-    let redirected = last
-        .answers()
-        .iter()
-        .any(|(status, _)| (300..400).contains(status));
-    let at_b = first
-        .answers()
-        .iter()
-        .all(|(_, url)| url.ends_with("/seen") && !url.starts_with(&cx.origin));
 
     expect(seen.server == "b", || fact.clone())?;
     expect(
@@ -686,7 +725,20 @@ async fn redirect_to_another_origin(cx: &Cx) -> Checked {
         || fact.clone(),
     )?;
     expect(!seen.headers.contains_key("authorization"), || fact.clone())?;
-    expect(!redirected && at_b, || fact.clone())?;
+
+    // Each spy saw one answer, B's: the browser followed the 307 below them.
+    for spy in [&first, &last] {
+        let answers = spy.answers();
+        let [(200, url)] = answers.as_slice() else {
+            return Err(fact);
+        };
+
+        expect(
+            url.ends_with("/seen") && !url.starts_with(&cx.origin),
+            || fact.clone(),
+        )?;
+    }
+
     Ok(Some(fact))
 }
 
