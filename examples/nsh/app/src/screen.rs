@@ -17,8 +17,12 @@ enum Feed {
     Connecting,
     /// The list is read, and its changes come.
     Live,
-    /// The stream or the list failed, for this reason: the page tries again.
+    /// The stream or the list failed, for this reason: the stream is called again, or the list read again, after a
+    /// wait.
     Lost(String),
+    /// The stream stopped for good, for this reason: calling it again would fail the same way, and only a reload of
+    /// the app follows the list again.
+    Stopped(String),
 }
 
 /// The list, live, its field to add an item, and the answer about it.
@@ -77,7 +81,8 @@ fn follow(api: ApiClient, items: Signal<Option<Vec<Item>>>, feed: Signal<Feed>) 
                     Some(error) => Feed::Lost(said(&error)),
                     None => Feed::Connecting,
                 }),
-                Followed::Stopped(error) => feed.set(Feed::Lost(said(&error))),
+                // The last state: `follow` ends after it, and calls the stream no more.
+                Followed::Stopped(error) => feed.set(Feed::Stopped(said(&error))),
             }
         }
     });
@@ -127,7 +132,7 @@ fn said(error: &quoll::Error) -> String {
 }
 
 fn header(feed: Signal<Feed>) -> impl IntoElement {
-    let lost = move || feed.with(|feed| matches!(feed, Feed::Lost(_)));
+    let lost = move || feed.with(|feed| matches!(feed, Feed::Lost(_) | Feed::Stopped(_)));
 
     view()
         .gap_1()
@@ -141,6 +146,9 @@ fn header(feed: Signal<Feed>) -> impl IntoElement {
                 Feed::Connecting => "Connecting to its changes…".to_owned(),
                 Feed::Live => "Shared and live: every page sees each change.".to_owned(),
                 Feed::Lost(why) => format!("Not live, trying again: {why}"),
+                Feed::Stopped(why) => {
+                    format!("Not live any more: {why}. Reload to follow the list again.")
+                }
             })
             .text_sm()
             .text_color(move || match lost() {
@@ -175,7 +183,7 @@ fn list(
         .child(each(
             rows,
             |item| item.id,
-            move |item, index| row(api.clone(), item, index, failed),
+            move |item, index| row(api.clone(), item, index, items, failed),
         ))
 }
 
@@ -184,6 +192,7 @@ fn row(
     api: ApiClient,
     item: ReadSignal<Item>,
     index: ReadSignal<usize>,
+    items: Signal<Option<Vec<Item>>>,
     failed: Signal<Option<String>>,
 ) -> impl IntoElement {
     let done = move || item.with(|item| item.done);
@@ -193,7 +202,20 @@ fn row(
 
         spawn(async move {
             match api.items().tick(id, !done).await {
-                Ok(_) => failed.set(None),
+                Ok(ticked) => {
+                    failed.set(None);
+                    // At once, as the stream's change may come later: applied twice, it changes nothing.
+                    items.update(|items| {
+                        if let Some(items) = items {
+                            let change = Change::Ticked {
+                                id: ticked.id,
+                                done: ticked.done,
+                            };
+
+                            apply(items, change);
+                        }
+                    });
+                }
                 Err(error) => failed.set(Some(said(&error))),
             }
         });

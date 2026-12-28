@@ -21,6 +21,8 @@ wasm-bindgen = "=0.2.130"
 getrandom = "0.4"
 
 [dev-dependencies]
+# A test's server whose stream of changes answers a 404.
+axum = { version = "0.8", default-features = false }
 list-server = { path = "../server" }
 nsh-engine = "0.11.1"
 nsh-testing = "0.11.1"

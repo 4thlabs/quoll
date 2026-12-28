@@ -84,7 +84,8 @@ fn follow(api: ApiClient, items: Signal<Option<Vec<Item>>>, feed: Signal<Feed>) 
                     Some(error) => Feed::Lost(said(&error)),
                     None => Feed::Connecting,
                 }),
-                Followed::Stopped(error) => feed.set(Feed::Lost(said(&error))),
+                // The last state: `follow` ends after it, and calls the stream no more.
+                Followed::Stopped(error) => feed.set(Feed::Stopped(said(&error))),
             }
         }
     });
@@ -92,6 +93,8 @@ fn follow(api: ApiClient, items: Signal<Option<Vec<Item>>>, feed: Signal<Feed>) 
 ```
 
 Each time the stream connects, the list is read again. A change made while the stream was down is then on the page.
+A failure that calling again would not change, as a 404, stops `follow`: the header then says that the list is no
+longer live, and that a reload follows it again.
 A change that comes both in the list and in the stream is applied once. The header says "live" only once the list is
 read:
 
@@ -197,15 +200,11 @@ of that origin, as in a release:
 [`examples/nsh/app/tests/app.rs`](../../examples/nsh/app/tests/app.rs)
 
 ```rust,ignore
-    fn open(&self) -> Headless {
+    /// The app as a page of the server, before it has read anything.
+    fn open_page(&self) -> Headless {
         let config = EngineConfig::new(Root::of::<list_app::App>());
-        let mut app =
-            Headless::start_at_page(config, &format!("{}/", self.url)).expect("the app starts");
 
-        // The list is read, and its changes followed.
-        app.wait_for("text:Shared and live: every page sees each change.")
-            .expect("the app follows the list");
-        app
+        Headless::start_at_page(config, &format!("{}/", self.url)).expect("the app starts")
     }
 ```
 

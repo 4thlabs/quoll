@@ -20,6 +20,10 @@ struct Served {
 
 impl Served {
     fn start() -> Self {
+        Self::start_with(list_server::router(Duration::ZERO))
+    }
+
+    fn start_with(router: axum::Router) -> Self {
         // The app is built with no address: it calls its page's origin, the server's.
         assert_eq!(
             option_env!("LIST_URL"),
@@ -28,7 +32,7 @@ impl Served {
         );
 
         let runtime = Runtime::new().expect("a tokio runtime starts");
-        let url = runtime.block_on(quoll::test::spawn(list_server::router(Duration::ZERO)));
+        let url = runtime.block_on(quoll::test::spawn(router));
         let api = Api::client(&url).expect("the server's URL is one");
 
         Self { runtime, url, api }
@@ -49,15 +53,30 @@ impl Served {
     }
 
     fn open(&self) -> Headless {
-        let config = EngineConfig::new(Root::of::<list_app::App>());
-        let mut app =
-            Headless::start_at_page(config, &format!("{}/", self.url)).expect("the app starts");
+        let mut app = self.open_page();
 
         // The list is read, and its changes followed.
         app.wait_for("text:Shared and live: every page sees each change.")
             .expect("the app follows the list");
         app
     }
+
+    /// The app as a page of the server, before it has read anything.
+    fn open_page(&self) -> Headless {
+        let config = EngineConfig::new(Root::of::<list_app::App>());
+
+        Headless::start_at_page(config, &format!("{}/", self.url)).expect("the app starts")
+    }
+}
+
+/// The api, but its stream of changes, which answers a 404: calling it again would fail the same way, so `follow`
+/// stops.
+fn without_changes() -> axum::Router {
+    let refused = axum::routing::get(|| async { quoll::Error::not_found("no changes here") });
+
+    axum::Router::new()
+        .route("/api/items/events", refused)
+        .fallback_service(list_server::router(Duration::ZERO))
 }
 
 #[test]
@@ -163,4 +182,14 @@ fn the_answer_shows_whole() -> Result<(), String> {
 
     assert_eq!(answer(app.screen()), [ANSWER]);
     Ok(())
+}
+
+#[test]
+fn a_stream_that_stops_says_so() -> Result<(), String> {
+    let served = Served::start_with(without_changes());
+    let mut app = served.open_page();
+
+    app.wait_for(
+        "text:Not live any more: 404 Not Found: no changes here. Reload to follow the list again.",
+    )
 }
