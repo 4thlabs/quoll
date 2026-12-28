@@ -1,12 +1,14 @@
 //! The app on nsh's headless engine, as a page of the server's, which serves on a free port with no pause between
 //! the pieces of an answer: the page's origin is the server's, as in a release.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::body::{Body, Bytes};
 use axum::extract::Request;
-use axum::http::Method;
+use axum::http::{Method, header};
 use axum::middleware::{self, Next};
 use list_api::{Api, ApiClient, Items, NewItem};
 use nsh_engine::{EngineConfig, Root};
@@ -83,6 +85,22 @@ fn without_changes() -> axum::Router {
     axum::Router::new()
         .route("/api/items/events", refused)
         .fallback_service(list_server::router(Duration::ZERO))
+}
+
+/// `router`, but its stream of changes, which answers and then sends nothing: the page is live, and sees no change.
+fn silent_changes(router: axum::Router) -> axum::Router {
+    let silent = axum::routing::get(|| async {
+        let nothing = futures_util::stream::pending::<Result<Bytes, Infallible>>();
+
+        (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(nothing),
+        )
+    });
+
+    axum::Router::new()
+        .route("/api/items/events", silent)
+        .fallback_service(router)
 }
 
 /// The api, whose server holds each add and tick until the test lets it through, and counts them.
@@ -287,5 +305,47 @@ fn a_tick_on_its_way_takes_no_other() -> Result<(), String> {
         2,
         "the add, then one tick, reached the server"
     );
+    Ok(())
+}
+
+#[test]
+fn a_tick_answered_waits_for_the_stream() -> Result<(), String> {
+    let gate = Gate::closed();
+    let served = Served::start_with(silent_changes(gate.router()));
+
+    gate.let_through(10);
+    served.add("Milk");
+
+    let mut app = served.open();
+
+    // A problem on the page, which the tick's answer takes away: then the page has the answer.
+    app.press("Add")?;
+    app.wait_for("text:400 Bad Request: the text of an item is blank")?;
+    app.press("label:Milk")?;
+    app.wait_for_gone(
+        "text:400 Bad Request: the text of an item is blank",
+        Duration::from_secs(5),
+    )?;
+
+    // The stream has not brought the tick: the row still waits for it, and takes no other press.
+    let opacity = app
+        .screen()
+        .view_style("label:Milk")?
+        .map(|style| style.opacity);
+
+    assert_eq!(
+        opacity,
+        Some(0.6),
+        "the row shows that its tick is on its way"
+    );
+    app.press("label:Milk")?;
+
+    // An add after the press, whose row shows once it is answered: a tick sent by that press would be counted.
+    app.type_text("label:New item", "Eggs")?;
+    app.press("Add")?;
+    app.wait_for("label:Eggs")?;
+
+    // Milk, the blank add, the tick, and Eggs.
+    assert_eq!(gate.writes(), 4, "one tick reached the server");
     Ok(())
 }
