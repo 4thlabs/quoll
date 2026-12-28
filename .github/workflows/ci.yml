@@ -170,7 +170,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        example: [notes, docker]
+        example: [notes, docker, nsh]
     defaults:
       run:
         working-directory: examples/${{ matrix.example }}

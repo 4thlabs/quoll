@@ -9,5 +9,8 @@
 /quoll/tests/wasm32/Cargo.lock
 # The examples are workspaces of their own, each with its target directory.
 /examples/*/target
+# What `nsh run` and `nsh package` leave in the nsh example's app.
+/examples/nsh/app/.nsh
+/examples/nsh/app/dist
 # The benchmarks of quoll-cache are a workspace of their own, with its target directory.
 /benches/*/target

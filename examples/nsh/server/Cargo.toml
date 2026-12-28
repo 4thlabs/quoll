@@ -1,0 +1,23 @@
+[package]
+name = "list-server"
+description = "The server of the nsh example, its list in memory"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false }
+futures-util = { version = "0.3", default-features = false }
+list-api = { path = "../api", features = ["server"] }
+quoll = { workspace = true, features = ["server"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+list-api = { path = "../api", features = ["client"] }
+reqwest = { version = "0.13", default-features = false }
+
+[lints]
+workspace = true
