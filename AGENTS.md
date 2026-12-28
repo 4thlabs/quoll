@@ -205,9 +205,9 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
   - The job `web`, which builds `cargo-quoll` at the root and runs `cargo quoll build` in `examples/notes`. That
     writes the notes document, runs orval and bundles the page. Then the job runs the page's `npm test`. A change of
     the contract that breaks the page breaks the pull request.
-  - The job `nsh`, which installs nsh's CLI from its release, checked by its checksum, and the web tools. It builds
-    `cargo-quoll` at the root, runs clippy of the app for wasm32 and `cargo quoll build` in `examples/nsh`. Then it
-    runs the browser test of the packaged page in the runner's Chrome.
+  - The job `nsh`, which installs nsh's CLI from its release, checked against the digest that the workflow pins, and
+    the web tools. It builds `cargo-quoll` at the root, runs clippy of the app for wasm32 and `cargo quoll build` in
+    `examples/nsh`. Then it runs the browser test of the packaged page in the runner's Chrome.
   - The job `mirrors`, which checks that `quoll-macros/src/model/answers.txt` is a copy of quoll's
     `src/grammar/answers.txt`. The macro's mirror of quoll's grammar is tested on it, and each crate builds its tests
     from its own files: a change of one is copied to the other.

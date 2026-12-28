@@ -255,8 +255,11 @@ jobs:
   # drives it in the runner's Chrome: the list, an item added while it shows, and the streamed answer.
   nsh:
     runs-on: ubuntu-latest
+    # The version, the digest of its nsh-linux-x86_64.tar.gz and the nsh-* dependencies of examples/nsh/app/Cargo.toml
+    # change together.
     env:
       NSH_VERSION: 0.11.1
+      NSH_SHA256: 2458511b198e31e2c561a5ca4ac34bc84d0f4bcf3359eff6980d3c23385087b5
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -280,14 +283,12 @@ jobs:
           llvm="$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -n 1)"
           echo "CC_wasm32_unknown_unknown=$llvm/clang" >> "$GITHUB_ENV"
           echo "AR_wasm32_unknown_unknown=$llvm/llvm-ar" >> "$GITHUB_ENV"
-      # nsh's CLI, from its release, checked against the release's checksum.
+      # nsh's CLI, from its release, checked against the digest pinned above: an asset replaced in the release fails.
       - run: |
           mkdir -p "$RUNNER_TEMP/nsh"
           cd "$RUNNER_TEMP/nsh"
-          release="https://github.com/longbridge/nsh/releases/download/v$NSH_VERSION"
-          curl -fsSLO "$release/nsh-linux-x86_64.tar.gz"
-          curl -fsSLO "$release/nsh-linux-x86_64.tar.gz.sha256"
-          sha256sum -c nsh-linux-x86_64.tar.gz.sha256
+          curl -fsSLO "https://github.com/longbridge/nsh/releases/download/v$NSH_VERSION/nsh-linux-x86_64.tar.gz"
+          echo "$NSH_SHA256  nsh-linux-x86_64.tar.gz" | sha256sum -c
           tar -xzf nsh-linux-x86_64.tar.gz
           echo "$PWD/nsh/bin" >> "$GITHUB_PATH"
       # Built in the root's target directory, which the cache keeps, rather than by `cargo install`.
