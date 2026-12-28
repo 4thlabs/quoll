@@ -47,8 +47,8 @@ cargo test -p quoll-guides                                         # the Rust bl
 cargo install --path quoll-cli                                     # `cargo quoll`
 ```
 
-Each example is its own workspace, with its own `Cargo.lock`. Build and test it from its directory, `examples/notes`
-or `examples/docker`, with the same `cargo fmt`, `clippy`, `test` and `doc` as at the root, but without
+Each example is its own workspace, with its own `Cargo.lock`. Build and test it from its directory, `examples/notes`,
+`examples/docker` or `examples/nsh`, with the same `cargo fmt`, `clippy`, `test` and `doc` as at the root, but without
 `--all-features`. In `examples/notes`:
 
 ```bash
@@ -57,6 +57,17 @@ npm ci --prefix web                                                # the page's 
 cargo quoll build                                                  # the notes document, orval, then the page's build
 npm test --prefix web                                              # the page's tests, once orval has written its hooks
 cargo quoll dev                                                    # the notes server, orval and Vite, until Ctrl-C
+```
+
+In `examples/nsh`, `cargo test` runs the app on nsh's headless engine, with no other tool. Its page needs nsh's CLI,
+from the release of the version that `app/Cargo.toml` names, and the web tools of
+[the nsh guide](docs/guides/nsh.md#the-web-tools): the wasm32 target, a clang with its `llvm-ar`, and the pinned
+`wasm-bindgen` CLI. In development the app runs with `nsh run`, never `nsh package`, which is the release's:
+
+```bash
+cargo quoll dev                                                    # the list server and `nsh run`, until Ctrl-C
+cargo quoll build                                                  # `nsh package` of the page, into app/dist/List
+CHROME=google-chrome cargo test -p list-server --test browser -- --ignored  # the page in a browser
 ```
 
 The client on wasm32 has two checks of its own, which CI's job `wasm32` runs. `quoll/tests/wasm32/check.sh` builds a
@@ -117,6 +128,13 @@ CHROME=google-chrome quoll/tests/browser/run.sh                   # or the path 
   the TypeScript.
 - `examples/docker/`: a contract of the Docker Engine API, which the example only calls, and a command line that uses
   it. Its test against a real daemon is skipped when no daemon answers, except in CI.
+- `examples/nsh/`: an app in Rust on nsh, native and web from one source, on the contract's own client. Its crates are
+  the contract, its server and `app/`, with its `nsh.json`, and its guide is `docs/guides/nsh.md`. The config of
+  `cargo quoll` has no `api`: `web.dev` is `nsh run` and `web.build` is `nsh package`. nsh writes its builds into
+  `app/target`, `app/.nsh` and `app/dist`, which are gitignored. The app's tests run it headless as a page of the
+  server, on port 0. `server/tests/browser.rs`, ignored by default, runs the packaged page in `CHROME`. The guide's
+  Rust and TOML blocks are excerpts, which `app/tests/guide.rs` checks. `app/src/random.rs`, getrandom's hook on nsh's
+  web runtime, is the one unsafe code, under a `deny`, until the nsh version that defines the hook.
 - `quoll/tests/wasm32/`: a contract whose client is built for `wasm32-unknown-unknown`, with every helper, and its
   futures checked `Send`. It is a workspace of its own, excluded from the root's, whose `Cargo.lock` is gitignored.
   `check.sh` builds it, then builds it with the feature `tunnel`, a route `-> TcpTunnel`, which must fail once, with
@@ -187,6 +205,9 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
   - The job `web`, which builds `cargo-quoll` at the root and runs `cargo quoll build` in `examples/notes`. That
     writes the notes document, runs orval and bundles the page. Then the job runs the page's `npm test`. A change of
     the contract that breaks the page breaks the pull request.
+  - The job `nsh`, which installs nsh's CLI from its release, checked by its checksum, and the web tools. It builds
+    `cargo-quoll` at the root, runs clippy of the app for wasm32 and `cargo quoll build` in `examples/nsh`. Then it
+    runs the browser test of the packaged page in the runner's Chrome.
   - The job `mirrors`, which checks that `quoll-macros/src/model/answers.txt` is a copy of quoll's
     `src/grammar/answers.txt`. The macro's mirror of quoll's grammar is tested on it, and each crate builds its tests
     from its own files: a change of one is copied to the other.

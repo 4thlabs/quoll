@@ -22,12 +22,16 @@ In reading order:
 | [OpenAPI](guides/openapi.md)                 | `Api::openapi()`, what the document holds, schema names, contracts that are only called  |
 | [TypeScript](guides/typescript.md)           | `cargo quoll gen`, `build` and `dev`, a generator, orval's mutator, streams, Next.js, CI |
 | [Agents](guides/agents.md)                   | routes as tools: an LLM API's list and calls, MCP over HTTP or stdio, sign-in, origins   |
+| [An app in nsh](guides/nsh.md)               | an app in Rust, native and web, on the contract's client: its streams, dev and release   |
 
 The Rust blocks of the guides are compiled and run as the doctests of the crate `quoll-guides`, in `guides/`:
 
 ```bash
 cargo test -p quoll-guides
 ```
+
+The Rust and TOML blocks of the nsh guide are excerpts of the nsh example, which its test `app/tests/guide.rs`
+checks: `cargo test -p list-app --test guide` in `examples/nsh`.
 
 The TypeScript and TOML blocks of the TypeScript guide are excerpts of the notes example. A test of the example's
 page checks them, once `cargo quoll gen` has written its TypeScript:

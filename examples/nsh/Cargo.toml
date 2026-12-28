@@ -31,8 +31,9 @@ url = "http://127.0.0.1:8080"
 env = { LIST_CORS = "http://127.0.0.1:8790,http://localhost:8790" }
 
 # The app: `dev` runs beside the server in `cargo quoll dev`, its page at http://127.0.0.1:8790/, and `build` in
-# `cargo quoll build`, which writes the page to `app/dist/List`, both in `dir`. `env` is set for `dev` alone: the app built with LIST_URL calls the server
-# there, and one built without it calls its page's origin, which the server serves in a release.
+# `cargo quoll build`, which writes the page to `app/dist/List`, both in `dir`. `env` is set for `dev` alone: the app
+# built with LIST_URL calls the server there, and one built without it calls its page's origin, which the server
+# serves in a release.
 [workspace.metadata.quoll.web]
 dir = "app"
 dev = ["nsh", "run", "--target", "web", "--port", "8790", "--auto-reload"]
