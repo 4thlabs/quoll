@@ -1,6 +1,7 @@
-# The nsh example, a workspace of its own as an application's is: its contract and its server.
+# The nsh example, a workspace of its own as an application's is: its contract, its server, and its app in nsh,
+# native and web from one source.
 [workspace]
-members = ["api", "server"]
+members = ["api", "server", "app"]
 resolver = "3"
 
 [workspace.package]
@@ -16,3 +17,22 @@ quoll = { path = "../../quoll" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# The config of `cargo quoll`, run from this directory, its paths relative to it. It has no `api`: the app calls the
+# contract's own client, and nothing reads the OpenAPI document.
+#
+# Run by `cargo quoll dev`, ready once its url accepts a connection. The page of nsh's dev server is of another
+# origin, which LIST_CORS lets call the api.
+[[workspace.metadata.quoll.server]]
+package = "list-server"
+url = "http://127.0.0.1:8080"
+env = { LIST_CORS = "http://127.0.0.1:8790,http://localhost:8790" }
+
+# The app: `dev` runs beside the server in `cargo quoll dev`, its page at http://127.0.0.1:8790/, and `build` in
+# `cargo quoll build`, which writes the page to `app/dist/List`, both in `dir`. `env` is set for `dev` alone: the app built with LIST_URL calls the server
+# there, and one built without it calls its page's origin, which the server serves in a release.
+[workspace.metadata.quoll.web]
+dir = "app"
+dev = ["nsh", "run", "--target", "web", "--port", "8790", "--auto-reload"]
+build = ["nsh", "package", "--target", "web", "--out", "dist"]
+env = { LIST_URL = "http://127.0.0.1:8080" }

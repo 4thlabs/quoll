@@ -1,0 +1,419 @@
+use std::pin::pin;
+
+use futures_util::StreamExt;
+use list_api::{Answers, ApiClient, Change, Item, Items, NewItem};
+use nsh_base::{MarkdownOptions, button, input, text_view, theme};
+use nsh_core::prelude::*;
+use quoll::client::{self, Followed};
+
+/// The list, live, its field to add an item, and the answer about it.
+///
+/// What it makes is the region's that shows it: its tasks end with it, the stream they read with them.
+pub(crate) fn screen(api: ApiClient) -> impl IntoElement {
+    let items = signal(None::<Vec<Item>>);
+    let live = signal(false);
+    let problem = signal(None::<String>);
+
+    follow(api.clone(), items, live, problem);
+
+    view()
+        .flex_1()
+        .w_full()
+        .max_w(px(560.0))
+        .self_center()
+        .p_6()
+        .gap_6()
+        .child(header(live))
+        .child(when(
+            move || problem.with(Option::is_some),
+            move || {
+                text(move || problem.get().unwrap_or_default())
+                    .text_sm()
+                    .text_color(move || theme().destructive)
+            },
+        ))
+        .child(list(api.clone(), items, problem))
+        .child(add_field(api.clone(), items, problem))
+        .child(answer(api))
+}
+
+/// Follows the changes of the list into `items`, on one stream, which the screen holds as long as it shows.
+fn follow(
+    api: ApiClient,
+    items: Signal<Option<Vec<Item>>>,
+    live: Signal<bool>,
+    problem: Signal<Option<String>>,
+) {
+    spawn(async move {
+        let events = api.clone();
+        let mut changes = pin!(client::follow(async move || events.items().events().await));
+
+        while let Some(followed) = changes.next().await {
+            match followed {
+                // The server watches the list for this stream once its call has answered: the list read after it
+                // misses no change. So does a reader who fell behind, whose stream the server ended, as it comes
+                // back.
+                Followed::Connected => {
+                    live.set(true);
+                    reload(&api, items, problem).await;
+                }
+                Followed::Item(change) => items.update(|items| {
+                    if let Some(items) = items {
+                        apply(items, change);
+                    }
+                }),
+                // A change that does not read, from a newer server: the list says what it did.
+                Followed::Skipped(_) => reload(&api, items, problem).await,
+                Followed::Reconnecting { .. } => live.set(false),
+                Followed::Stopped(error) => {
+                    live.set(false);
+                    problem.set(Some(said(&error)));
+                }
+            }
+        }
+    });
+}
+
+async fn reload(
+    api: &ApiClient,
+    items: Signal<Option<Vec<Item>>>,
+    problem: Signal<Option<String>>,
+) {
+    match api.items().list().await {
+        Ok(list) => items.set(Some(list)),
+        Err(error) => problem.set(Some(said(&error))),
+    }
+}
+
+/// A change, once: the list read when the stream connected may already hold it.
+fn apply(items: &mut Vec<Item>, change: Change) {
+    match change {
+        Change::Added(item) => {
+            if items.iter().all(|known| known.id != item.id) {
+                items.push(item);
+            }
+        }
+        Change::Ticked { id, done } => {
+            if let Some(item) = items.iter_mut().find(|item| item.id == id) {
+                item.done = done;
+            }
+        }
+    }
+}
+
+/// An error as the page shows it: the status and the detail of a problem, or what went wrong.
+fn said(error: &quoll::Error) -> String {
+    let detail = error.detail().and_then(|problem| problem.detail());
+
+    match (error.status(), detail) {
+        (Some(status), Some(detail)) => format!("{status}: {detail}"),
+        _ => error.to_string(),
+    }
+}
+
+fn header(live: Signal<bool>) -> impl IntoElement {
+    view()
+        .gap_1()
+        .child(
+            text("The list")
+                .text_2xl()
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(
+            text(move || {
+                if live.get() {
+                    "Shared and live: every page sees each change."
+                } else {
+                    "Connecting to its changes…"
+                }
+            })
+            .text_sm()
+            .text_color(move || theme().muted_foreground),
+        )
+}
+
+fn list(
+    api: ApiClient,
+    items: Signal<Option<Vec<Item>>>,
+    problem: Signal<Option<String>>,
+) -> impl IntoElement {
+    let rows = move || items.get().unwrap_or_default();
+
+    view()
+        .border_1()
+        .border_color(move || theme().border)
+        .rounded(move || theme().radius)
+        .bg(move || theme().card)
+        .text_color(move || theme().card_foreground)
+        .child(when(
+            move || items.with(|items| items.as_ref().is_some_and(Vec::is_empty)),
+            || {
+                text("Nothing on the list yet.")
+                    .px_4()
+                    .py_3()
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(each(
+            rows,
+            |item| item.id,
+            move |item, index| row(api.clone(), item, index, problem),
+        ))
+}
+
+/// An item, which a press ticks or unticks.
+fn row(
+    api: ApiClient,
+    item: ReadSignal<Item>,
+    index: ReadSignal<usize>,
+    problem: Signal<Option<String>>,
+) -> impl IntoElement {
+    let done = move || item.with(|item| item.done);
+    let tick = move || {
+        let api = api.clone();
+        let Item { id, done, .. } = item.get_untracked();
+
+        spawn(async move {
+            match api.items().tick(id, !done).await {
+                Ok(_) => problem.set(None),
+                Err(error) => problem.set(Some(said(&error))),
+            }
+        });
+    };
+
+    view()
+        .role(AccessibilityRole::Button)
+        // What a screen reader says, and what a test reads: the text, and whether it is done.
+        .label(move || {
+            item.with(|item| match item.done {
+                true => format!("{}, done", item.text),
+                false => item.text.clone(),
+            })
+        })
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_3()
+        // A line between two rows: the card draws the one above the first.
+        .style_with(move |style| match index.get() {
+            0 => style,
+            _ => style.border_t_1().border_t_color(theme().border),
+        })
+        .active(|style| style.bg(move || theme().accent))
+        .on_press(tick)
+        .child(
+            view()
+                .size(px(20.0))
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(move || {
+                    if done() {
+                        theme().primary
+                    } else {
+                        theme().input
+                    }
+                })
+                .bg(move || {
+                    if done() {
+                        theme().primary
+                    } else {
+                        theme().background
+                    }
+                })
+                .child(when(done, || {
+                    text("✓")
+                        .text_sm()
+                        .text_color(move || theme().primary_foreground)
+                })),
+        )
+        .child(
+            text(move || item.with(|item| item.text.clone()))
+                .flex_1()
+                .style_with(move |style| if done() { style.line_through() } else { style })
+                .text_color(move || {
+                    if done() {
+                        theme().muted_foreground
+                    } else {
+                        theme().card_foreground
+                    }
+                }),
+        )
+}
+
+/// The field and its button. A blank text is sent as it is: the server refuses it, and the page shows why.
+fn add_field(
+    api: ApiClient,
+    items: Signal<Option<Vec<Item>>>,
+    problem: Signal<Option<String>>,
+) -> impl IntoElement {
+    let draft = signal(String::new());
+    let add = move || {
+        let api = api.clone();
+        let item = NewItem {
+            text: draft.get_untracked(),
+        };
+
+        spawn(async move {
+            match api.items().add(item).await {
+                Ok(added) => {
+                    draft.set(String::new());
+                    problem.set(None);
+                    items.update(|items| {
+                        if let Some(items) = items {
+                            apply(items, Change::Added(added));
+                        }
+                    });
+                }
+                Err(error) => problem.set(Some(said(&error))),
+            }
+        });
+    };
+
+    view()
+        .flex_row()
+        .gap_2()
+        .child(
+            input()
+                .value(move || draft.get())
+                .on_change(move |text: &str| draft.set(text.to_owned()))
+                .on_submit({
+                    let add = add.clone();
+                    move |_: &str| add()
+                })
+                .placeholder("Something to do")
+                .label("New item")
+                .flex_1()
+                .h(px(40.0))
+                .px_3()
+                .text_color(move || theme().foreground)
+                .bg(move || theme().background)
+                .border_1()
+                .border_color(move || theme().input)
+                .rounded(move || theme().radius),
+        )
+        .child(primary("Add", add))
+}
+
+/// The answer about the list, asked for by its button and shown as it comes.
+fn answer(api: ApiClient) -> impl IntoElement {
+    let answer = signal(String::new());
+    let streaming = signal(false);
+    // One answer at a time, the last asked for: over HTTP/1.1, a browser opens six connections to an origin, and each
+    // stream holds one. The page holds two at most, the list's and this one.
+    let asking = stored(None::<Spawned<()>>);
+
+    let ask = move || {
+        let api = api.clone();
+
+        answer.set(String::new());
+        streaming.set(true);
+
+        // The answer is read once, never followed: a call again would start it again.
+        let task = spawn(async move {
+            match api.answers().answer().await {
+                Ok(mut pieces) => {
+                    while let Some(piece) = pieces.next().await {
+                        match piece {
+                            Ok(piece) => answer.update(|text| text.push_str(&piece)),
+                            Err(error) => {
+                                answer.update(|text| {
+                                    text.push_str(&format!("\n\n*{}*", said(&error)))
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(error) => answer.set(format!("*{}*", said(&error))),
+            }
+
+            streaming.set(false);
+        });
+
+        if let Some(before) = asking.replace(Some(task)) {
+            before.cancel();
+        }
+    };
+
+    view()
+        .gap_3()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(text("Summary").font_weight(FontWeight::SEMIBOLD))
+                .child(secondary("Sum up", ask)),
+        )
+        .child(when(
+            move || answer.with(|text| !text.is_empty()),
+            move || {
+                text_view()
+                    .markdown(move || Some(SharedString::from(answer.get())))
+                    .options(move || MarkdownOptions {
+                        streaming: streaming.get(),
+                        ..MarkdownOptions::default()
+                    })
+                    .p_4()
+                    .rounded(move || theme().radius)
+                    .bg(move || theme().muted)
+                    .text_color(move || theme().foreground)
+            },
+        ))
+}
+
+fn primary(label: &'static str, press: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .px_4()
+        .h(px(40.0))
+        .justify_center()
+        .rounded(move || theme().radius)
+        .bg(move || theme().primary)
+        .active(|style| style.opacity(0.85))
+        .on_press(move |_: &()| press())
+        .child(text(label).text_color(move || theme().primary_foreground))
+}
+
+fn secondary(label: &'static str, press: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .px_3()
+        .h(px(32.0))
+        .justify_center()
+        .rounded(move || theme().radius)
+        .bg(move || theme().secondary)
+        .active(|style| style.opacity(0.85))
+        .on_press(move |_: &()| press())
+        .child(
+            text(label)
+                .text_sm()
+                .text_color(move || theme().secondary_foreground),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: u64, text: &str, done: bool) -> Item {
+        Item {
+            id,
+            text: text.into(),
+            done,
+        }
+    }
+
+    #[test]
+    fn a_change_applies_once() {
+        let mut items = vec![item(1, "Milk", false)];
+
+        apply(&mut items, Change::Added(item(1, "Milk", false)));
+        apply(&mut items, Change::Added(item(2, "Bread", false)));
+        apply(&mut items, Change::Ticked { id: 1, done: true });
+        apply(&mut items, Change::Ticked { id: 9, done: true });
+
+        assert_eq!(items, [item(1, "Milk", true), item(2, "Bread", false)]);
+    }
+}

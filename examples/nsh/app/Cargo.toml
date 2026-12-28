@@ -1,0 +1,29 @@
+[package]
+name = "list-app"
+description = "The app of the nsh example, native and web from one source, on the contract's own client"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false }
+list-api = { path = "../api", features = ["client"] }
+nsh-base = "0.11.1"
+nsh-core = "0.11.1"
+quoll = { workspace = true, features = ["client"] }
+url = "2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The glue's version: nsh runs the `wasm-bindgen` CLI of this one on the web runtime.
+wasm-bindgen = "=0.2.130"
+
+[dev-dependencies]
+list-server = { path = "../server" }
+nsh-engine = "0.11.1"
+nsh-testing = "0.11.1"
+quoll = { workspace = true, features = ["server"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

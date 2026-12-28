@@ -1,0 +1,152 @@
+//! The app on nsh's headless engine, as a page of the server's, which serves on a free port with no pause between
+//! the pieces of an answer: the page's origin is the server's, as in a release.
+
+use std::time::Duration;
+
+use list_api::{Api, ApiClient, Items, NewItem};
+use nsh_engine::{EngineConfig, Root};
+use nsh_testing::Headless;
+use tokio::runtime::Runtime;
+
+/// The server, on a runtime of its own that lives as long as the test, and a client of the test's.
+struct Served {
+    runtime: Runtime,
+    url: String,
+    api: ApiClient,
+}
+
+impl Served {
+    fn start() -> Self {
+        // The app is built with no address: it calls its page's origin, the server's.
+        assert_eq!(
+            option_env!("LIST_URL"),
+            None,
+            "the tests build the app without LIST_URL"
+        );
+
+        let runtime = Runtime::new().expect("a tokio runtime starts");
+        let url = runtime.block_on(quoll::test::spawn(list_server::router(Duration::ZERO)));
+        let api = Api::client(&url).expect("the server's URL is one");
+
+        Self { runtime, url, api }
+    }
+
+    fn add(&self, text: &str) -> list_api::Item {
+        let item = NewItem { text: text.into() };
+
+        self.runtime
+            .block_on(async { self.api.items().add(item).await })
+            .expect("the server adds an item")
+    }
+
+    fn tick(&self, id: u64) {
+        self.runtime
+            .block_on(async { self.api.items().tick(id, true).await })
+            .expect("the server ticks an item");
+    }
+
+    fn open(&self) -> Headless {
+        let config = EngineConfig::new(Root::of::<list_app::App>());
+        let mut app =
+            Headless::start_at_page(config, &format!("{}/", self.url)).expect("the app starts");
+
+        // The list is read, and its changes followed.
+        app.wait_for("text:Shared and live: every page sees each change.")
+            .expect("the app follows the list");
+        app
+    }
+}
+
+#[test]
+fn the_list_shows_what_is_on_it() -> Result<(), String> {
+    let served = Served::start();
+
+    served.add("Milk");
+
+    let mut app = served.open();
+
+    app.wait_for("label:Milk")
+}
+
+#[test]
+fn an_empty_list_says_so() -> Result<(), String> {
+    let served = Served::start();
+    let mut app = served.open();
+
+    app.wait_for("text:Nothing on the list yet.")
+}
+
+#[test]
+fn a_blank_item_shows_the_problem() -> Result<(), String> {
+    let served = Served::start();
+    let mut app = served.open();
+
+    app.press("Add")?;
+    app.wait_for("text:400 Bad Request: the text of an item is blank")
+}
+
+#[test]
+fn an_item_added_by_the_app_is_on_the_server() -> Result<(), String> {
+    let served = Served::start();
+    let mut app = served.open();
+
+    app.type_text("label:New item", "Bread")?;
+    app.press("Add")?;
+    app.wait_for("label:Bread")?;
+
+    let items = served
+        .runtime
+        .block_on(async { served.api.items().list().await })
+        .map_err(|error| error.to_string())?;
+
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text, "Bread");
+    Ok(())
+}
+
+#[test]
+fn a_press_ticks_an_item() -> Result<(), String> {
+    let served = Served::start();
+
+    served.add("Milk");
+
+    let mut app = served.open();
+
+    app.wait_for("label:Milk")?;
+    app.press("label:Milk")?;
+    app.wait_for("label:Milk, done")
+}
+
+#[test]
+fn the_changes_of_another_page_show_live() -> Result<(), String> {
+    let served = Served::start();
+    let mut app = served.open();
+
+    let eggs = served.add("Eggs");
+
+    app.wait_for("label:Eggs")?;
+    served.tick(eggs.id);
+    app.wait_for("label:Eggs, done")
+}
+
+#[test]
+fn the_answer_shows_whole() -> Result<(), String> {
+    let served = Served::start();
+    let milk = served.add("Milk");
+
+    served.add("Bread");
+    served.tick(milk.id);
+
+    let mut app = served.open();
+
+    app.press("Sum up")?;
+    app.wait_for("text:1 of 2 done.")?;
+
+    let texts = app.screen().texts().join("\n");
+
+    for part in ["The list", "Milk", "Bread"] {
+        assert!(texts.contains(part), "{part} in {texts}");
+    }
+
+    Ok(())
+}

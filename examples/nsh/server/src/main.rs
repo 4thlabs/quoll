@@ -20,8 +20,8 @@ async fn main() -> anyhow::Result<()> {
         server = server.with(server::cors(origins.split(',').map(str::trim))?);
     }
 
-    // A release sets LIST_PAGE=app/dist, the page `cargo quoll build` makes, to serve it beside the api on one
-    // origin, with no CORS.
+    // A release sets LIST_PAGE=app/dist/List, the page `cargo quoll build` makes, in a folder named after the app,
+    // to serve it beside the api on one origin, with no CORS.
     if let Some(page) = std::env::var_os("LIST_PAGE") {
         println!("the page of {} at http://127.0.0.1:8080/", page.display());
         server = server.page(page);
