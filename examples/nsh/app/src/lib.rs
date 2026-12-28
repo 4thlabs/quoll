@@ -4,6 +4,9 @@
 
 mod address;
 mod app;
+// Until the nsh version whose web runtime gives getrandom its bytes.
+#[cfg(target_arch = "wasm32")]
+mod random;
 mod screen;
 
 pub use app::App;

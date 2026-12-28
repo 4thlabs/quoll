@@ -17,6 +17,8 @@ url = "2"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The glue's version: nsh runs the `wasm-bindgen` CLI of this one on the web runtime.
 wasm-bindgen = "=0.2.130"
+# The error of the hook `random.rs` defines, until the nsh version that defines it.
+getrandom = "0.4"
 
 [dev-dependencies]
 list-server = { path = "../server" }
