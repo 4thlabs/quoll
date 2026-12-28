@@ -1,4 +1,5 @@
 use std::pin::pin;
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use list_api::{Answers, ApiClient, Change, Item, Items, NewItem};
@@ -6,15 +7,31 @@ use nsh_base::{MarkdownOptions, button, input, text_view, theme};
 use nsh_core::prelude::*;
 use quoll::client::{self, Followed};
 
+/// The wait before the list is read again, when it could not be.
+const READ_AGAIN: Duration = Duration::from_secs(1);
+
+/// Where the stream of the list's changes is, which the header says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Feed {
+    /// The stream is not answered yet, or the list not read yet.
+    Connecting,
+    /// The list is read, and its changes come.
+    Live,
+    /// The stream or the list failed, for this reason: the page tries again.
+    Lost(String),
+}
+
 /// The list, live, its field to add an item, and the answer about it.
 ///
-/// What it makes is the region's that shows it: its tasks end with it, the stream they read with them.
+/// The header says where the stream of the list's changes is. The line below it says why the last add or tick failed,
+/// until one succeeds. What the screen makes is the region's that shows it: its tasks end with it, the streams they
+/// read with them.
 pub(crate) fn screen(api: ApiClient) -> impl IntoElement {
     let items = signal(None::<Vec<Item>>);
-    let live = signal(false);
-    let problem = signal(None::<String>);
+    let feed = signal(Feed::Connecting);
+    let failed = signal(None::<String>);
 
-    follow(api.clone(), items, live, problem);
+    follow(api.clone(), items, feed);
 
     view()
         .flex_1()
@@ -23,27 +40,22 @@ pub(crate) fn screen(api: ApiClient) -> impl IntoElement {
         .self_center()
         .p_6()
         .gap_6()
-        .child(header(live))
+        .child(header(feed))
         .child(when(
-            move || problem.with(Option::is_some),
+            move || failed.with(Option::is_some),
             move || {
-                text(move || problem.get().unwrap_or_default())
+                text(move || failed.get().unwrap_or_default())
                     .text_sm()
                     .text_color(move || theme().destructive)
             },
         ))
-        .child(list(api.clone(), items, problem))
-        .child(add_field(api.clone(), items, problem))
+        .child(list(api.clone(), items, failed))
+        .child(add_field(api.clone(), items, failed))
         .child(answer(api))
 }
 
 /// Follows the changes of the list into `items`, on one stream, which the screen holds as long as it shows.
-fn follow(
-    api: ApiClient,
-    items: Signal<Option<Vec<Item>>>,
-    live: Signal<bool>,
-    problem: Signal<Option<String>>,
-) {
+fn follow(api: ApiClient, items: Signal<Option<Vec<Item>>>, feed: Signal<Feed>) {
     spawn(async move {
         let events = api.clone();
         let mut changes = pin!(client::follow(async move || events.items().events().await));
@@ -53,35 +65,38 @@ fn follow(
                 // The server watches the list for this stream once its call has answered: the list read after it
                 // misses no change. So does a reader who fell behind, whose stream the server ended, as it comes
                 // back.
-                Followed::Connected => {
-                    live.set(true);
-                    reload(&api, items, problem).await;
-                }
+                Followed::Connected => read_list(&api, items, feed).await,
                 Followed::Item(change) => items.update(|items| {
                     if let Some(items) = items {
                         apply(items, change);
                     }
                 }),
                 // A change that does not read, from a newer server: the list says what it did.
-                Followed::Skipped(_) => reload(&api, items, problem).await,
-                Followed::Reconnecting { .. } => live.set(false),
-                Followed::Stopped(error) => {
-                    live.set(false);
-                    problem.set(Some(said(&error)));
-                }
+                Followed::Skipped(_) => read_list(&api, items, feed).await,
+                Followed::Reconnecting { error, .. } => feed.set(match error {
+                    Some(error) => Feed::Lost(said(&error)),
+                    None => Feed::Connecting,
+                }),
+                Followed::Stopped(error) => feed.set(Feed::Lost(said(&error))),
             }
         }
     });
 }
 
-async fn reload(
-    api: &ApiClient,
-    items: Signal<Option<Vec<Item>>>,
-    problem: Signal<Option<String>>,
-) {
-    match api.items().list().await {
-        Ok(list) => items.set(Some(list)),
-        Err(error) => problem.set(Some(said(&error))),
+/// Reads the list until it is read: the page is live only then. The stream waits meanwhile, and keeps its changes.
+async fn read_list(api: &ApiClient, items: Signal<Option<Vec<Item>>>, feed: Signal<Feed>) {
+    loop {
+        match api.items().list().await {
+            Ok(list) => {
+                items.set(Some(list));
+                feed.set(Feed::Live);
+                return;
+            }
+            Err(error) => {
+                feed.set(Feed::Lost(said(&error)));
+                timer(READ_AGAIN).await;
+            }
+        }
     }
 }
 
@@ -111,7 +126,9 @@ fn said(error: &quoll::Error) -> String {
     }
 }
 
-fn header(live: Signal<bool>) -> impl IntoElement {
+fn header(feed: Signal<Feed>) -> impl IntoElement {
+    let lost = move || feed.with(|feed| matches!(feed, Feed::Lost(_)));
+
     view()
         .gap_1()
         .child(
@@ -120,22 +137,23 @@ fn header(live: Signal<bool>) -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD),
         )
         .child(
-            text(move || {
-                if live.get() {
-                    "Shared and live: every page sees each change."
-                } else {
-                    "Connecting to its changes…"
-                }
+            text(move || match feed.get() {
+                Feed::Connecting => "Connecting to its changes…".to_owned(),
+                Feed::Live => "Shared and live: every page sees each change.".to_owned(),
+                Feed::Lost(why) => format!("Not live, trying again: {why}"),
             })
             .text_sm()
-            .text_color(move || theme().muted_foreground),
+            .text_color(move || match lost() {
+                true => theme().destructive,
+                false => theme().muted_foreground,
+            }),
         )
 }
 
 fn list(
     api: ApiClient,
     items: Signal<Option<Vec<Item>>>,
-    problem: Signal<Option<String>>,
+    failed: Signal<Option<String>>,
 ) -> impl IntoElement {
     let rows = move || items.get().unwrap_or_default();
 
@@ -157,7 +175,7 @@ fn list(
         .child(each(
             rows,
             |item| item.id,
-            move |item, index| row(api.clone(), item, index, problem),
+            move |item, index| row(api.clone(), item, index, failed),
         ))
 }
 
@@ -166,7 +184,7 @@ fn row(
     api: ApiClient,
     item: ReadSignal<Item>,
     index: ReadSignal<usize>,
-    problem: Signal<Option<String>>,
+    failed: Signal<Option<String>>,
 ) -> impl IntoElement {
     let done = move || item.with(|item| item.done);
     let tick = move || {
@@ -175,8 +193,8 @@ fn row(
 
         spawn(async move {
             match api.items().tick(id, !done).await {
-                Ok(_) => problem.set(None),
-                Err(error) => problem.set(Some(said(&error))),
+                Ok(_) => failed.set(None),
+                Err(error) => failed.set(Some(said(&error))),
             }
         });
     };
@@ -247,7 +265,7 @@ fn row(
 fn add_field(
     api: ApiClient,
     items: Signal<Option<Vec<Item>>>,
-    problem: Signal<Option<String>>,
+    failed: Signal<Option<String>>,
 ) -> impl IntoElement {
     let draft = signal(String::new());
     let add = move || {
@@ -260,14 +278,14 @@ fn add_field(
             match api.items().add(item).await {
                 Ok(added) => {
                     draft.set(String::new());
-                    problem.set(None);
+                    failed.set(None);
                     items.update(|items| {
                         if let Some(items) = items {
                             apply(items, Change::Added(added));
                         }
                     });
                 }
-                Err(error) => problem.set(Some(said(&error))),
+                Err(error) => failed.set(Some(said(&error))),
             }
         });
     };
@@ -345,13 +363,28 @@ fn answer(api: ApiClient) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(text("Summary").font_weight(FontWeight::SEMIBOLD))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(text("Summary").font_weight(FontWeight::SEMIBOLD))
+                        .child(when(
+                            move || streaming.get(),
+                            move || {
+                                text("Writing…")
+                                    .text_sm()
+                                    .text_color(move || theme().muted_foreground)
+                            },
+                        )),
+                )
                 .child(secondary("Sum up", ask)),
         )
         .child(when(
             move || answer.with(|text| !text.is_empty()),
             move || {
                 text_view()
+                    .test_id("answer")
                     .markdown(move || Some(SharedString::from(answer.get())))
                     .options(move || MarkdownOptions {
                         streaming: streaming.get(),

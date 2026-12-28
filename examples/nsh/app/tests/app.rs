@@ -8,6 +8,9 @@ use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
 use tokio::runtime::Runtime;
 
+/// What the answer about Milk, done, and Bread shows: its Markdown's texts end to end, a bullet before each item.
+const ANSWER: &str = "The list•Milk, done•Bread, to do1 of 2 done.";
+
 /// The server, on a runtime of its own that lives as long as the test, and a client of the test's.
 struct Served {
     runtime: Runtime,
@@ -82,7 +85,18 @@ fn a_blank_item_shows_the_problem() -> Result<(), String> {
     let mut app = served.open();
 
     app.press("Add")?;
-    app.wait_for("text:400 Bad Request: the text of an item is blank")
+    app.wait_for("text:400 Bad Request: the text of an item is blank")?;
+    // The add failed, not the stream: the header still says the list is live.
+    app.wait_for("text:Shared and live: every page sees each change.")?;
+
+    // The next add that succeeds takes the problem away.
+    app.type_text("label:New item", "Bread")?;
+    app.press("Add")?;
+    app.wait_for("label:Bread")?;
+    app.wait_for_gone(
+        "text:400 Bad Request: the text of an item is blank",
+        Duration::from_secs(5),
+    )
 }
 
 #[test]
@@ -138,15 +152,15 @@ fn the_answer_shows_whole() -> Result<(), String> {
     served.tick(milk.id);
 
     let mut app = served.open();
+    let answer = |screen: &nsh_testing::Screen| screen.match_texts("id:answer").unwrap_or_default();
 
     app.press("Sum up")?;
-    app.wait_for("text:1 of 2 done.")?;
+    app.wait_until("the whole answer", Duration::from_secs(5), |screen| {
+        answer(screen) == [ANSWER]
+    })?;
+    // The answer's stream has ended: no piece came after the last one.
+    app.wait_for_gone("text:Writing…", Duration::from_secs(5))?;
 
-    let texts = app.screen().texts().join("\n");
-
-    for part in ["The list", "Milk", "Bread"] {
-        assert!(texts.contains(part), "{part} in {texts}");
-    }
-
+    assert_eq!(answer(app.screen()), [ANSWER]);
     Ok(())
 }
