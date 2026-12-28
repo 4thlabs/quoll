@@ -16,8 +16,15 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 tracing-subscriber = "0.3"
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 list-api = { path = "../api", features = ["client"] }
 reqwest = { version = "0.13", default-features = false }
+# The browser test: Chrome's DevTools protocol over a WebSocket, and the browser's profile, made for the test and
+# removed after it.
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["process", "fs"] }
+tokio-tungstenite = "0.28"
 
 [lints]
 workspace = true

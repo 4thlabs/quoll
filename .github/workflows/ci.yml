@@ -250,10 +250,64 @@ jobs:
       - run: npm test
         working-directory: examples/notes/web
 
+  # The nsh example's page: nsh's CLI, of the release that `NSH_VERSION` names, builds it for the web with
+  # `cargo quoll build`. The server then serves it beside the api on one origin, as in a release, and the browser test
+  # drives it in the runner's Chrome: the list, an item added while it shows, and the streamed answer.
+  nsh:
+    runs-on: ubuntu-latest
+    env:
+      NSH_VERSION: 0.11.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      # The root's workspace, where cargo-quoll is built, the example's, and the app's, where nsh builds the page.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            examples/nsh -> target
+            examples/nsh/app -> target
+      # The version the app pins with `=`: nsh runs the `wasm-bindgen` CLI of that version on the page's runtime.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+      # The page's runtime compiles zstd's C for wasm32 with the runner's LLVM, whose clang and llvm-ar are on the
+      # PATH under their versioned names alone: the newest is taken.
+      - run: |
+          llvm="$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -n 1)"
+          echo "CC_wasm32_unknown_unknown=$llvm/clang" >> "$GITHUB_ENV"
+          echo "AR_wasm32_unknown_unknown=$llvm/llvm-ar" >> "$GITHUB_ENV"
+      # nsh's CLI, from its release, checked against the release's checksum.
+      - run: |
+          mkdir -p "$RUNNER_TEMP/nsh"
+          cd "$RUNNER_TEMP/nsh"
+          release="https://github.com/longbridge/nsh/releases/download/v$NSH_VERSION"
+          curl -fsSLO "$release/nsh-linux-x86_64.tar.gz"
+          curl -fsSLO "$release/nsh-linux-x86_64.tar.gz.sha256"
+          sha256sum -c nsh-linux-x86_64.tar.gz.sha256
+          tar -xzf nsh-linux-x86_64.tar.gz
+          echo "$PWD/nsh/bin" >> "$GITHUB_PATH"
+      # Built in the root's target directory, which the cache keeps, rather than by `cargo install`.
+      - run: |
+          cargo build --package quoll-cli
+          echo "$PWD/target/debug" >> "$GITHUB_PATH"
+      # The app's code for the web, which the job `examples` does not build.
+      - run: cargo clippy --package list-app --target wasm32-unknown-unknown --locked -- -D warnings
+        working-directory: examples/nsh
+      - run: cargo quoll build
+        working-directory: examples/nsh
+      - run: cargo test --package list-server --test browser --locked -- --ignored
+        working-directory: examples/nsh
+        env:
+          CHROME: google-chrome
+
   # The one check branch protection requires: it fails when any job above failed or was skipped.
   ci:
     if: always()
-    needs: [fmt, mirrors, clippy, test, doc, msrv, cli, examples, wasm32, web]
+    needs: [fmt, mirrors, clippy, test, doc, msrv, cli, examples, wasm32, web, nsh]
     runs-on: ubuntu-latest
     steps:
       - run: |
