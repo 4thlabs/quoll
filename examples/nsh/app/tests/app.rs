@@ -1,12 +1,18 @@
 //! The app on nsh's headless engine, as a page of the server's, which serves on a free port with no pause between
 //! the pieces of an answer: the page's origin is the server's, as in a release.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::extract::Request;
+use axum::http::Method;
+use axum::middleware::{self, Next};
 use list_api::{Api, ApiClient, Items, NewItem};
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
 use tokio::runtime::Runtime;
+use tokio::sync::Semaphore;
 
 /// What the answer about Milk, done, and Bread shows: its Markdown's texts end to end, a bullet before each item.
 const ANSWER: &str = "The list•Milk, done•Bread, to do1 of 2 done.";
@@ -77,6 +83,52 @@ fn without_changes() -> axum::Router {
     axum::Router::new()
         .route("/api/items/events", refused)
         .fallback_service(list_server::router(Duration::ZERO))
+}
+
+/// The api, whose server holds each add and tick until the test lets it through, and counts them.
+#[derive(Clone)]
+struct Gate {
+    open: Arc<Semaphore>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl Gate {
+    /// A gate that lets nothing through yet.
+    fn closed() -> Self {
+        Self {
+            open: Arc::new(Semaphore::new(0)),
+            writes: Arc::default(),
+        }
+    }
+
+    fn router(&self) -> axum::Router {
+        let gate = self.clone();
+
+        list_server::router(Duration::ZERO).layer(middleware::from_fn(
+            move |request: Request, next: Next| {
+                let gate = gate.clone();
+
+                async move {
+                    if request.method() != Method::GET {
+                        gate.writes.fetch_add(1, Ordering::SeqCst);
+                        gate.open.acquire().await.expect("the gate stays").forget();
+                    }
+
+                    next.run(request).await
+                }
+            },
+        ))
+    }
+
+    /// Lets `count` adds or ticks through, the ones held first.
+    fn let_through(&self, count: usize) {
+        self.open.add_permits(count);
+    }
+
+    /// How many adds and ticks reached the server.
+    fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
 }
 
 #[test]
@@ -192,4 +244,48 @@ fn a_stream_that_stops_says_so() -> Result<(), String> {
     app.wait_for(
         "text:Not live any more: 404 Not Found: no changes here. Reload to follow the list again.",
     )
+}
+
+#[test]
+fn an_add_on_its_way_takes_no_other() -> Result<(), String> {
+    let gate = Gate::closed();
+    let served = Served::start_with(gate.router());
+    let mut app = served.open();
+
+    app.type_text("label:New item", "Milk")?;
+    app.press("Add")?;
+    app.press("Add")?;
+    app.submit("label:New item")?;
+    // Typed while the add is on its way: the answer leaves it.
+    app.type_text("label:New item", " and eggs")?;
+    gate.let_through(1);
+    app.wait_for("label:Milk")?;
+    app.wait_for("text:Milk and eggs")?;
+
+    assert_eq!(gate.writes(), 1, "one add reached the server");
+    Ok(())
+}
+
+#[test]
+fn a_tick_on_its_way_takes_no_other() -> Result<(), String> {
+    let gate = Gate::closed();
+    let served = Served::start_with(gate.router());
+
+    gate.let_through(1);
+    served.add("Milk");
+
+    let mut app = served.open();
+
+    app.wait_for("label:Milk")?;
+    app.press("label:Milk")?;
+    app.press("label:Milk")?;
+    gate.let_through(1);
+    app.wait_for("label:Milk, done")?;
+
+    assert_eq!(
+        gate.writes(),
+        2,
+        "the add, then one tick, reached the server"
+    );
+    Ok(())
 }

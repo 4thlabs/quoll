@@ -10,6 +10,9 @@ use quoll::client::{self, Followed};
 /// The wait before the list is read again, when it could not be.
 const READ_AGAIN: Duration = Duration::from_secs(1);
 
+/// The opacity of a row whose tick is on its way: nsh's theme has colours, and no opacity for it.
+const PENDING: f32 = 0.6;
+
 /// Where the stream of the list's changes is, which the header says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Feed {
@@ -53,7 +56,7 @@ pub(crate) fn screen(api: ApiClient) -> impl IntoElement {
                     .text_color(move || theme().destructive)
             },
         ))
-        .child(list(api.clone(), items, failed))
+        .child(list(api.clone(), items, feed, failed))
         .child(add_field(api.clone(), items, failed))
         .child(answer(api))
 }
@@ -161,6 +164,7 @@ fn header(feed: Signal<Feed>) -> impl IntoElement {
 fn list(
     api: ApiClient,
     items: Signal<Option<Vec<Item>>>,
+    feed: Signal<Feed>,
     failed: Signal<Option<String>>,
 ) -> impl IntoElement {
     let rows = move || items.get().unwrap_or_default();
@@ -183,41 +187,55 @@ fn list(
         .child(each(
             rows,
             |item| item.id,
-            move |item, index| row(api.clone(), item, index, items, failed),
+            move |item, index| row(api.clone(), item, index, items, feed, failed),
         ))
 }
 
-/// An item, which a press ticks or unticks.
+/// An item, which a press ticks or unticks. A press while its tick is on its way does nothing.
 fn row(
     api: ApiClient,
     item: ReadSignal<Item>,
     index: ReadSignal<usize>,
     items: Signal<Option<Vec<Item>>>,
+    feed: Signal<Feed>,
     failed: Signal<Option<String>>,
 ) -> impl IntoElement {
     let done = move || item.with(|item| item.done);
+    let pending = signal(false);
     let tick = move || {
+        if pending.get_untracked() {
+            return;
+        }
+
         let api = api.clone();
         let Item { id, done, .. } = item.get_untracked();
 
+        pending.set(true);
         spawn(async move {
             match api.items().tick(id, !done).await {
                 Ok(ticked) => {
                     failed.set(None);
-                    // At once, as the stream's change may come later: applied twice, it changes nothing.
-                    items.update(|items| {
-                        if let Some(items) = items {
-                            let change = Change::Ticked {
-                                id: ticked.id,
-                                done: ticked.done,
-                            };
 
-                            apply(items, change);
-                        }
-                    });
+                    // A live stream brings the tick in the server's order, after any change made before it. The
+                    // answer may come after a newer change of another page, which it would undo here. Without the
+                    // stream, the answer is all the page sees until the list is read again.
+                    if feed.get_untracked() != Feed::Live {
+                        items.update(|items| {
+                            if let Some(items) = items {
+                                let change = Change::Ticked {
+                                    id: ticked.id,
+                                    done: ticked.done,
+                                };
+
+                                apply(items, change);
+                            }
+                        });
+                    }
                 }
                 Err(error) => failed.set(Some(said(&error))),
             }
+
+            pending.set(false);
         });
     };
 
@@ -241,6 +259,7 @@ fn row(
             _ => style.border_t_1().border_t_color(theme().border),
         })
         .active(|style| style.bg(move || theme().accent))
+        .opacity(move || if pending.get() { PENDING } else { 1.0 })
         .on_press(tick)
         .child(
             view()
@@ -283,24 +302,36 @@ fn row(
         )
 }
 
-/// The field and its button. A blank text is sent as it is: the server refuses it, and the page shows why.
+/// The field and its button. A blank text is sent as it is: the server refuses it, and the page shows why. Add and
+/// Enter do nothing while an add is on its way.
 fn add_field(
     api: ApiClient,
     items: Signal<Option<Vec<Item>>>,
     failed: Signal<Option<String>>,
 ) -> impl IntoElement {
     let draft = signal(String::new());
+    let sending = signal(false);
     let add = move || {
-        let api = api.clone();
-        let item = NewItem {
-            text: draft.get_untracked(),
-        };
+        if sending.get_untracked() {
+            return;
+        }
 
+        let api = api.clone();
+        let text = draft.get_untracked();
+        let item = NewItem { text: text.clone() };
+
+        sending.set(true);
         spawn(async move {
             match api.items().add(item).await {
                 Ok(added) => {
-                    draft.set(String::new());
+                    // What was typed meanwhile stays.
+                    if draft.get_untracked() == text {
+                        draft.set(String::new());
+                    }
+
                     failed.set(None);
+                    // At once, whatever the stream: an item added is never undone, and applied twice it is there
+                    // once.
                     items.update(|items| {
                         if let Some(items) = items {
                             apply(items, Change::Added(added));
@@ -309,6 +340,8 @@ fn add_field(
                 }
                 Err(error) => failed.set(Some(said(&error))),
             }
+
+            sending.set(false);
         });
     };
 
