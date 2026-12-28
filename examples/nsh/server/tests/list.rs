@@ -54,10 +54,10 @@ async fn a_blank_item_is_refused() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn a_missing_item_is_not_ticked() -> anyhow::Result<()> {
+async fn a_missing_item_is_not_toggled() -> anyhow::Result<()> {
     let api = served().await?;
 
-    let error = api.items().tick(7, true).await.unwrap_err();
+    let error = api.items().toggle(7).await.unwrap_err();
 
     assert_eq!(error.status(), Some(StatusCode::NOT_FOUND));
     assert_eq!(
@@ -74,7 +74,7 @@ async fn the_changes_reach_the_watchers() -> anyhow::Result<()> {
     let mut events = api.items().events().await?;
 
     let added = api.items().add(new_item("Milk")).await?;
-    let ticked = api.items().tick(added.id, true).await?;
+    let ticked = api.items().toggle(added.id).await?;
 
     assert!(ticked.done);
     assert_eq!(api.items().list().await?, [ticked]);
@@ -93,12 +93,41 @@ async fn the_changes_reach_the_watchers() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn two_toggles_turn_an_item_back() -> anyhow::Result<()> {
+    let api = served().await?;
+    let mut events = api.items().events().await?;
+    let added = api.items().add(new_item("Milk")).await?;
+
+    assert!(api.items().toggle(added.id).await?.done);
+    assert!(!api.items().toggle(added.id).await?.done);
+    assert_eq!(api.items().list().await?, std::slice::from_ref(&added));
+
+    let changes: Vec<Change> = events.by_ref().take(3).map(Result::unwrap).collect().await;
+
+    assert_eq!(
+        changes,
+        [
+            Change::Added(added.clone()),
+            Change::Ticked {
+                id: added.id,
+                done: true,
+            },
+            Change::Ticked {
+                id: added.id,
+                done: false,
+            },
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_answer_comes_in_pieces_and_ends() -> anyhow::Result<()> {
     let api = served().await?;
     let milk = api.items().add(new_item("Milk")).await?;
 
     api.items().add(new_item("Bread")).await?;
-    api.items().tick(milk.id, true).await?;
+    api.items().toggle(milk.id).await?;
 
     let mut answer = api.answers().answer().await?;
     let mut pieces = Vec::new();

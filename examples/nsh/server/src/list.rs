@@ -51,16 +51,20 @@ impl List {
         item
     }
 
-    /// The item ticked, or `None` when no item has this id.
-    pub(crate) fn tick(&self, id: u64, done: bool) -> Option<Item> {
+    /// The item turned done or not done, or `None` when no item has this id. It is read and turned under the lock, so
+    /// that two toggles at once are two turns.
+    pub(crate) fn toggle(&self, id: u64) -> Option<Item> {
         let mut inner = self.lock();
         let item = inner.items.iter_mut().find(|item| item.id == id)?;
 
-        item.done = done;
+        item.done = !item.done;
 
         let item = item.clone();
 
-        let _no_watcher = self.changes.send(Change::Ticked { id, done });
+        let _no_watcher = self.changes.send(Change::Ticked {
+            id,
+            done: item.done,
+        });
         Some(item)
     }
 

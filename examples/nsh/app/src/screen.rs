@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -10,13 +9,6 @@ use quoll::client::{self, Followed};
 
 /// The wait before the list is read again, when it could not be.
 const READ_AGAIN: Duration = Duration::from_secs(1);
-
-/// The opacity of a row whose tick is on its way: nsh's theme has colours, and no opacity for it.
-const PENDING: f32 = 0.6;
-
-/// How many times the page has heard of each item from the server, by its id: each read of the list, and each tick
-/// that the stream brings.
-type Heard = Signal<HashMap<u64, usize>>;
 
 /// Where the stream of the list's changes is, which the header says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,16 +27,15 @@ enum Feed {
 
 /// The list, live, its field to add an item, and the answer about it.
 ///
-/// The header says where the stream of the list's changes is. The line below it says why the last add or tick failed,
-/// until one succeeds. What the screen makes is the region's that shows it: its tasks end with it, the streams they
-/// read with them.
+/// The header says where the stream of the list's changes is. The line below it says why the last add or toggle
+/// failed, until one succeeds. What the screen makes is the region's that shows it: its tasks end with it, the streams
+/// they read with them.
 pub(crate) fn screen(api: ApiClient) -> impl IntoElement {
     let items = signal(None::<Vec<Item>>);
-    let heard = signal(HashMap::new());
     let feed = signal(Feed::Connecting);
     let failed = signal(None::<String>);
 
-    follow(api.clone(), items, heard, feed);
+    follow(api.clone(), items, feed);
 
     view()
         .flex_1()
@@ -62,13 +53,13 @@ pub(crate) fn screen(api: ApiClient) -> impl IntoElement {
                     .text_color(move || theme().destructive)
             },
         ))
-        .child(list(api.clone(), items, heard, feed, failed))
+        .child(list(api.clone(), items, feed, failed))
         .child(add_field(api.clone(), items, failed))
         .child(answer(api))
 }
 
 /// Follows the changes of the list into `items`, on one stream, which the screen holds as long as it shows.
-fn follow(api: ApiClient, items: Signal<Option<Vec<Item>>>, heard: Heard, feed: Signal<Feed>) {
+fn follow(api: ApiClient, items: Signal<Option<Vec<Item>>>, feed: Signal<Feed>) {
     spawn(async move {
         let events = api.clone();
         let mut changes = pin!(client::follow(async move || events.items().events().await));
@@ -78,20 +69,14 @@ fn follow(api: ApiClient, items: Signal<Option<Vec<Item>>>, heard: Heard, feed: 
                 // The server watches the list for this stream once its call has answered: the list read after it
                 // misses no change. So does a reader who fell behind, whose stream the server ended, as it comes
                 // back.
-                Followed::Connected => read_list(&api, items, heard, feed).await,
-                Followed::Item(change) => {
-                    if let Change::Ticked { id, .. } = change {
-                        hear(heard, [id]);
+                Followed::Connected => read_list(&api, items, feed).await,
+                Followed::Item(change) => items.update(|items| {
+                    if let Some(items) = items {
+                        apply(items, change);
                     }
-
-                    items.update(|items| {
-                        if let Some(items) = items {
-                            apply(items, change);
-                        }
-                    });
-                }
+                }),
                 // A change that does not read, from a newer server: the list says what it did.
-                Followed::Skipped(_) => read_list(&api, items, heard, feed).await,
+                Followed::Skipped(_) => read_list(&api, items, feed).await,
                 Followed::Reconnecting { error, .. } => feed.set(match error {
                     Some(error) => Feed::Lost(said(&error)),
                     None => Feed::Connecting,
@@ -104,16 +89,10 @@ fn follow(api: ApiClient, items: Signal<Option<Vec<Item>>>, heard: Heard, feed: 
 }
 
 /// Reads the list until it is read: the page is live only then. The stream waits meanwhile, and keeps its changes.
-async fn read_list(
-    api: &ApiClient,
-    items: Signal<Option<Vec<Item>>>,
-    heard: Heard,
-    feed: Signal<Feed>,
-) {
+async fn read_list(api: &ApiClient, items: Signal<Option<Vec<Item>>>, feed: Signal<Feed>) {
     loop {
         match api.items().list().await {
             Ok(list) => {
-                hear(heard, list.iter().map(|item| item.id));
                 items.set(Some(list));
                 feed.set(Feed::Live);
                 return;
@@ -124,15 +103,6 @@ async fn read_list(
             }
         }
     }
-}
-
-/// Counts that the page has heard of the items `ids` from the server once more.
-fn hear(heard: Heard, ids: impl IntoIterator<Item = u64>) {
-    heard.update(|heard| {
-        for id in ids {
-            *heard.entry(id).or_default() += 1;
-        }
-    });
 }
 
 /// A change, once: the list read when the stream connected may already hold it.
@@ -191,7 +161,6 @@ fn header(feed: Signal<Feed>) -> impl IntoElement {
 fn list(
     api: ApiClient,
     items: Signal<Option<Vec<Item>>>,
-    heard: Heard,
     feed: Signal<Feed>,
     failed: Signal<Option<String>>,
 ) -> impl IntoElement {
@@ -215,87 +184,48 @@ fn list(
         .child(each(
             rows,
             |item| item.id,
-            move |item, index| row(api.clone(), item, index, items, heard, feed, failed),
+            move |item, index| row(api.clone(), item, index, items, feed, failed),
         ))
 }
 
-/// A press of a row, until the page shows its tick.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Ticking {
-    /// How many times the page had heard of the item at the press.
-    heard: usize,
-    /// Whether the server has answered.
-    answered: bool,
-}
-
-/// An item, which a press ticks or unticks. A press while its tick is on its way does nothing.
+/// An item, which a press turns done or not done.
 fn row(
     api: ApiClient,
     item: ReadSignal<Item>,
     index: ReadSignal<usize>,
     items: Signal<Option<Vec<Item>>>,
-    heard: Heard,
     feed: Signal<Feed>,
     failed: Signal<Option<String>>,
 ) -> impl IntoElement {
     let done = move || item.with(|item| item.done);
     let id = item.with_untracked(|item| item.id);
-    let heard_of = move || heard.with(|heard| heard.get(&id).copied().unwrap_or_default());
-    let ticking = signal(None::<Ticking>);
-    // A live stream shows the tick, and the server's answer comes on another connection, in any order: a press before
-    // both have come would read the old state, and send it again. A stream that is no longer live brings nothing, and
-    // the list is read again when it is back.
-    let pending = move || {
-        ticking.get().is_some_and(|ticking| {
-            let live = feed.with(|feed| *feed == Feed::Live);
-
-            !ticking.answered || (live && heard_of() <= ticking.heard)
-        })
-    };
-    let tick = move || {
-        if untracked(pending) {
-            return;
-        }
-
+    // A toggle, not the value the row shows: the server turns the item under its lock, so two presses are two turns,
+    // in its order, whatever the row showed when each was pressed.
+    let toggle = move || {
         let api = api.clone();
-        let done = item.with_untracked(|item| item.done);
 
-        ticking.set(Some(Ticking {
-            heard: untracked(heard_of),
-            answered: false,
-        }));
         spawn(async move {
-            match api.items().tick(id, !done).await {
-                Ok(ticked) => {
+            match api.items().toggle(id).await {
+                Ok(toggled) => {
                     failed.set(None);
 
-                    // A live stream brings the tick in the server's order, after any change made before it. The
-                    // answer may come after a newer change of another page, which it would undo here. Without the
-                    // stream, the answer is all the page sees until the list is read again.
-                    if feed.get_untracked() == Feed::Live {
-                        ticking.update(|ticking| {
-                            if let Some(ticking) = ticking {
-                                ticking.answered = true;
-                            }
-                        });
-                    } else {
+                    // A live stream brings each turn in the server's order: the answer, on another connection, may
+                    // come after a newer one. Without the stream, the answer is all the page has, and the list read
+                    // when the stream is back puts the rest right.
+                    if feed.get_untracked() != Feed::Live {
                         items.update(|items| {
                             if let Some(items) = items {
                                 let change = Change::Ticked {
-                                    id: ticked.id,
-                                    done: ticked.done,
+                                    id,
+                                    done: toggled.done,
                                 };
 
                                 apply(items, change);
                             }
                         });
-                        ticking.set(None);
                     }
                 }
-                Err(error) => {
-                    failed.set(Some(said(&error)));
-                    ticking.set(None);
-                }
+                Err(error) => failed.set(Some(said(&error))),
             }
         });
     };
@@ -320,8 +250,7 @@ fn row(
             _ => style.border_t_1().border_t_color(theme().border),
         })
         .active(|style| style.bg(move || theme().accent))
-        .opacity(move || if pending() { PENDING } else { 1.0 })
-        .on_press(tick)
+        .on_press(toggle)
         .child(
             view()
                 .size(px(20.0))

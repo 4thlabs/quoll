@@ -21,13 +21,13 @@ wasm-bindgen = "=0.2.130"
 getrandom = "0.4"
 
 [dev-dependencies]
-# The servers of the tests: one whose stream of changes answers a 404, one that holds each add and tick.
+# The servers of the tests: one whose stream of changes answers a 404, one that holds each add and toggle.
 axum = { version = "0.8", default-features = false }
 list-server = { path = "../server" }
 nsh-engine = "0.11.1"
 nsh-testing = "0.11.1"
 quoll = { workspace = true, features = ["server"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true

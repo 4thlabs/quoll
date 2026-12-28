@@ -11,13 +11,14 @@ quoll::api! {
 
     pub group Items {
         /// The items, in the order they were added.
-        GET "/items"            => list() -> Vec<Item>;
+        GET "/items"              => list() -> Vec<Item>;
         /// Adds an item, not done, and gives it with its id.
-        POST "/items"           => add(item: NewItem) -> Created<Item>;
-        /// Marks an item done, or not done.
-        PUT "/items/{id}/done"  => tick(id: u64, done: bool) -> Item;
+        POST "/items"             => add(item: NewItem) -> Created<Item>;
+        /// Turns an item done when it is not, or not done when it is, and gives it. Two toggles are two turns, in the
+        /// order the server takes them: the item is back as it was.
+        POST "/items/{id}/toggle" => toggle(id: u64) -> Item;
         /// The changes of the list that come after the call.
-        GET "/items/events"     => events() -> Events<Change>;
+        GET "/items/events"       => events() -> Events<Change>;
     }
 
     pub group Answers {

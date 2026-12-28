@@ -62,7 +62,7 @@ The screen follows the list's changes with `client::follow`, which calls the str
 
 ```rust,ignore
 /// Follows the changes of the list into `items`, on one stream, which the screen holds as long as it shows.
-fn follow(api: ApiClient, items: Signal<Option<Vec<Item>>>, heard: Heard, feed: Signal<Feed>) {
+fn follow(api: ApiClient, items: Signal<Option<Vec<Item>>>, feed: Signal<Feed>) {
     spawn(async move {
         let events = api.clone();
         let mut changes = pin!(client::follow(async move || events.items().events().await));
@@ -72,20 +72,14 @@ fn follow(api: ApiClient, items: Signal<Option<Vec<Item>>>, heard: Heard, feed: 
                 // The server watches the list for this stream once its call has answered: the list read after it
                 // misses no change. So does a reader who fell behind, whose stream the server ended, as it comes
                 // back.
-                Followed::Connected => read_list(&api, items, heard, feed).await,
-                Followed::Item(change) => {
-                    if let Change::Ticked { id, .. } = change {
-                        hear(heard, [id]);
+                Followed::Connected => read_list(&api, items, feed).await,
+                Followed::Item(change) => items.update(|items| {
+                    if let Some(items) = items {
+                        apply(items, change);
                     }
-
-                    items.update(|items| {
-                        if let Some(items) = items {
-                            apply(items, change);
-                        }
-                    });
-                }
+                }),
                 // A change that does not read, from a newer server: the list says what it did.
-                Followed::Skipped(_) => read_list(&api, items, heard, feed).await,
+                Followed::Skipped(_) => read_list(&api, items, feed).await,
                 Followed::Reconnecting { error, .. } => feed.set(match error {
                     Some(error) => Feed::Lost(said(&error)),
                     None => Feed::Connecting,
@@ -108,16 +102,10 @@ read:
 
 ```rust,ignore
 /// Reads the list until it is read: the page is live only then. The stream waits meanwhile, and keeps its changes.
-async fn read_list(
-    api: &ApiClient,
-    items: Signal<Option<Vec<Item>>>,
-    heard: Heard,
-    feed: Signal<Feed>,
-) {
+async fn read_list(api: &ApiClient, items: Signal<Option<Vec<Item>>>, feed: Signal<Feed>) {
     loop {
         match api.items().list().await {
             Ok(list) => {
-                hear(heard, list.iter().map(|item| item.id));
                 items.set(Some(list));
                 feed.set(Feed::Live);
                 return;
@@ -131,10 +119,9 @@ async fn read_list(
 }
 ```
 
-`heard` counts how many times the page has heard of each item from the server: each read of the list, and each tick
-that the stream brings. A press of a row sends its tick, and the stream shows it. The server's answer comes on
-another connection, in any order. So while the stream is live, the row takes no other press until the answer has come
-and the page has heard of the item again. Otherwise a second press would read the old state and send it again.
+A press of a row sends `toggle(id)`, not the value that the row shows. The server turns the item under its lock, so
+two quick presses are two turns, in its order, and the row is back as it was. While the stream is live, the page
+leaves the answer aside, as the stream brings each turn in order.
 
 The task is the screen's. It ends when the screen goes, and the stream with it.
 

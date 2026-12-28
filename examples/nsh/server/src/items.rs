@@ -16,9 +16,9 @@ impl ItemsServer for App {
         Ok(Response::new(self.list.add(item.text)))
     }
 
-    async fn tick(&self, id: u64, done: bool) -> Result<Response<Item>> {
+    async fn toggle(&self, id: u64) -> Result<Response<Item>> {
         self.list
-            .tick(id, done)
+            .toggle(id)
             .map(Response::new)
             .ok_or_else(|| Error::not_found("no such item"))
     }
