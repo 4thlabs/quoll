@@ -23,6 +23,8 @@ The milestones of the spec are done:
 - `cargo quoll gen`, `build` and `dev`;
 - the notes page and the guides.
 
+The client also builds and runs in a browser, on `wasm32-unknown-unknown`, with the same API.
+
 quoll is used from git, at the tag of a version: `quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.18.0" }`.
 The versions are in [`CHANGELOG.md`](CHANGELOG.md), with the rule they follow.
 What comes next is in the milestone [Later](https://github.com/4thlabs/quoll/milestone/5), one issue per piece of work.
@@ -55,6 +57,17 @@ npm ci --prefix web                                                # the page's 
 cargo quoll build                                                  # the notes document, orval, then the page's build
 npm test --prefix web                                              # the page's tests, once orval has written its hooks
 cargo quoll dev                                                    # the notes server, orval and Vite, until Ctrl-C
+```
+
+The client on wasm32 has two checks of its own, which CI's job `wasm32` runs. `quoll/tests/wasm32/check.sh` builds a
+contract's client for the target. `quoll/tests/browser/run.sh` runs the client in a browser: it needs the
+`wasm-bindgen` CLI of the version that `page/Cargo.toml` pins with `=`, on the `PATH`, and `CHROME`, a Chrome or a
+headless Chromium:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked         # the version the page pins
+CHROME=google-chrome quoll/tests/browser/run.sh                   # or the path of chrome-headless-shell
 ```
 
 ## Layout
@@ -103,6 +116,16 @@ cargo quoll dev                                                    # the notes s
   the TypeScript.
 - `examples/docker/`: a contract of the Docker Engine API, which the example only calls, and a command line that uses
   it. Its test against a real daemon is skipped when no daemon answers, except in CI.
+- `quoll/tests/wasm32/`: a contract whose client is built for `wasm32-unknown-unknown`, with every helper, and its
+  futures checked `Send`. It is a workspace of its own, excluded from the root's, whose `Cargo.lock` is gitignored.
+  `check.sh` builds it, then builds it with the feature `tunnel`, a route `-> TcpTunnel`, which must fail once, with
+  quoll's message.
+- `quoll/tests/browser/`: the client in a real browser. It is a workspace of its own, excluded from the root's, with
+  its own `Cargo.lock`, committed. Its three crates are `contract`; `page`, a cdylib built for wasm32 whose checks
+  call two servers and post their outcomes; and `server`, whose test `tests/browser.rs` serves the page and the
+  contract, starts a second server of another origin, and opens the page in `CHROME`. `run.sh` lints it, builds the
+  page, runs `wasm-bindgen`, whose output `page/pkg/` is gitignored, then runs the test. A new check of the page is a
+  function of `page/src/lib.rs` and a name in the test's list.
 - `benches/cache/`: the benchmarks of `quoll-cache` against moka, quick_cache and mini-moka, through each one's public
   API, with divan. It is a workspace of its own, with its own `Cargo.lock`, excluded from the root's: no job of CI
   builds it. It is run by hand, and `docs/cache-benchmarks.md` holds the command, the machine and the numbers.
@@ -157,6 +180,9 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
   - The job `examples`, which runs the four in each example's directory. It uses the features that the example's
     crates choose, and `--locked`, so that it builds with the committed `Cargo.lock`. The Docker example's tests set
     `DOCKER_CLI_TEST_DAEMON=required`, so that its test fails when the runner's daemon does not answer.
+  - The job `wasm32`, which runs clippy and `cargo doc` of `quoll` with `client` for `wasm32-unknown-unknown`, then
+    `quoll/tests/wasm32/check.sh`, then installs the pinned `wasm-bindgen` CLI and runs `quoll/tests/browser/run.sh`
+    in the runner's Chrome.
   - The job `web`, which builds `cargo-quoll` at the root and runs `cargo quoll build` in `examples/notes`. That
     writes the notes document, runs orval and bundles the page. Then the job runs the page's `npm test`. A change of
     the contract that breaks the page breaks the pull request.
@@ -179,9 +205,9 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
 - The pull request of a release:
   - moves the entries of `[Unreleased]` under the new version and its date, and updates the links at the bottom;
   - sets `version` in the root's `Cargo.toml`, then runs `cargo update --workspace` at the root and
-    `cargo update -p quoll -p quoll-macros -p quoll-redact` in each example, with `-p quoll-cache` in the notes
-    example, whose `Cargo.lock` holds it through the feature `server`, and `cargo update -p quoll-cache` in
-    `benches/cache`;
+    `cargo update -p quoll -p quoll-macros -p quoll-redact` in each example and in `quoll/tests/browser`, with
+    `-p quoll-cache` in the notes example and in `quoll/tests/browser`, whose `Cargo.lock` holds it through the
+    feature `server`, and `cargo update -p quoll-cache` in `benches/cache`;
   - raises every tag written in the docs, the README and the examples' comments, those of `quoll-cache` included.
     This command finds them all:
 

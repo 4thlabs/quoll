@@ -4,13 +4,13 @@ error[E0277]: `NewNote` does not implement `serde::Deserialize`, which quoll rea
 14 |         POST "/notes" => create(note: NewNote);
    |                                       ^^^^^^^ no `serde::Deserialize`
    |
-help: the trait `for<'de> _serde::Deserialize<'de>` is not implemented for `NewNote`
+help: the trait `for<'de> serde::Deserialize<'de>` is not implemented for `NewNote`
   --> tests/compile_fail_server/body_not_deserialize.rs:6:1
    |
  6 | pub struct NewNote {
    | ^^^^^^^^^^^^^^^^^^
    = note: derive `serde::Deserialize` for `NewNote`, beside `serde::Serialize`: a type of a contract is read on one side and written on the other
-   = help: the following other types implement trait `_serde::Deserialize<'de>`:
+   = help: the following other types implement trait `serde::Deserialize<'de>`:
              &'a Path
              &'a [u8]
              &'a str

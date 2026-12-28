@@ -45,7 +45,8 @@ pub enum ErrorKind {
     Status(StatusCode),
     /// No connection could be opened, what reqwest reports as `is_connect`: refused, a name that does not resolve, a
     /// TLS handshake that failed, a proxy that refused, a connect timeout. Nothing was sent, so that any call may be
-    /// tried again.
+    /// tried again. A browser does not tell it apart: there, a call that opens no connection is
+    /// [`Closed`](Self::Closed).
     Connect,
     /// A deadline passed, what reqwest reports as `is_timeout`, or quoll's own on the head of a stream: the call's
     /// `timeout`, the one of [`client::timeout`], or reqwest's own. On a whole result it covers the body too. On a
@@ -69,6 +70,10 @@ pub enum ErrorKind {
     ///
     /// A route `-> TcpTunnel` whose 101 came, and whose connection could not be taken, gets it too: hyper gives no
     /// connection back from a response a middleware of the application's made itself, as a cache does.
+    ///
+    /// In a browser, it is also every call that got no answer: a server that cannot be reached, a refusal by CORS and
+    /// a request blocked as mixed content, which the browser does not tell apart. [`client::retry`] tries each again
+    /// on an idempotent method, so a refusal by CORS costs every attempt.
     ///
     #[cfg_attr(feature = "client", doc = "[`client::retry`]: crate::client::retry")]
     #[cfg_attr(not(feature = "client"), doc = "[`client::retry`]: crate#features")]

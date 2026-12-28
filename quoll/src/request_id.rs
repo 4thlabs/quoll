@@ -1,28 +1,15 @@
 //! The id of a request, in `X-Request-Id`: what the server's `request_id()` makes when the caller gives none to
 //! keep, and the client's `request_id()` sends.
 
-use std::hash::{BuildHasher, RandomState};
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use http::{HeaderName, HeaderValue};
 
 /// The header a request id travels in, both ways.
 pub(crate) const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
-/// A new id, written as a UUID v4, `8f14e45f-ceea-467a-9d1e-5b1c2b6b8e23`, which log tools read.
-///
-/// Its 122 random bits are a keyed hash of a counter: the keys of its two halves are drawn once per process by
-/// `RandomState`, two SipHash keys that std derives one from the other, not independent. So ids differ across
-/// processes and almost never repeat within one, and nothing can fail at a request, as a call to the system's
-/// randomness may.
+/// A new id, written as a UUID v4, `8f14e45f-ceea-467a-9d1e-5b1c2b6b8e23`, which log tools read, of 122 random
+/// bits: nothing can fail at a request, as a call to the system's randomness may.
 pub(crate) fn made() -> HeaderValue {
-    static KEYS: LazyLock<(RandomState, RandomState)> =
-        LazyLock::new(|| (RandomState::new(), RandomState::new()));
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let random = (u128::from(KEYS.0.hash_one(count)) << 64) | u128::from(KEYS.1.hash_one(count));
+    let random = random_bits();
     // The version, 4, in the 13th digit, and the variant, `10` in binary, in the two high bits of the 17th.
     let bits = (random & !((0xf << 76) | (0b11 << 62))) | (0x4 << 76) | (0b10 << 62);
     let text = format!(
@@ -35,6 +22,31 @@ pub(crate) fn made() -> HeaderValue {
     );
 
     HeaderValue::try_from(text).expect("hex digits and `-` are a header's value")
+}
+
+/// 128 bits, a keyed hash of a counter: the keys of its two halves are drawn once per process by `RandomState`, two
+/// SipHash keys that std derives one from the other, not independent. So ids differ across processes and almost never
+/// repeat within one.
+#[cfg(not(all(feature = "client", browser)))]
+fn random_bits() -> u128 {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static KEYS: LazyLock<(RandomState, RandomState)> =
+        LazyLock::new(|| (RandomState::new(), RandomState::new()));
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+
+    (u128::from(KEYS.0.hash_one(count)) << 64) | u128::from(KEYS.1.hash_one(count))
+}
+
+/// 128 bits drawn by fastrand, which the browser's randomness seeds. In a browser, std's `RandomState` has the same
+/// keys on each load of a page, the addresses of two values in its memory: every page would make the same ids.
+#[cfg(all(feature = "client", browser))]
+fn random_bits() -> u128 {
+    fastrand::u128(..)
 }
 
 #[cfg(test)]

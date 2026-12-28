@@ -143,7 +143,8 @@ pub trait Call<T, E = Problem>:
 
     /// A deadline of `duration` for this call alone, in place of the client's [`client::timeout`]: for each attempt
     /// and each hop, and for the head of the answer alone on a stream, as `client::timeout`'s, which
-    /// [`client::retry`] tries again. A client with no `client::timeout` takes it too.
+    /// [`client::retry`] tries again. A client with no `client::timeout` takes it too. In a browser, the deadline is
+    /// capped at `i32::MAX` milliseconds, about 24.8 days.
     ///
     /// [`client::timeout`]: crate::client::timeout
     /// [`client::retry`]: crate::client::retry

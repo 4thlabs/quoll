@@ -99,6 +99,7 @@ mod follow;
 mod redirects;
 mod request;
 mod retry;
+pub(crate) mod time;
 mod token;
 mod trace;
 
@@ -205,6 +206,16 @@ pub fn basic(user: impl Into<String>, password: impl Into<String>) -> impl Middl
 /// is the way to follow redirects without the key: on a reqwest client that follows none, it follows each hop itself,
 /// through the middleware after it, and `key` sends the key to the api's own origin only.
 ///
+/// In a browser, the browser follows redirects itself, below every middleware. On a hop to another origin, a current
+/// browser drops only `Authorization`, and an older one may not drop it: the key of a header scheme reaches that
+/// origin when it allows the header by CORS. So any credential goes only to an api whose redirects stay on its own
+/// origin.
+///
+/// In a browser too, the key of a query scheme stays in the answer's URL, which a middleware before `key` sees, and
+/// the error of a failed call still never shows it. The key of a cookie scheme fails each call before it is sent: the
+/// browser sends the cookies the server set, and none that a page writes, so the server sets the cookie and the page
+/// gives no `key` for it.
+///
 /// ```no_run
 /// # use quoll::client;
 /// quoll::api! {
@@ -245,6 +256,9 @@ pub fn key<S: ClientScheme>(secret: impl Into<S::Secret>) -> impl Middleware {
             S::write(&secret, &mut outgoing).map(|()| outgoing.added)
         };
 
+        #[cfg(browser)]
+        let written = written.and_then(sent_by_a_browser);
+
         match written {
             Ok(added) if added.query.is_empty() => {
                 apply(&mut request, added);
@@ -261,6 +275,19 @@ pub fn key<S: ClientScheme>(secret: impl Into<S::Secret>) -> impl Middleware {
             }
         }
     })
+}
+
+/// What a scheme wrote, unless it holds a cookie. A browser drops a `Cookie` header that a page writes, a forbidden
+/// header of fetch, and sends the cookies it keeps instead: the call would go without the credential.
+#[cfg(browser)]
+fn sent_by_a_browser(added: Added) -> Result<Added, crate::auth::Unsendable> {
+    if added.cookies.is_empty() {
+        return Ok(added);
+    }
+
+    Err(crate::auth::Unsendable::new(
+        "a browser sends the cookies the server set, and no `Cookie` that a page writes: let the server set this one, and give no `key` for its scheme",
+    ))
 }
 
 /// Puts on `request` what a scheme wrote.
@@ -305,6 +332,7 @@ fn taken_back(
 /// `response`, its URL without `pairs`. reqwest keeps the URL in a private field: the answer goes through
 /// `http::Response`, which keeps its extensions, the connection of a `101` among them, and comes back with the URL
 /// given by [`ResponseBuilderExt::url`](reqwest::ResponseBuilderExt::url).
+#[cfg(not(browser))]
 fn answer_without(response: Response, pairs: &[(String, String)]) -> Response {
     let mut url = response.url().clone();
 
@@ -319,6 +347,14 @@ fn answer_without(response: Response, pairs: &[(String, String)]) -> Response {
 
     parts.extensions.extend(marked.into_parts().0.extensions);
     Response::from(http::Response::from_parts(parts, body))
+}
+
+/// `response` as it is. In a browser, reqwest's answer holds the browser's, and it has no way to build one with
+/// another URL: the URL of the answer keeps the key, and a middleware before `key` sees it there. The URL of an error
+/// is still taken back, by [`error_without`].
+#[cfg(browser)]
+fn answer_without(response: Response, _pairs: &[(String, String)]) -> Response {
+    response
 }
 
 /// Takes `pairs` out of the URL of each reqwest error `error` holds: itself, and in a middleware's error a reqwest error
@@ -433,8 +469,14 @@ fn own_route<'a>(request: &Request, extensions: &'a Extensions) -> Option<&'a Ro
     extensions.get::<Route>()
 }
 
-/// What a middleware's call returns: the answer of the rest of the chain.
+/// What a middleware's call returns: the answer of the rest of the chain. reqwest-middleware's future is `Send`
+/// natively, and not on wasm32, where what the browser gives is not: the futures that quoll returns are `Send` on both,
+/// as they wrap that one. The condition is reqwest-middleware's own, `target_arch = "wasm32"`, rather than the cfg
+/// `browser`, reqwest's, which `build.rs` writes.
+#[cfg(not(target_arch = "wasm32"))]
 type Handled<'a> = Pin<Box<dyn Future<Output = reqwest_middleware::Result<Response>> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+type Handled<'a> = Pin<Box<dyn Future<Output = reqwest_middleware::Result<Response>> + 'a>>;
 
 /// A helper of quoll's, ranked: a closure given the signature reqwest-middleware takes, for every lifetime of its
 /// request.
@@ -489,7 +531,7 @@ impl Middleware for Helper {
         request: Request,
         extensions: &'life1 mut Extensions,
         next: Next<'life2>,
-    ) -> Pin<Box<dyn Future<Output = reqwest_middleware::Result<Response>> + Send + 'async_trait>>
+    ) -> Handled<'async_trait>
     where
         'life0: 'async_trait,
         'life1: 'async_trait,

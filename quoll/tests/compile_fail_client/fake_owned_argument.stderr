@@ -1,6 +1,7 @@
 error[E0053]: method `get` has an incompatible type for trait
   --> tests/compile_fail_client/fake_owned_argument.rs:15:26
    |
+14 | impl Repos for Fake {
 15 |     fn get(&self, owner: String, _sort: Option<String>) -> impl Call<String> {
    |                          ^^^^^^                            -----------------
    |                          |                                 |
@@ -11,6 +12,8 @@ error[E0053]: method `get` has an incompatible type for trait
 note: type in trait
   --> tests/compile_fail_client/fake_owned_argument.rs:7:56
    |
+ 3 | quoll::api! {
+...
  7 |         GET "/repos/{owner}?sort={sort}" => get(owner: &str, sort: Option<&str>) -> String;
    |                                                        ^^^^
    = note: expected signature `fn(&Fake, &str, Option<&str>) -> impl Call<String>`

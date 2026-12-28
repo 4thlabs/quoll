@@ -10,8 +10,8 @@ use futures_core::Stream;
 use futures_core::stream::FusedStream;
 use futures_util::{StreamExt, stream};
 use http::StatusCode;
-use tokio::time::Instant;
 
+use super::time::{self, Instant};
 use crate::{Error, ErrorKind, Problem};
 
 /// The shortest bound past the first wait, so that a bound of zero still grows.
@@ -346,7 +346,7 @@ where
             // for one that held.
             let next = match self.steady_at {
                 Some(steady_at) => {
-                    let Ok(next) = tokio::time::timeout_at(steady_at, stream.next()).await else {
+                    let Ok(next) = time::timeout_at(steady_at, stream.next()).await else {
                         self.held = true;
                         self.steady_at = None;
 
@@ -388,8 +388,8 @@ where
     /// Calls the route, after the wait unless it is the first call.
     async fn connect(&mut self) -> Followed<T, E> {
         match self.resume.take() {
-            Some(Resume::At(at)) => tokio::time::sleep_until(at).await,
-            Some(Resume::After(wait)) => tokio::time::sleep(wait).await,
+            Some(Resume::At(at)) => time::sleep_until(at).await,
+            Some(Resume::After(wait)) => time::sleep(wait).await,
             None => {}
         }
 

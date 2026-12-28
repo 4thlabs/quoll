@@ -7,6 +7,8 @@ error[E0061]: this function takes 2 arguments but 1 argument was supplied
 note: associated function defined here
  --> src/error.rs
   |
+  | impl<E> Error<E> {
+...
   |     pub fn failed(kind: ErrorKind, message: impl Into<String>) -> Self {
   |            ^^^^^^
 help: provide the argument

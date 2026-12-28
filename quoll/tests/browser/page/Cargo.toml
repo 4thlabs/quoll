@@ -1,0 +1,27 @@
+[package]
+name = "page"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+# A browser, as reqwest's condition for its `fetch` says: natively the page is empty.
+[target.'cfg(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none")))'.dependencies]
+# A middleware that sees the answers, which reqwest-middleware's trait writes with async-trait.
+async-trait = "0.1"
+console_error_panic_hook = "0.1"
+contract = { path = "../contract" }
+futures-util = { version = "0.3", default-features = false }
+http = "1"
+quoll = { path = "../../..", features = ["client"] }
+reqwest = { version = "0.13", default-features = false }
+reqwest-middleware = "0.5"
+# The version of the `wasm-bindgen` command that `run.sh` runs, which writes the JavaScript of this one alone.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Location", "Window"] }
+
+[lints]
+workspace = true

@@ -45,8 +45,8 @@ note: required because it's used within this `async` fn body
    |       async fn connect(&mut self) -> Followed<T, E> {
    |  ___________________________________________________^
    | |         match self.resume.take() {
-   | |             Some(Resume::At(at)) => tokio::time::sleep_until(at).await,
-   | |             Some(Resume::After(wait)) => tokio::time::sleep(wait).await,
+   | |             Some(Resume::At(at)) => time::sleep_until(at).await,
+   | |             Some(Resume::After(wait)) => time::sleep(wait).await,
 ...  |
    | |     }
    | |_____^
@@ -80,7 +80,7 @@ note: required because it appears within the type `impl Stream<Item = Followed<S
    |
    | pub fn follow<F, S, T, E>(open: F) -> Following<impl Stream<Item = Followed<T, E>>>
    |                                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: required for `std::ptr::Unique<impl Stream<Item = Followed<String>>>` to implement `std::marker::Send`
+   = note: required for `boxed::BoxRaw<impl Stream<Item = Followed<String>>>` to implement `std::marker::Send`
 note: required because it appears within the type `Box<impl Stream<Item = Followed<String>>>`
   --> $RUST/alloc/src/boxed.rs
 note: required because it appears within the type `Pin<Box<impl Stream<Item = Followed<String>>>>`

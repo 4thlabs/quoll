@@ -5,6 +5,7 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
+#[cfg(not(browser))]
 use reqwest::redirect::Policy;
 use reqwest_middleware::{ClientWithMiddleware, Middleware};
 use sync_wrapper::SyncWrapper;
@@ -190,6 +191,8 @@ impl Builder {
             http = (configure.into_inner())(http);
         }
 
+        // A browser follows redirects itself, below every middleware, and reqwest has no policy there.
+        #[cfg(not(browser))]
         if credentials || follows {
             http = http.redirect(Policy::none());
         }

@@ -1,0 +1,24 @@
+# The client of a contract built for wasm32-unknown-unknown, which CI checks with `check.sh`: a workspace of its own,
+# as an application's page is, and out of the root's.
+[package]
+name = "quoll-wasm32"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+# A route `-> TcpTunnel`, which must not compile with the client in a browser.
+tunnel = []
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false }
+quoll = { path = "../..", features = ["client"] }
+# The request that `client::on_request` changes.
+reqwest = { version = "0.13", default-features = false }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[workspace]

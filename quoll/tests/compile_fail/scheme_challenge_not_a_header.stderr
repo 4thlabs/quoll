@@ -1,6 +1,8 @@
 error[E0080]: evaluation panicked: HeaderValue::from_static with invalid bytes
   --> tests/compile_fail/scheme_challenge_not_a_header.rs:16:36
    |
+14 | impl ServerScheme for Hmac {
+15 |     type Credential = String;
 16 |     const CHALLENGE: HeaderValue = HeaderValue::from_static("Hmac\nrealm");
    |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `<Hmac as quoll::ServerScheme>::CHALLENGE` failed inside this call
    |
@@ -11,6 +13,10 @@ note: inside `HeaderValue::from_static`
    |
   ::: $CARGO/http-$VERSION/src/header/value.rs
    |
+   | impl HeaderValue {
+...
+   |     pub const fn from_static(src: &'static str) -> HeaderValue {
+...
    |                 panic!("HeaderValue::from_static with invalid bytes")
    |                 ----------------------------------------------------- in this macro invocation
 

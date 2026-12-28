@@ -9,6 +9,8 @@ error[E0308]: mismatched types
 note: method defined here
   --> tests/compile_fail_client/borrowed_argument_by_value.rs:6:49
    |
+ 2 |     quoll::api! {
+...
  6 |             GET "/repos/{owner}?sort={sort}" => get(owner: &str, sort: Option<&str>) -> String;
    |                                                 ^^^ -----
 help: consider borrowing here

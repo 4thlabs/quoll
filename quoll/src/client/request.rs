@@ -10,10 +10,10 @@ use std::time::Duration;
 use futures_util::future::{Either, select};
 use http::HeaderValue;
 use http::header::USER_AGENT;
-use reqwest::{Request, Response};
+use reqwest::Request;
 use reqwest_middleware::Middleware;
-use tokio::time::Instant;
 
+use super::time::{self, Instant};
 use super::{Failure, Helper, Rank, helper, own_route};
 use crate::Route;
 use crate::request_id::{X_REQUEST_ID, made};
@@ -66,6 +66,8 @@ where
 ///
 /// A name that cannot be a header's value, as one with a line break, fails each call that would send it.
 ///
+/// In a browser it has no effect, a name that cannot be sent included: the browser sends its own `User-Agent`.
+///
 /// ```no_run
 /// # use quoll::client;
 /// let http = client::builder()
@@ -77,18 +79,21 @@ pub fn user_agent(name: impl Into<String>) -> impl Middleware {
     let value = HeaderValue::try_from(name.into()).ok();
 
     helper(Rank::UserAgent, move |mut request, extensions, next| {
-        if !request.headers().contains_key(USER_AGENT) {
-            let Some(value) = value.clone() else {
-                return Box::pin(async {
-                    Err(Failure::fail(
-                        "the user agent cannot be sent: it holds a control character or a line break",
-                    ))
-                });
-            };
-
-            request.headers_mut().insert(USER_AGENT, value);
+        // A browser sends its own `User-Agent`. Chromium drops the one a page writes, but Firefox sends it, and then a
+        // call to another origin needs a preflight, as `User-Agent` is not safelisted by CORS: a server may refuse it.
+        if cfg!(browser) || request.headers().contains_key(USER_AGENT) {
+            return next.run(request, extensions);
         }
 
+        let Some(value) = value.clone() else {
+            return Box::pin(async {
+                Err(Failure::fail(
+                    "the user agent cannot be sent: it holds a control character or a line break",
+                ))
+            });
+        };
+
+        request.headers_mut().insert(USER_AGENT, value);
         next.run(request, extensions)
     })
 }
@@ -137,6 +142,9 @@ pub fn request_id() -> impl Middleware {
 /// A call given a deadline of its own, with [`quoll::Call::timeout`](crate::Call::timeout), has it in place of
 /// `duration`.
 ///
+/// In a browser, the browser aborts the fetch and its body at the deadline, which is capped at `i32::MAX`
+/// milliseconds, about 24.8 days.
+///
 /// ```no_run
 /// # use std::time::Duration;
 /// # use quoll::client;
@@ -165,7 +173,7 @@ fn deadline(default: Option<Duration>) -> Helper {
         };
 
         if !extensions.get::<Route>().is_some_and(|route| route.streams) {
-            *request.timeout_mut() = Some(duration);
+            *request.timeout_mut() = Some(time::request_deadline(duration));
 
             return next.run(request, extensions);
         }
@@ -222,12 +230,12 @@ impl CallTimeout {
     /// bounded so for the whole call rather than for each attempt. In such a chain, a middleware before its `timeout`
     /// that waits longer than the deadline, a rate limiter, fails the call: a chain of `Builder`'s is marked
     /// [`KeepsDeadline`], and never comes here.
-    pub(crate) async fn kept_or_bounding(
+    pub(crate) async fn kept_or_bounding<T>(
         &self,
-        sent: impl Future<Output = reqwest_middleware::Result<Response>>,
-    ) -> reqwest_middleware::Result<Response> {
+        sent: impl Future<Output = reqwest_middleware::Result<T>>,
+    ) -> reqwest_middleware::Result<T> {
         let sent = pin!(sent);
-        let passed = pin!(tokio::time::sleep(self.duration));
+        let passed = pin!(time::sleep(self.duration));
 
         match select(sent, passed).await {
             Either::Left((answered, _)) => answered,
@@ -249,13 +257,13 @@ impl HeadDeadline {
     fn new(duration: Duration) -> Self {
         Self {
             duration,
-            at: Arc::new(Mutex::new(Instant::now() + duration)),
+            at: Arc::new(Mutex::new(time::after(duration))),
         }
     }
 
     /// Starts the deadline again, from now.
     pub(super) fn restart(&self) {
-        *self.at() = Instant::now() + self.duration;
+        *self.at() = time::after(self.duration);
     }
 
     /// Ends once the deadline has passed, as it stands when it is reached: a restart pushes it back.
@@ -267,7 +275,7 @@ impl HeadDeadline {
                 return;
             }
 
-            tokio::time::sleep_until(at).await;
+            time::sleep_until(at).await;
         }
     }
 

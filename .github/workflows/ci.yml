@@ -192,6 +192,35 @@ jobs:
           DOCKER_CLI_TEST_DAEMON: ${{ matrix.example == 'docker' && 'required' || '' }}
       - run: cargo doc --workspace --no-deps --locked
 
+  # The client in a browser: quoll's lints and docs on wasm32-unknown-unknown with the feature `client`, then
+  # `quoll/tests/wasm32/check.sh`, which builds a contract's client there with every helper, and checks that a route
+  # `-> TcpTunnel` is refused there, once, with quoll's message.
+  wasm32:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            quoll/tests/wasm32 -> target
+            quoll/tests/browser -> target
+      - run: cargo clippy --package quoll --features client --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo doc --package quoll --no-deps --features client --target wasm32-unknown-unknown
+      - run: quoll/tests/wasm32/check.sh
+      # The version the page pins with `=`: `wasm-bindgen` writes the JavaScript of its own version alone.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+      # The client in a real browser, the runner's Chrome.
+      - run: quoll/tests/browser/run.sh
+        env:
+          CHROME: google-chrome
+
   # The notes example's page: `cargo quoll build` writes the document, runs orval through its `after`, then checks the
   # types of the page and bundles it, so that a change of the contract that breaks the page breaks the pull request.
   web:
@@ -224,7 +253,7 @@ jobs:
   # The one check branch protection requires: it fails when any job above failed or was skipped.
   ci:
     if: always()
-    needs: [fmt, mirrors, clippy, test, doc, msrv, cli, examples, web]
+    needs: [fmt, mirrors, clippy, test, doc, msrv, cli, examples, wasm32, web]
     runs-on: ubuntu-latest
     steps:
       - run: |

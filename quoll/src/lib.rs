@@ -750,7 +750,9 @@
 //! - `client`: the code of the client, on reqwest and reqwest-middleware, with [`client`]. It turns on two features of
 //!   reqwest: `rustls`, TLS through rustls with the platform's roots, so that a client calls an `https` URL as it is,
 //!   and `system-proxy`, the proxy settings of Windows and macOS, beside the `HTTP_PROXY` variables reqwest always
-//!   reads. `Api::client_with` keeps the reqwest client the application built, with its own settings.
+//!   reads. `Api::client_with` keeps the reqwest client the application built, with its own settings. The client
+//!   also builds for wasm32-unknown-unknown, for a page in a browser, with the same API and `Send` futures: the
+//!   docs of the items that a browser changes say how.
 //!
 //! Built without a feature, these docs leave out its modules, and the links to them lead to this section.
 //!
