@@ -1792,7 +1792,7 @@ dependencies = [
 
 [[package]]
 name = "quoll"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1838,7 +1838,7 @@ dependencies = [
 
 [[package]]
 name = "quoll-cache"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "cap",
  "futures-util",
@@ -1852,7 +1852,7 @@ dependencies = [
 
 [[package]]
 name = "quoll-cli"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1891,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "quoll-macros"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "quoll-redact"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "serde_json",
 ]
