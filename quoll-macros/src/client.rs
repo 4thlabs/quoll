@@ -504,13 +504,13 @@ fn api_client(api: &Api) -> TokenStream {
         }
 
         impl #name {
-            /// A client of the api served at `url`, as `http://localhost:8080`, with no middleware. Each route's
-            /// path is written after the path of `url`.
+            /// A client of the api served at `url`, a `quoll::client::Served` as `"http://localhost:8080"` or
+            /// `&url`, with no middleware. Each route's path is written after the path of its URL.
             ///
             /// # Errors
             ///
-            /// When `url` is not an `http` or `https` URL with no query, or reqwest cannot build its client.
-            #vis fn client(#url: &str) -> ::quoll::Result<#client> {
+            /// When its URL is not an `http` or `https` URL with no query, or reqwest cannot build its client.
+            #vis fn client(#url: impl ::quoll::client::Served) -> ::quoll::Result<#client> {
                 ::quoll::__private::client::Client::new(#url).map(|client| #client { client })
             }
 

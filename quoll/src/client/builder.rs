@@ -10,7 +10,7 @@ use reqwest::redirect::Policy;
 use reqwest_middleware::{ClientWithMiddleware, Middleware};
 use sync_wrapper::SyncWrapper;
 
-use super::{Helper, KeepsDeadline, Rank, Retrying, calls_timeout, redirects};
+use super::{Helper, KeepsDeadline, Rank, Retrying, Served, calls_timeout, redirects};
 use crate::order::arrange;
 use crate::{Error, Result};
 
@@ -143,14 +143,15 @@ impl Builder {
         self
     }
 
-    /// Builds a client of the api `A` served at `url`, as `http://localhost:8080`, sending its requests through the
-    /// middleware: what `Api::client_with` gives from the `ClientWithMiddleware` of [`build_http`](Self::build_http).
+    /// Builds a client of the api `A` served at `served`, its URL as `"http://localhost:8080"` or `&url`, sending its
+    /// requests through the middleware: what `Api::client_with` gives from the `ClientWithMiddleware` of
+    /// [`build_http`](Self::build_http).
     ///
     /// # Errors
     ///
-    /// When reqwest cannot build its client, or `url` is not an `http` or `https` URL with no query.
-    pub fn build<A: Contract>(self, url: &str) -> Result<A::Client> {
-        A::client_with(self.build_http()?, url)
+    /// When reqwest cannot build its client, or the URL of `served` is not an `http` or `https` URL with no query.
+    pub fn build<A: Contract>(self, served: impl Served) -> Result<A::Client> {
+        A::client_with(self.build_http()?, served.url())
     }
 
     /// Builds the `ClientWithMiddleware`, which `Api::client_with` takes: one for the clients of several contracts,

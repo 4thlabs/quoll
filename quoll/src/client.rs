@@ -99,6 +99,7 @@ mod follow;
 mod redirects;
 mod request;
 mod retry;
+mod served;
 pub(crate) mod time;
 mod token;
 mod trace;
@@ -109,6 +110,7 @@ pub use redirects::redirects;
 pub(crate) use request::{CallTimeout, HeadTimedOut, KeepsDeadline, calls_timeout};
 pub use request::{on_request, request_id, timeout, user_agent};
 pub use retry::{Attempt, Retry, Retrying, retry};
+pub use served::Served;
 pub use token::{TokenSource, bearer_from};
 pub use trace::trace;
 

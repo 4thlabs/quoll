@@ -1,0 +1,118 @@
+//! Where an api is served, which `Api::client` and [`Builder::build`](super::Builder::build) take: its URL.
+
+/// Where an api is served, which `Api::client` and [`Builder::build`](super::Builder::build) take: a reference to its
+/// URL, as `"http://localhost:8080"` or `&url`.
+///
+/// It is a `&` or a `&mut` to a `str`, a `String` or a `Cow<str>`, or to std's pointers to one, nested or not: `&`,
+/// `&mut`, `Box`, `Rc`, `Arc`, `cell::Ref` and `RefMut`, `MutexGuard`, the guards of an `RwLock`, and `LazyLock`.
+/// Another type that derefs to a URL is given as `&*url`.
+///
+/// ```no_run
+/// use std::sync::Arc;
+///
+/// use quoll::client;
+/// # quoll::api! { pub api Api = "/api"; pub group Notes { GET "/notes" => list() -> String; } }
+///
+/// # fn run() -> quoll::Result<()> {
+/// let api = Api::client("http://localhost:8080")?;
+///
+/// let url = format!("http://localhost:{}", 8080);
+/// let api = client::builder().build::<Api>(&url)?;
+///
+/// let shared = Arc::new(url);
+/// let api = Api::client(&shared)?;
+/// # Ok(())
+/// # }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not where an api is served",
+    label = "not the URL of an api",
+    note = "give its URL, as `\"http://localhost:8080\"` or `&url`, or `&*url` when it derefs to one"
+)]
+pub trait Served: sealed::Target {}
+
+impl<T: sealed::Place + ?Sized> Served for &T {}
+
+impl<T: sealed::Place + ?Sized> Served for &mut T {}
+
+mod sealed {
+    use std::borrow::Cow;
+    use std::cell::{Ref, RefMut};
+    use std::rc::Rc;
+    use std::sync::{Arc, LazyLock, MutexGuard, RwLockReadGuard, RwLockWriteGuard};
+
+    /// What a client is given of where an api is served, which no application calls.
+    pub trait Target {
+        /// The URL of the api, which a client parses and writes each route's path after.
+        fn url(&self) -> &str;
+    }
+
+    impl<T: Place + ?Sized> Target for &T {
+        fn url(&self) -> &str {
+            (**self).url()
+        }
+    }
+
+    impl<T: Place + ?Sized> Target for &mut T {
+        fn url(&self) -> &str {
+            (**self).url()
+        }
+    }
+
+    /// What a reference given as [`Served`](super::Served) points to: one impl per type, as overloads, since a
+    /// blanket impl on `Deref` would conflict with the one on `str`.
+    #[diagnostic::on_unimplemented(
+        message = "`{Self}` is not where an api is served",
+        label = "not the URL of an api",
+        note = "give its URL, as `\"http://localhost:8080\"` or `&url`, or `&*url` when it derefs to one"
+    )]
+    pub trait Place {
+        /// The URL of the api.
+        fn url(&self) -> &str;
+    }
+
+    impl Place for str {
+        fn url(&self) -> &str {
+            self
+        }
+    }
+
+    impl Place for String {
+        fn url(&self) -> &str {
+            self
+        }
+    }
+
+    impl Place for Cow<'_, str> {
+        fn url(&self) -> &str {
+            self
+        }
+    }
+
+    /// `Place` through each of std's pointers whose target is a `Place`.
+    macro_rules! through {
+        ($([$($bounds:tt)*] $pointer:ty;)*) => {
+            $(
+                impl<$($bounds)*> Place for $pointer {
+                    fn url(&self) -> &str {
+                        (**self).url()
+                    }
+                }
+            )*
+        };
+    }
+
+    through! {
+        [T: Place + ?Sized] &T;
+        [T: Place + ?Sized] &mut T;
+        [T: Place + ?Sized] Box<T>;
+        [T: Place + ?Sized] Rc<T>;
+        [T: Place + ?Sized] Arc<T>;
+        [T: Place + ?Sized] Ref<'_, T>;
+        [T: Place + ?Sized] RefMut<'_, T>;
+        [T: Place + ?Sized] MutexGuard<'_, T>;
+        [T: Place + ?Sized] RwLockReadGuard<'_, T>;
+        [T: Place + ?Sized] RwLockWriteGuard<'_, T>;
+        [T: Place, F: FnOnce() -> T] LazyLock<T, F>;
+    }
+}

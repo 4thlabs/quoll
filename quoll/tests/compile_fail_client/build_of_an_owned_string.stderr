@@ -1,0 +1,22 @@
+error[E0277]: `String` is not where an api is served
+  --> tests/compile_fail_client/build_of_an_owned_string.rs:13:44
+   |
+13 |     let _ = client::builder().build::<Api>(url);
+   |                               -----        ^^^ the trait `Served` is not implemented for `String`
+   |                               |
+   |                               required by a bound introduced by this call
+   |
+   = note: the trait bound `String: Served` is not satisfied
+note: required by a bound in `quoll::client::Builder::build`
+  --> src/client/builder.rs
+   |
+   | impl Builder {
+...
+   |     pub fn build<A: Contract>(self, served: impl Served) -> Result<A::Client> {
+   |                                                  ^^^^^^ required by this bound in `Builder::build`
+help: consider borrowing here
+   |
+13 |     let _ = client::builder().build::<Api>(&url);
+   |                                            +
+13 |     let _ = client::builder().build::<Api>(&mut url);
+   |                                            ++++

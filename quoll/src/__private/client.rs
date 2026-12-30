@@ -26,7 +26,7 @@ use crate::__private::known::{
 };
 use crate::__private::read::{Deserialized, Read};
 use crate::__private::write::{Body, Parts, Writer};
-use crate::client::{CallTimeout, KeepsDeadline};
+use crate::client::{CallTimeout, KeepsDeadline, Served};
 use crate::error::BODY_LIMIT;
 use crate::{Error, ErrorKind, Problem, Result, Route};
 
@@ -76,17 +76,17 @@ struct Inner {
 }
 
 impl Client {
-    /// A client of the api at `url`, with no middleware.
+    /// A client of the api served at `served`, with no middleware.
     ///
     /// # Errors
     ///
-    /// When `url` is not an `http` or `https` URL with no query, or reqwest cannot build its client.
-    pub fn new(url: &str) -> Result<Self> {
+    /// When the URL of `served` is not an `http` or `https` URL with no query, or reqwest cannot build its client.
+    pub fn new(served: impl Served) -> Result<Self> {
         let http = reqwest::Client::builder().build().map_err(|error| {
             Error::misuse("the http client cannot be built", Some(Box::new(error)))
         })?;
 
-        Self::with(http.into(), url)
+        Self::with(http.into(), served.url())
     }
 
     /// A client of the api at `url`, sending its requests through `http`.

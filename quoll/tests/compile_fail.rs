@@ -28,13 +28,15 @@
 //!   among the errors of rustc's own that the client's code would change, `&dyn Trait` and a `&X` whose `X` has no
 //!   size, `&OsStr`.
 //! - `tests/compile_fail_client/`, built with the feature `client`: what only the client's checks, a fake of the wrong
-//!   signature, a result that is not `Deserialize`, `build` or `key` on the wrong type, a call not awaited, a borrowed
-//!   argument given by value, and a call that outlives what it borrows; `key` of a scheme that is not a
-//!   `ClientScheme`, which rustc reports twice, on the scheme and on the call, as `key` returns an `impl Middleware`
-//!   of the scheme: only a boxed return would make it one error; and the client of a contract with
-//!   `#[client(none)]` built, in `client_none_has_no_client`, or its trait faked, in `client_none_has_no_fake`, each
-//!   rustc's own error, as the contract writes none; and a fan-out whose calls a `.map` of the stream makes, which
-//!   rustc refuses as not `Send` (rust-lang/rust#64552), in `fan_out_mapped_on_the_stream`.
+//!   signature, a result that is not `Deserialize`, `build` or `key` on the wrong type, `Api::client` or `build`
+//!   given what is not where an api is served, a port, a `String` by value or a type of the user's own that derefs
+//!   to a `str`, a call not awaited, a borrowed argument given by value, and a call that outlives what it borrows;
+//!   `key` of a scheme that is not a `ClientScheme`, which rustc reports twice, on the scheme and on the call, as
+//!   `key` returns an `impl Middleware` of the scheme: only a boxed return would make it one error; and the client of
+//!   a contract with `#[client(none)]` built, in `client_none_has_no_client`, or its trait faked, in
+//!   `client_none_has_no_fake`, each rustc's own error, as the contract writes none; and a fan-out whose calls a
+//!   `.map` of the stream makes, which rustc refuses as not `Send` (rust-lang/rust#64552), in
+//!   `fan_out_mapped_on_the_stream`.
 //! - `tests/compile_fail_neither/`, built with neither feature: what each side would repeat a message of its own for.
 //!   A type the contract names `Created`, `Accepted`, `Form`, `Text`, `Bytes`, `Events`, `JsonLines`, `ByteStream` or
 //!   `TcpTunnel` that is not quoll's; a scheme of an api or a `quoll::group!` that serves that does not implement
