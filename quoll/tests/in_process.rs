@@ -7,10 +7,11 @@
 
 use std::error::Error as _;
 use std::io;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
-use std::thread;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
 use std::time::Duration;
 
 use axum::Router;
@@ -22,6 +23,7 @@ use axum::routing::{get, post};
 use futures_util::{StreamExt, stream};
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION};
 use http::{Extensions, HeaderMap, HeaderName, StatusCode};
+use quoll::client::Followed;
 use quoll::server::{InProcess, RequestId};
 use quoll::{
     ByteStream, Call, Error, ErrorKind, Events, JsonLines, Response, Result, TcpTunnel, Text,
@@ -85,6 +87,7 @@ quoll::api! {
         GET "/not-modified-held" => not_modified_held() -> ByteStream;
         HEAD "/held-text" => held_text();
         GET "/trickle"   => trickle() -> Text;
+        GET "/silent"    => silent() -> ByteStream;
         GET "/away"      => away() -> Text;
         GET "/moved"     => moved() -> Text;
         POST "/tunnel"   => tunnel() -> TcpTunnel;
@@ -212,6 +215,7 @@ fn router() -> (Router, App, mpsc::UnboundedReceiver<&'static str>) {
         .route("/overstated", get(overstated))
         .route("/understated", get(understated))
         .route("/trickle", get(trickle))
+        .route("/silent", get(silent))
         .route("/away", get(away))
         .route("/moved", get(moved))
         .route("/landing", get(landing));
@@ -289,6 +293,11 @@ async fn trickle() -> impl IntoResponse {
     (TEXT, Body::from_stream(first.chain(stream::pending())))
 }
 
+/// A stream whose head never comes.
+async fn silent() -> StatusCode {
+    std::future::pending().await
+}
+
 /// A redirect to another site.
 async fn away() -> impl IntoResponse {
     (
@@ -326,6 +335,32 @@ fn chain(error: &Error) -> Vec<String> {
     }
 
     messages
+}
+
+/// Wakes the thread that waits in [`with_no_runtime`].
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// The output of `future`, awaited on this thread with no tokio runtime, as on the executor of a desktop app.
+fn with_no_runtime<F: Future>(future: F) -> F::Output {
+    assert!(tokio::runtime::Handle::try_current().is_err());
+
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+
+        thread::park();
+    }
 }
 
 /// Counts the requests that reach it, as a middleware of the application's.
@@ -1110,4 +1145,88 @@ async fn an_answer_with_no_body_whose_head_comes_past_the_deadline_is_a_timeout(
     let error = call.await.unwrap().unwrap_err();
 
     assert_eq!(error.kind(), ErrorKind::Timeout, "{error:?}");
+}
+
+#[test]
+fn a_deadline_bounds_a_call_awaited_with_no_runtime() {
+    let (server, _, _) = served(server::builder());
+    let relaxed = client::builder()
+        .with(client::timeout(LONG))
+        .build::<Api>(&server)
+        .unwrap();
+    let api = Api::client(&server).unwrap();
+    let site = client::builder()
+        .with(client::timeout(SHORT))
+        .build::<Site>(&server)
+        .unwrap();
+
+    with_no_runtime(async {
+        assert!(relaxed.notes().list().await.unwrap().is_empty());
+
+        let of_the_head = api.notes().slow().timeout(SHORT).await.unwrap_err();
+        let of_the_body = site.files().trickle().await.unwrap_err();
+        let of_a_stream = site.files().silent().await.unwrap_err();
+
+        assert_eq!(of_the_head.kind(), ErrorKind::Timeout, "{of_the_head:?}");
+        assert_eq!(of_the_body.kind(), ErrorKind::Timeout, "{of_the_body:?}");
+        assert_eq!(of_a_stream.kind(), ErrorKind::Timeout, "{of_a_stream:?}");
+    });
+}
+
+#[test]
+fn a_call_is_tried_again_with_no_runtime() {
+    let (server, app, _) = served(server::builder());
+    let api = client::builder()
+        .with(client::retry(1))
+        .build::<Api>(&server)
+        .unwrap();
+
+    assert_eq!(
+        with_no_runtime(api.notes().flaky().into_future()).unwrap(),
+        "up"
+    );
+    assert_eq!(app.attempts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_stream_is_followed_with_no_runtime() {
+    let (server, _, _) = served(server::builder());
+    let api = Api::client(&server).unwrap();
+
+    with_no_runtime(async {
+        let mut held = client::follow(async || api.notes().held().await);
+
+        assert!(matches!(held.next().await, Some(Followed::Connected)));
+        assert!(matches!(held.next().await, Some(Followed::Item(item)) if item == "first"));
+    });
+}
+
+/// The server's own runtime ends with the stop, and the waits of a client that has no runtime do not end with it.
+#[test]
+fn a_client_with_no_runtime_waits_past_the_stop() {
+    let (server, _, _) = served(server::builder().grace(Duration::ZERO));
+    let api = Api::client(&server).unwrap();
+
+    with_no_runtime(async {
+        let mut held = client::Reconnect::new()
+            .first(SHORT)
+            .follow(async || api.notes().held().await);
+
+        assert!(matches!(held.next().await, Some(Followed::Connected)));
+        assert!(matches!(held.next().await, Some(Followed::Item(_))));
+
+        server.stop().await;
+
+        assert!(matches!(
+            held.next().await,
+            Some(Followed::Reconnecting { .. })
+        ));
+
+        // This one waits before it calls the server again.
+        let Some(Followed::Reconnecting { error, .. }) = held.next().await else {
+            panic!("the server is stopped, and the stream is still followed");
+        };
+
+        assert_eq!(error.expect("the call fails").kind(), ErrorKind::Middleware);
+    });
 }

@@ -217,6 +217,9 @@ impl InProcess {
     /// A task on it that holds a client of the same server keeps the server running until [`stop`](Self::stop), and
     /// with no stop its own runtime never ends: the task holds the server, which holds the runtime that runs the task.
     ///
+    /// The calls of a client need no runtime. Do not enter this one to await them, nor `block_on` it: a wait of the
+    /// client's that is timed on it, as a deadline or a retry, panics once the stop has ended it.
+    ///
     /// ```
     /// use quoll::server;
     /// # quoll::api! { pub api Api = "/api"; pub group Notes { GET "/notes" => list() -> Vec<String>; } }
@@ -249,6 +252,9 @@ impl InProcess {
     ///
     /// The grace is timed on the server's runtime: the stop may be awaited on any executor. A stop whose future is
     /// dropped once it has begun, as by a timeout or a `select!`, still cuts what runs at the end of the grace.
+    ///
+    /// Await it outside the server's own runtime: a task of [`runtime`](Self::runtime) that awaits it is cut with that
+    /// runtime, so that what it does after the stop may not run. A runtime given has no such limit.
     ///
     /// A call after the stop fails with an error of [`ErrorKind::Middleware`](crate::ErrorKind::Middleware), which
     /// [`client::retry`](crate::client::retry) does not try again, whose source says that the server is stopped.

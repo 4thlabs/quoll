@@ -767,6 +767,9 @@ server.stop().await;
 Each call runs on the server's runtime, never on the caller's threads: the handler, and the stream of its answer. The
 chunks of a stream wait for the caller, 16 at most.
 
+The caller needs no tokio runtime. A desktop app awaits its calls on its own executor, with their deadlines, their
+retries and `client::follow`. It does not enter `server.runtime()` for them, as that runtime ends with the server.
+
 What applies in process, as over HTTP:
 
 - The layers of the builder, quoll's and the app's, and its page.
@@ -782,7 +785,8 @@ What does not apply:
 - `.shutdown(signal)`, Ctrl-C and `SIGTERM`: the app stops the server itself.
 - `.send_timeout(duration)`: there is no socket.
 - The check that the page's directory holds an `index.html`. Its files are served all the same.
-- The settings of reqwest's own client, such as its proxy and its TLS.
+- The settings of reqwest's own client, such as its proxy, its TLS and its redirect policy: `client::redirects(n)`
+  bounds the redirects.
 - A route `-> TcpTunnel`. A tunnel needs a connection, and its call fails with an error that says so.
 
 ### The stop
@@ -792,6 +796,10 @@ that begins after it fails with an error of `ErrorKind::Middleware`, which `clie
 `Events` in flight end at once, as on a [shutdown](#shutdown). The other calls and streams are waited for up to the
 grace, then cut, which is logged at `WARN`. The server's own runtime then ends. A runtime given is left running. A
 stop that is given up once it has begun, by a timeout or a `select!`, still cuts at the end of the grace.
+
+Await the stop outside the server's own runtime, on the app's executor or in `main`. A task spawned on
+`server.runtime()` that awaits it is cut with that runtime, so the code after the stop may not run. With
+`in_process_on`, the runtime is the app's and goes on, so the task does too.
 
 The server lives as long as its last holder: the server itself, a client of it, or the body of an answer. Dropped
 with no stop, it cuts every call and every stream at once, with no grace. The drop never waits, so it may happen
