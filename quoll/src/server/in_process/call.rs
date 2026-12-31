@@ -11,8 +11,8 @@ use std::task::{Context, Poll, ready};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
-use http::Extensions;
-use http::header::{CONTENT_LENGTH, TRANSFER_ENCODING, UPGRADE};
+use http::header::{CONTENT_LENGTH, HOST, TRANSFER_ENCODING, UPGRADE};
+use http::{Extensions, HeaderValue};
 use http_body::{Body as _, Frame, SizeHint};
 use reqwest::{Request, Response, ResponseBuilderExt, Url};
 use reqwest_middleware::{Middleware, Next};
@@ -68,7 +68,11 @@ impl Calls {
 
         // The deadline reqwest would apply from the send to the end of the body: a call that is not a stream's.
         let deadline = request.timeout().map(|timeout| after(*timeout));
-        let request = http::Request::try_from(request)?.map(axum::body::Body::new);
+        let mut request = http::Request::try_from(request)?;
+
+        framed(&mut request, &url);
+
+        let request = request.map(axum::body::Body::new);
         let mut router = self.shared.router.clone();
         let mut cut = self.shared.cut.subscribe();
         // A call given up drops the set, which stops its handler, as a connection closed does.
@@ -101,10 +105,20 @@ impl Calls {
         };
 
         let (mut head, body) = answer.into_parts();
-        let size = size_of(&head, &body, head_only);
-        let body = self.body(body, size, running, deadline);
 
         head.extensions.extend(answered_at(url));
+
+        if bodiless(head_only, head.status) {
+            // Dropped on the server's threads, as a dropped answer's stream is, so that the stream stops there.
+            self.shared.runtime.spawn(async move {
+                drop((body, running));
+            });
+
+            return Ok(http::Response::from_parts(head, reqwest::Body::from(Bytes::new())).into());
+        }
+
+        let size = size_of(&head, &body);
+        let body = self.body(body, size, running, deadline);
 
         Ok(http::Response::from_parts(head, reqwest::Body::wrap(body)).into())
     }
@@ -156,18 +170,49 @@ struct Size {
     said: Option<u64>,
 }
 
-/// The size of the body of an answer of `head`, as hyper frames it over HTTP: the exact size of `body`, or else its
-/// `Content-Length`, as a `ByteStream` of a known length says it beside a stream. An answer to a `HEAD`, a 1xx, a 204
-/// and a 304 have no body, whatever their header says.
-fn size_of(head: &http::response::Parts, body: &axum::body::Body, head_only: bool) -> Size {
-    let hint = body.size_hint();
-    let status = head.status;
-    let bodiless = head_only
+/// The headers that hyper's client adds to `request` on its way out: the `Host` of `url`, and the `Content-Length` of a
+/// body whose size is known, unless the request says a `Transfer-Encoding`. A header the request has is kept.
+fn framed(request: &mut http::Request<reqwest::Body>, url: &Url) {
+    let body = request.body();
+    let length = if body.is_end_stream() {
+        None
+    } else {
+        body.size_hint().exact()
+    };
+    let host = url.host_str().map(|host| match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    });
+    let headers = request.headers_mut();
+
+    if let Some(host) = host.and_then(|host| HeaderValue::try_from(host).ok()) {
+        headers.entry(HOST).or_insert(host);
+    }
+
+    if let Some(length) = length
+        && !headers.contains_key(TRANSFER_ENCODING)
+    {
+        headers
+            .entry(CONTENT_LENGTH)
+            .or_insert_with(|| HeaderValue::from(length));
+    }
+}
+
+/// Whether the answer of `status`, to a `HEAD` when `head_only`, has no body, whatever its router gives: hyper sends
+/// none over HTTP.
+fn bodiless(head_only: bool, status: http::StatusCode) -> bool {
+    head_only
         || status.is_informational()
         || status == http::StatusCode::NO_CONTENT
-        || status == http::StatusCode::NOT_MODIFIED;
+        || status == http::StatusCode::NOT_MODIFIED
+}
 
-    if hint.exact().is_some() || bodiless || head.headers.contains_key(TRANSFER_ENCODING) {
+/// The size of the body of an answer of `head`, as hyper frames it over HTTP: the exact size of `body`, or else its
+/// `Content-Length`, as a `ByteStream` of a known length says it beside a stream.
+fn size_of(head: &http::response::Parts, body: &axum::body::Body) -> Size {
+    let hint = body.size_hint();
+
+    if hint.exact().is_some() || head.headers.contains_key(TRANSFER_ENCODING) {
         return Size { hint, said: None };
     }
 
@@ -217,20 +262,17 @@ impl Read {
     /// The next chunk, or the error that ends the body: a stream that panicked or was cut is an error, not a clean
     /// end, and so is a deadline that passed.
     fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
-        match self.chunks.poll_recv(cx) {
-            Poll::Ready(Some(received)) => return Poll::Ready(Some(received)),
-            Poll::Ready(None) => {}
-            Poll::Pending => {
-                let Some(deadline) = &mut self.deadline else {
-                    return Poll::Pending;
-                };
+        // The deadline comes first, as reqwest's does over the network: chunks that are always ready do not outrun it.
+        if let Some(deadline) = &mut self.deadline
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            let timed_out = io::Error::new(io::ErrorKind::TimedOut, BodyTimedOut);
 
-                ready!(deadline.as_mut().poll(cx));
+            return Poll::Ready(Some(Err(timed_out)));
+        }
 
-                let timed_out = io::Error::new(io::ErrorKind::TimedOut, BodyTimedOut);
-
-                return Poll::Ready(Some(Err(timed_out)));
-            }
+        if let Some(received) = ready!(self.chunks.poll_recv(cx)) {
+            return Poll::Ready(Some(received));
         }
 
         Poll::Ready(match ready!(self.sending.poll_join_next(cx)) {

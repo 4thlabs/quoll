@@ -18,10 +18,10 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures_util::{StreamExt, stream};
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
-use http::{Extensions, HeaderName, StatusCode};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION};
+use http::{Extensions, HeaderMap, HeaderName, StatusCode};
 use quoll::server::{InProcess, RequestId};
 use quoll::{
     ByteStream, Call, Error, ErrorKind, Events, JsonLines, Response, Result, TcpTunnel, Text,
@@ -76,6 +76,13 @@ quoll::api! {
         GET "/broken"    => broken() -> Text;
         GET "/overstated" => overstated() -> Text;
         GET "/understated" => understated() -> Text;
+        GET "/buffered"  => buffered() -> Text;
+        GET "/late"      => late() -> Text;
+        POST "/unread"   => unread(note: NewNote) -> Text;
+        GET "/host"      => host() -> Text;
+        GET "/no-content" => no_content() -> ByteStream;
+        GET "/not-modified-held" => not_modified_held() -> ByteStream;
+        HEAD "/held-text" => held_text();
         GET "/trickle"   => trickle() -> Text;
         GET "/away"      => away() -> Text;
         GET "/moved"     => moved() -> Text;
@@ -248,6 +255,32 @@ async fn understated() -> impl IntoResponse {
     )
 }
 
+/// A text of three chunks, which says `buffered` on `buffered` once the server has taken the last of them.
+fn buffered_text(buffered: mpsc::UnboundedSender<&'static str>) -> axum::response::Response {
+    let chunks = stream::iter(["a", "b", "c"].map(|chunk| Ok::<_, io::Error>(chunk.to_owned())));
+    let mut buffered = Some(buffered);
+    let told = stream::poll_fn(move |_| -> Poll<Option<io::Result<String>>> {
+        if let Some(buffered) = buffered.take() {
+            let _ = buffered.send("buffered");
+        }
+
+        Poll::Ready(None)
+    });
+
+    (TEXT, Body::from_stream(chunks.chain(told))).into_response()
+}
+
+/// A body that never ends, and says `dropped` on `said` once it is dropped.
+fn held_body(said: mpsc::UnboundedSender<&'static str>) -> Body {
+    let held = stream::unfold(Dropped(said), |guard| async move {
+        std::future::pending::<()>().await;
+
+        Some((Ok::<_, io::Error>(String::new()), guard))
+    });
+
+    Body::from_stream(held)
+}
+
 /// A text of one chunk, then nothing, for ever.
 async fn trickle() -> impl IntoResponse {
     let first = stream::once(async { Ok::<_, io::Error>("a".to_owned()) });
@@ -296,6 +329,52 @@ fn chain(error: &Error) -> Vec<String> {
 
 /// Counts the requests that reach it, as a middleware of the application's.
 struct Counting(Arc<AtomicU32>);
+
+/// A middleware that returns the answer once the server has buffered its whole body, `late` after it came.
+struct Late {
+    buffered: tokio::sync::Mutex<mpsc::UnboundedReceiver<&'static str>>,
+    late: Duration,
+}
+
+impl Late {
+    fn new(buffered: mpsc::UnboundedReceiver<&'static str>, late: Duration) -> Self {
+        Self {
+            buffered: tokio::sync::Mutex::new(buffered),
+            late,
+        }
+    }
+}
+
+impl Middleware for Late {
+    fn handle<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        request: reqwest::Request,
+        extensions: &'life1 mut Extensions,
+        next: reqwest_middleware::Next<'life2>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = reqwest_middleware::Result<reqwest::Response>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let answer = next.run(request, extensions).await?;
+
+            assert_eq!(self.buffered.lock().await.recv().await, Some("buffered"));
+
+            tokio::time::advance(self.late).await;
+
+            Ok(answer)
+        })
+    }
+}
 
 /// The signature reqwest-middleware's `Middleware` has, as the `async-trait` it is written with spells it out.
 impl Middleware for Counting {
@@ -821,4 +900,175 @@ async fn a_server_behind_a_pointer_is_where_its_api_is_served() {
     let server = Arc::into_inner(server).expect("the clients hold the server, not its `Arc`");
 
     server.stop().await;
+}
+
+/// On a runtime of one thread whose time is paused, as the server's: time passes only as the test says.
+#[tokio::test(start_paused = true)]
+async fn a_body_read_past_the_deadline_is_a_timeout_though_its_chunks_are_ready() {
+    let (buffered, told) = mpsc::unbounded_channel();
+    let (router, _, _) = router();
+    let router = router.route(
+        "/buffered",
+        get(move || {
+            let buffered = buffered.clone();
+
+            async move { buffered_text(buffered) }
+        }),
+    );
+    let server = server::builder().in_process_on(tokio::runtime::Handle::current(), router);
+    let site = client::builder()
+        .with(Late::new(told, LONG))
+        .with(client::timeout(SHORT))
+        .build::<Site>(&server)
+        .unwrap();
+
+    let error = site.files().buffered().await.unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Timeout, "{error:?}");
+}
+
+/// On a runtime of one thread whose time is paused, as the server's: time passes only as the test says.
+#[tokio::test(start_paused = true)]
+async fn an_answer_whose_head_comes_past_the_deadline_is_a_timeout_though_its_body_is_ready() {
+    let (buffered, told) = mpsc::unbounded_channel();
+    let (router, app, mut sayings) = router();
+    let (release, said) = (Arc::clone(&app.release), app.said.clone());
+    let router = router.route(
+        "/late",
+        get(move || {
+            let (buffered, release, said) = (buffered.clone(), Arc::clone(&release), said.clone());
+
+            async move {
+                let _ = said.send("late");
+
+                release.notified().await;
+
+                buffered_text(buffered)
+            }
+        }),
+    );
+    let server = server::builder().in_process_on(tokio::runtime::Handle::current(), router);
+    let site = client::builder()
+        .with(Late::new(told, Duration::ZERO))
+        .with(client::timeout(SHORT))
+        .build::<Site>(&server)
+        .unwrap();
+
+    let call = tokio::spawn(async move { site.files().late().await });
+
+    assert_eq!(sayings.recv().await, Some("late"));
+
+    // The handler answers once the deadline has passed, before the call sees it.
+    app.release.notify_one();
+    tokio::time::advance(LONG).await;
+
+    let error = call.await.unwrap().unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Timeout, "{error:?}");
+}
+
+#[tokio::test]
+async fn a_body_past_the_limit_is_refused_by_its_content_length_before_it_is_read() {
+    let (router, _, _) = router();
+    // The route never reads the body, which only a refusal by its `Content-Length` stops.
+    let router = router.route("/unread", post(|| async { (TEXT, "unread") }));
+    let server = server::builder()
+        .with(server::body_limit(8))
+        .in_process(router)
+        .unwrap();
+    let site = Site::client(&server).unwrap();
+    let note = NewNote {
+        text: "longer than the limit".to_owned(),
+    };
+
+    let error = site.files().unread(note).await.unwrap_err();
+
+    assert_eq!(
+        error.status(),
+        Some(StatusCode::PAYLOAD_TOO_LARGE),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_handler_sees_the_host_of_the_server() {
+    let (router, _, _) = router();
+    let router = router.route(
+        "/host",
+        get(|headers: HeaderMap| async move {
+            let host = headers
+                .get(HOST)
+                .map(|host| host.to_str().unwrap().to_owned());
+
+            (TEXT, host.unwrap_or_default())
+        }),
+    );
+    let server = server::builder().in_process(router).unwrap();
+    let site = Site::client(&server).unwrap();
+
+    let host = site.files().host().await.unwrap();
+
+    assert_eq!(*host, *"in-process.invalid");
+}
+
+#[tokio::test]
+async fn an_answer_with_no_content_has_no_body_whatever_its_route_gives() {
+    let (router, app, mut sayings) = router();
+    let said = app.said.clone();
+    let router = router
+        .route(
+            "/no-content",
+            get(|| async { (StatusCode::NO_CONTENT, "forbidden") }),
+        )
+        .route(
+            "/not-modified-held",
+            get(move || {
+                let said = said.clone();
+
+                async move { (StatusCode::NOT_MODIFIED, held_body(said)) }
+            }),
+        );
+    let server = server::builder().in_process(router).unwrap();
+    let site = Site::client(&server).unwrap();
+
+    let said = site.files().no_content().await.unwrap();
+    let said: Vec<u8> = said.map(|chunk| chunk.unwrap()).concat().await;
+    // A 304 is an error of the call, whose body, read for its problem, would never end.
+    let held = tokio::time::timeout(LONG, site.files().not_modified_held())
+        .await
+        .expect("the answer ends")
+        .unwrap_err();
+
+    assert!(said.is_empty(), "{said:?}");
+    assert_eq!(held.status(), Some(StatusCode::NOT_MODIFIED), "{held:?}");
+    assert_eq!(
+        tokio::time::timeout(LONG, sayings.recv()).await,
+        Ok(Some("dropped"))
+    );
+}
+
+#[tokio::test]
+async fn an_answer_to_a_head_has_no_body_whatever_its_route_gives() {
+    let (router, app, mut sayings) = router();
+    let said = app.said.clone();
+    let router = router.route(
+        "/held-text",
+        get(move || {
+            let said = said.clone();
+
+            async move { (TEXT, held_body(said)) }
+        }),
+    );
+    let server = server::builder().in_process(router).unwrap();
+    let site = Site::client(&server).unwrap();
+
+    tokio::time::timeout(LONG, site.files().held_text())
+        .await
+        .expect("the answer ends")
+        .unwrap();
+
+    assert_eq!(
+        tokio::time::timeout(LONG, sayings.recv()).await,
+        Ok(Some("dropped"))
+    );
 }
