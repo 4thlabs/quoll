@@ -8,7 +8,7 @@ it that the server streams in Markdown.
 This guide shows how the example is put together. [In a browser](client.md#in-a-browser) says what the client does
 in a browser, and nsh's own docs say how to write its views.
 
-## The three crates
+## The four crates
 
 The example is a workspace of its own, as an application is:
 
@@ -17,14 +17,79 @@ examples/nsh/
   api/      list-api      the contract and its types
   server/   list-server   list-api with the feature "server": the list, its changes and the summary
   app/      list-app      list-api with the feature "client": the app, native and web, with its nsh.json
+  list/     list          the one binary: the server alone, or the app's window
 ```
 
-The app depends on the contract with `client`, and on quoll with `client` too, for `client::follow`. It never links
-axum. The server never links nsh.
+The app is a library. It depends on the contract with `client`, and on quoll with `client` too, for
+`client::follow`. It never links axum. The server is a library too, and never links nsh. `nsh run`, `nsh package`
+and `nsh test` make their own runner of the app, and never run the binary.
+
+## One binary, three uses
+
+The binary `list` runs the example outside nsh's tools. Its command line is written with clap:
+
+```bash
+list serve [--address 127.0.0.1:8080] [--page DIR] [--cors ORIGIN,...]
+list window [--mcp-port 8791]
+list window --server URL
+```
+
+- `list serve` is the server alone, with no window. It serves the api over the network, and the page when `--page`
+  names it. `--cors` lists the origins of pages that call the api from another origin.
+- `list window` opens the app's window on a server in its process, made by `server::Builder::in_process`. The
+  window's client calls it with no port. Its handlers run on the server's own threads, never on nsh's, and its list
+  is in memory. The same router is served as MCP tools on 127.0.0.1, so that an agent of the machine reads and
+  changes the list that the window shows.
+- `list window --server URL` opens the window on a server that runs elsewhere, as one that `list serve` runs. It
+  serves no tools, and `--server` cannot go with `--mcp-port`. The client is made before the window opens, so a URL
+  that is not one fails at once.
+
+In a browser, the page calls its server over the network, as [The server's address](#the-servers-address) says.
+
+The window is behind the feature `window`, which is not a default. It pulls nsh's platform crate of the system: GTK
+4 on Linux. Without it, `list` builds and runs on a machine with no display and no GTK, as a container, and
+`list window` says how to build it:
+
+```bash
+cargo run -p list --features window -- window
+```
+
+A container builds the server alone and serves the page that `cargo quoll build` makes:
+
+```bash
+cargo build --release --locked -p list
+target/release/list serve --address 0.0.0.0:8080 --page app/dist/List
+```
+
+The MCP endpoint of `list window` is at `http://127.0.0.1:8791/mcp`, with no token. It allows no origin: a browser
+sends one with each call, so no page calls the tools, whatever name it reaches the port by. A port that another
+program holds stops the launch, with an error that names `--mcp-port`. An agent adds it once, as Claude Code does:
+
+```bash
+claude mcp add --transport http list http://127.0.0.1:8791/mcp
+```
+
+[`examples/nsh/list/src/local.rs`](../../examples/nsh/list/src/local.rs)
+
+```rust,ignore
+pub fn start(mcp_port: u16) -> anyhow::Result<Local> {
+    let api = list_server::router(list_server::PAUSE);
+    let server = server::builder()
+        .with(server::trace())
+        .in_process(api.clone())?;
+    let mcp = mcp::serve(server.runtime(), mcp_port, api)?;
+
+    Ok(Local { server, mcp })
+}
+```
+
+The endpoint runs on `server.runtime()`, the server's own runtime, with no shutdown of its own: Ctrl-C stays the
+window's, and the endpoint stops with the process. `main` is no `#[tokio::main]`, as the window holds the main thread
+until it is closed. `list serve` makes its own runtime.
 
 ## The server's address
 
-The app makes its client once, as it starts. The address comes from one function:
+The app makes its client once, as it starts. The client comes from one function:
 
 [`examples/nsh/app/src/address.rs`](../../examples/nsh/app/src/address.rs)
 
@@ -43,12 +108,25 @@ pub(crate) async fn connect() -> Result<ApiClient, String> {
 }
 ```
 
-`LIST_URL` is read when the app is built. `cargo quoll dev` sets it, as nsh's dev server serves the page on a port of
-its own. Without it, the app calls the origin of its page, which is the server's in a release. A native app built
-without `LIST_URL` has no page, and shows the error that names it.
+`list window` gives the app its client before the window opens, with `list_app::launched_with`. nsh gives the root of
+a window no other way in: the root takes no props but JSON values, a context would need the same global above the
+root, and the options of a launch are JSON. So one static holds it, `LAUNCHED`, which nothing else sets:
 
-The root component holds the client in a `resource`, and hands it to the screen once it is made. Nothing keeps it in
-a static.
+[`examples/nsh/app/src/address.rs`](../../examples/nsh/app/src/address.rs)
+
+```rust,ignore
+pub fn launched_with(api: ApiClient) -> Result<(), String> {
+    LAUNCHED
+        .set(api)
+        .map_err(|_| "the app has a client already: `launched_with` is called once".into())
+}
+```
+
+Else, `LIST_URL` is read when the app is built. `cargo quoll dev` sets it, as nsh's dev server serves the page on a
+port of its own. Without it, the app calls the origin of its page, which is the server's in a release. A native app
+that `nsh run` runs without `LIST_URL` has no page, and shows the error that names it.
+
+The root component holds the client in a `resource`, and hands it to the screen once it is made.
 
 ## The contract's client, not `fetch`
 
@@ -164,7 +242,8 @@ page never holds more than two streams: the list's and the summary's.
 ## The config of `cargo quoll`
 
 The config is in the workspace's `Cargo.toml`. It has no `api`: the app calls the contract's own client, and nothing
-reads the OpenAPI document. `web.dev` and `web.build` are nsh's commands.
+reads the OpenAPI document. The server is the binary `list`, started with `args`: `list serve`, which `cargo quoll`
+builds with no feature, so with no window. `web.dev` and `web.build` are nsh's commands.
 
 [`examples/nsh/Cargo.toml`](../../examples/nsh/Cargo.toml)
 
@@ -188,7 +267,8 @@ env = { LIST_URL = "http://127.0.0.1:8080" }
 ```
 
 In development, `cargo quoll dev` runs the server and `nsh run`. A change to the server or the contract rebuilds and
-restarts the server. nsh rebuilds the app and reloads the page when its sources change. The page is at
+restarts the server. nsh rebuilds the app and reloads the page when its sources change. As `list` depends on
+`list-app`, a change to the app restarts the server too, and its list in memory starts empty. The page is at
 `http://127.0.0.1:8790/`:
 
 ```bash
@@ -199,7 +279,7 @@ cargo quoll dev
 ## A release on one origin
 
 `cargo quoll build` runs `nsh package`, which writes the page to `app/dist/List`, a folder named after the app in
-`nsh.json`. The server serves it beside the api, so the page calls its own origin with no CORS:
+`nsh.json`. `list serve --page` serves it beside the api, so the page calls its own origin with no CORS:
 
 [`examples/nsh/list/src/serve.rs`](../../examples/nsh/list/src/serve.rs)
 
@@ -213,7 +293,7 @@ cargo quoll dev
 ```bash
 cd examples/nsh
 cargo quoll build
-LIST_PAGE=app/dist/List cargo run -p list-server
+cargo run -p list -- serve --page app/dist/List
 ```
 
 ## Tests
@@ -234,6 +314,11 @@ of that origin, as in a release:
 
 They are built without `LIST_URL`, and `cargo test` in `examples/nsh` runs them. They need no browser and no web
 tools.
+
+The binary's tests run with no window and no GTK. Its unit tests check the command line, the MCP endpoint, and that
+the window's title and id are those of `nsh.json`. `list/tests/window.rs` opens the app headless on the server in
+process, the one test of its binary to call `launched_with`, and sees an item that an agent adds through the MCP
+endpoint. The window itself is built with the feature `window`, which only CI's job `nsh` lints, on GTK 4.
 
 The page that `cargo quoll build` makes has a test of its own in a real browser, `server/tests/browser.rs`. It serves
 the page and the api on port 0, opens the page in a headless Chrome and drives it through Chrome's DevTools protocol.

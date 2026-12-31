@@ -1,6 +1,7 @@
 //! The app of the nsh example: the shared list, live, and an answer about it that comes as Markdown, piece by piece.
-//! One source for the native platforms and the web, on the contract's own client. `nsh run` makes the runner of each
-//! target, and mounts [`App`], which `nsh.json` names.
+//! One source for the native platforms and the web, on the contract's own client. `nsh run`, `nsh package` and
+//! `nsh test` make the runner of each target, and mount [`App`], which `nsh.json` names. The binary `list` opens it in a
+//! window, with the client that [`launched_with`] gives it.
 
 mod address;
 mod app;

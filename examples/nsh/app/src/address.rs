@@ -34,9 +34,9 @@ pub(crate) async fn connect() -> Result<ApiClient, String> {
     Api::client(&address).map_err(|error| error.to_string())
 }
 
-/// `LIST_URL` when the app was built with it, as `cargo quoll dev` builds it. Else the origin of the page that
-/// serves it, as the server serves the page `cargo quoll build` makes. Else there is no server to call: on a native
-/// platform, an app built without `LIST_URL`.
+/// The address of an app that `list window` did not launch: `LIST_URL` when the app was built with it, as
+/// `cargo quoll dev` builds it. Else the origin of the page that serves it, as `list serve --page` serves the page
+/// `cargo quoll build` makes. Else there is no server to call: an app that `nsh run` runs natively without `LIST_URL`.
 fn address(built: Option<&str>, page: Option<&str>) -> Result<String, String> {
     if let Some(built) = built {
         return Ok(built.to_owned());

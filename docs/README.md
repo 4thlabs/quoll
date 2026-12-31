@@ -22,7 +22,7 @@ In reading order:
 | [OpenAPI](guides/openapi.md)                 | `Api::openapi()`, what the document holds, schema names, contracts that are only called  |
 | [TypeScript](guides/typescript.md)           | `cargo quoll gen`, `build` and `dev`, a generator, orval's mutator, streams, Next.js, CI |
 | [Agents](guides/agents.md)                   | routes as tools: an LLM API's list and calls, MCP over HTTP or stdio, sign-in, origins   |
-| [An app in nsh](guides/nsh.md)               | an app in Rust, native and web, on the contract's client: its streams, dev and release   |
+| [An app in nsh](guides/nsh.md)               | an app in Rust, native and web, on the contract's client: streams, one binary, release   |
 
 The Rust blocks of the guides are compiled and run as the doctests of the crate `quoll-guides`, in `guides/`:
 
