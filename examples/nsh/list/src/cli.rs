@@ -88,6 +88,17 @@ mod tests {
     }
 
     #[test]
+    fn a_window_takes_the_url_of_another_server() {
+        let Command::Window(window) =
+            Cli::parse_from(["list", "window", "--server", "http://127.0.0.1:8080"]).command
+        else {
+            panic!("`list window` is the window");
+        };
+
+        assert_eq!(window.server.as_deref(), Some("http://127.0.0.1:8080"));
+    }
+
+    #[test]
     fn the_flags_have_their_defaults() {
         let Command::Window(window) = Cli::parse_from(["list", "window"]).command else {
             panic!("`list window` is the window");
