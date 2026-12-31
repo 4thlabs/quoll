@@ -569,6 +569,14 @@ rewrites `Host` gives OAuth's metadata a URL the client refuses, and sign-in fai
 
 The endpoint checks no `Host`: a public server is called by its own name.
 
+### Beside a server in process
+
+An app that serves its api [in the process](server.md#in-process) serves the tools of the same router to the agents
+of the machine on a port of 127.0.0.1, spawned on `server.runtime()`. The agent and the app then share the router's
+state. Any program of the machine can call that port: an app whose data is sensitive protects its routes with
+`#[auth(Bearer)]`, and refuses the pages of a browser with [`allowed_origins`](#the-origin-of-a-page) given no
+origin.
+
 ## Signing in
 
 An MCP client signs its user in with OAuth when an exposed route takes an `openid` scheme:

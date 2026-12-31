@@ -669,6 +669,127 @@ async fn main() -> std::io::Result<()> {
 Once a server has listened to Ctrl-C and `SIGTERM`, tokio keeps handling them: the process does not get their default
 action back when the server returns.
 
+## In process
+
+A desktop app, or a command line, that holds its server needs no port. A port of localhost is open to every process
+of the user, and to the pages of a browser. `.in_process(router)` serves the router in the process, in the place of an
+address. The contract's client takes the server in the place of its URL: `Api::client(&server)`, or
+`client::builder().build::<Api>(&server)`.
+
+It needs the feature `in-process`, which turns on `server` and `client`. It does not build for wasm32: an app that
+also builds for a browser turns it on for the other targets alone.
+
+```toml
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.19.0", features = ["in-process"] }
+```
+
+```rust
+use std::time::Duration;
+
+use quoll::{Response, Result, client, server};
+
+quoll::api! {
+    pub api Api = "/api";
+
+    pub group Notes {
+        GET "/notes" => list() -> Vec<String>;
+    }
+}
+
+struct App;
+
+impl NotesServer for App {
+    async fn list(&self) -> Result<Response<Vec<String>>> {
+        Ok(Response::new(vec!["Milk".into()]))
+    }
+}
+
+#[tokio::main]
+async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let router = Api::router(ApiServices { notes: App });
+    let server = server::builder()
+        .with(server::request_id())
+        .grace(Duration::from_secs(2))
+        .in_process(router)?;
+
+    let api = Api::client(&server)?;
+
+    assert_eq!(api.notes().list().await?, ["Milk"]);
+
+    let traced = client::builder()
+        .with(client::trace())
+        .build::<Api>(&server)?;
+
+    assert_eq!(traced.notes().list().await?, ["Milk"]);
+
+    server.stop().await;
+    Ok(())
+}
+```
+
+`in_process` makes a tokio runtime of its own, whose threads are named `quoll-in-process`. Its only error is a runtime
+that cannot be made. `.in_process_on(handle, router)` serves on a runtime of the app's instead, as `serve_on` stands
+beside `serve`, and cannot fail:
+
+```rust,no_run
+# use quoll::server;
+# fn router() -> axum::Router { axum::Router::new() }
+# async fn run() {
+let server = server::builder().in_process_on(tokio::runtime::Handle::current(), router());
+# }
+```
+
+Each call runs on the server's runtime, never on the caller's threads: the handler, and the stream of its answer. The
+chunks of a stream wait for the caller, 16 at most.
+
+What applies in process, as over HTTP:
+
+- The layers of the builder, quoll's and the app's, and its page.
+- The middleware of the client. The server's own goes last in the chain, whatever the order they are given in.
+- The client's deadlines, `client::timeout` and `Call::timeout`, which fail a slow call with `ErrorKind::Timeout`.
+- Redirects, which the client follows ten times at most, or as `client::redirects(n)` says. A redirect to another
+  origin fails the call: the server answers its own URL alone.
+- A call given up stops its handler, and an answer dropped stops its stream. A handler or a stream that panics is an
+  error of the call.
+
+What does not apply:
+
+- `.shutdown(signal)`, Ctrl-C and `SIGTERM`: the app stops the server itself.
+- `.send_timeout(duration)`: there is no socket.
+- The check that the page's directory holds an `index.html`. Its files are served all the same.
+- The settings of reqwest's own client, such as its proxy and its TLS.
+- A route `-> TcpTunnel`. A tunnel needs a connection, and its call fails with an error that says so.
+
+### The stop
+
+`server.stop().await` stops the server with the builder's grace, 5 s unless `.grace(duration)` says otherwise. A call
+that begins after it fails with an error of `ErrorKind::Middleware`, which `client::retry` does not try again. The
+`Events` in flight end at once, as on a [shutdown](#shutdown). The other calls and streams are waited for up to the
+grace, then cut, which is logged at `WARN`. The server's own runtime then ends. A runtime given is left running.
+
+The server lives as long as its last holder: the server itself, a client of it, or the body of an answer. Dropped
+with no stop, it cuts every call and every stream at once, with no grace. The drop never waits, so it may happen
+anywhere, on a thread of a tokio runtime too.
+
+### Beside the server
+
+A task of the app's runs on `server.runtime()`, the server's runtime, once the server is made: a job that the app
+starts, or the [MCP endpoint](agents.md#beside-a-server-in-process) of the same router, for the agents of the machine.
+
+```rust,no_run
+# use quoll::server;
+# fn router() -> axum::Router { axum::Router::new() }
+# fn main() -> std::io::Result<()> {
+let server = server::builder().in_process(router())?;
+
+server.runtime().spawn(async {
+    // A task of the app's, on the server's threads.
+});
+# Ok(())
+# }
+```
+
 ## Logs
 
 quoll logs through `tracing`. The errors it logs are fields, with their sources, as they were returned: a 500's cause,

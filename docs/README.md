@@ -13,7 +13,7 @@ In reading order:
 | -------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | [Getting started](guides/getting-started.md) | quoll from git, a first contract, its server and its client, and running them            |
 | [The contract](guides/contract.md)           | methods and paths, parameters, bodies, results, streams, groups, a tunnel, mistakes      |
-| [The server](guides/server.md)               | services, `ApiServices`, the builder and its layers, serving, the page and shutdown      |
+| [The server](guides/server.md)               | services, the builder and its layers, serving, the page, shutdown, a server in process   |
 | [The client](guides/client.md)               | the builder and its middleware, credentials, retries, streams, a Unix socket, a browser  |
 | [Authentication](guides/authentication.md)   | schemes, alternatives, optional credentials, scopes, cookies and their origin            |
 | [Errors](guides/errors.md)                   | `quoll::Error`, the problems a server answers, what a client sees                        |

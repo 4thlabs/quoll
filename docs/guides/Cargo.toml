@@ -10,9 +10,9 @@ publish = false
 path = "lib.rs"
 
 # The contract of `listed`, whose docs `cargo doc` checks; the doctests take it from here too, `mcp` for the agents
-# guide.
+# guide and `in-process` for the server guide.
 [dependencies]
-quoll = { path = "../../quoll", features = ["server", "client", "mcp"] }
+quoll = { path = "../../quoll", features = ["server", "client", "mcp", "in-process"] }
 
 [dev-dependencies]
 anyhow = "1"

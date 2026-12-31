@@ -212,6 +212,11 @@ fn spawned(forge: ForgeClient, repositories: Vec<(String, String)>) {
 `url` is the base of the server, such as `http://localhost:8080`. The client writes each route's path after it,
 including the api's prefix. Building fails on a URL that is not `http` or `https`, or that has a query.
 
+`Api::client` and `build` take the URL by reference: a `&str`, or a `&` to a `String`, a `Cow<str>`, or std's pointers
+to one, such as an `Arc<String>` or a `MutexGuard<String>`. A type of the app's own that derefs to a `str` is given
+as `&*url`. They also take `&server`, a server in the process, with the feature `in-process`: see
+[the server guide](server.md#in-process). `Api::client_with` takes a `&str` alone.
+
 `build_http()` gives the `ClientWithMiddleware` itself. One of them can serve the clients of several contracts, which
 then share their connections.
 
