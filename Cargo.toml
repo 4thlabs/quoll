@@ -15,7 +15,7 @@ exclude = [
 resolver = "3"
 
 [workspace.package]
-version = "0.19.0"
+version = "0.20.0"
 edition = "2024"
 # The oldest Rust that builds and tests the crates. quoll-cli's watcher, notify-types, needs 1.91, and so does the
 # code the macro writes, which calls `TypeId::of` in a constant. It is raised only in a minor version.

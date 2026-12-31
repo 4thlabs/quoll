@@ -12,10 +12,12 @@ quoll is used from git, at a version's tag:
 
 ```toml
 [dependencies]
-quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.19.0" }
+quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.20.0" }
 ```
 
 ## [Unreleased]
+
+## [0.20.0] - 2026-12-31
 
 ### Added
 
@@ -26,8 +28,8 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.19.0" }
 
 ### Changed
 
-- **`Api::client` and `client::Builder::build`** take an `impl client::Served` in the place of `&str`: write `&*url` for
-  a type that derefs to `str` or a generic `&U`, and a closure for a `fn(&str)` ([#225](https://github.com/4thlabs/quoll/issues/225)).
+- **Breaking: `Api::client` and `client::Builder::build`** take an `impl client::Served`, not `&str`: write `&*url` for a
+  type that derefs to `str` or a generic `&U`, and a closure for a `fn(&str)` ([#225](https://github.com/4thlabs/quoll/issues/225)).
 
 ## [0.19.0] - 2026-12-28
 
@@ -291,7 +293,8 @@ keeps a frontend in sync with it. It needs Rust 1.91 or later.
 - **Serving the page**: `server::builder().page(dir)` serves a built page beside the api, on one origin. A page's
   router gets `index.html` for its paths, and the files Vite names by their hash are cached for a year.
 
-[Unreleased]: https://github.com/4thlabs/quoll/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/4thlabs/quoll/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/4thlabs/quoll/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/4thlabs/quoll/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/4thlabs/quoll/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/4thlabs/quoll/compare/v0.16.0...v0.17.0

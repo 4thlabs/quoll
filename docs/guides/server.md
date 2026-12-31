@@ -681,7 +681,7 @@ also builds for a browser turns it on for the other targets alone.
 
 ```toml
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.19.0", features = ["in-process"] }
+quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.20.0", features = ["in-process"] }
 ```
 
 ```rust
