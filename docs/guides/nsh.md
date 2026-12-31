@@ -29,8 +29,13 @@ The app makes its client once, as it starts. The address comes from one function
 [`examples/nsh/app/src/address.rs`](../../examples/nsh/app/src/address.rs)
 
 ```rust,ignore
-/// The client of the server: at the address the app was built with, else at the origin of its page.
+/// The client of the server: the one the app was launched with, else at the address it was built with, else at the
+/// origin of its page.
 pub(crate) async fn connect() -> Result<ApiClient, String> {
+    if let Some(api) = LAUNCHED.get() {
+        return Ok(api.clone());
+    }
+
     let page = app_url().await;
     let address = address(option_env!("LIST_URL"), page.as_deref())?;
 
@@ -164,17 +169,17 @@ reads the OpenAPI document. `web.dev` and `web.build` are nsh's commands.
 [`examples/nsh/Cargo.toml`](../../examples/nsh/Cargo.toml)
 
 ```toml
-# Run by `cargo quoll dev`, ready once its url accepts a connection. The page of nsh's dev server is of another
-# origin, which LIST_CORS lets call the api.
+# Run by `cargo quoll dev`, ready once its url accepts a connection: `list serve`, the server alone, built without the
+# feature `window`. The page of nsh's dev server is of another origin, which `--cors` lets call the api.
 [[workspace.metadata.quoll.server]]
-package = "list-server"
+package = "list"
 url = "http://127.0.0.1:8080"
-env = { LIST_CORS = "http://127.0.0.1:8790,http://localhost:8790" }
+args = ["serve", "--cors", "http://127.0.0.1:8790,http://localhost:8790"]
 
 # The app: `dev` runs beside the server in `cargo quoll dev`, its page at http://127.0.0.1:8790/, and `build` in
 # `cargo quoll build`, which writes the page to `app/dist/List`, both in `dir`. `env` is set for `dev` alone: the app
-# built with LIST_URL calls the server there, and one built without it calls its page's origin, which the server
-# serves in a release.
+# built with LIST_URL calls the server there, and one built without it calls its page's origin, which
+# `list serve --page app/dist/List` serves in a release.
 [workspace.metadata.quoll.web]
 dir = "app"
 dev = ["nsh", "run", "--target", "web", "--port", "8790", "--auto-reload"]
@@ -196,13 +201,13 @@ cargo quoll dev
 `cargo quoll build` runs `nsh package`, which writes the page to `app/dist/List`, a folder named after the app in
 `nsh.json`. The server serves it beside the api, so the page calls its own origin with no CORS:
 
-[`examples/nsh/server/src/main.rs`](../../examples/nsh/server/src/main.rs)
+[`examples/nsh/list/src/serve.rs`](../../examples/nsh/list/src/serve.rs)
 
 ```rust,ignore
-    if let Some(page) = std::env::var_os("LIST_PAGE") {
-        println!("the page of {} at http://127.0.0.1:8080/", page.display());
-        server = server.page(page);
-    }
+        if let Some(page) = args.page {
+            println!("the page of {} at http://{}/", page.display(), args.address);
+            server = server.page(page);
+        }
 ```
 
 ```bash

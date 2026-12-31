@@ -6,6 +6,7 @@ mod address;
 mod app;
 mod screen;
 
+pub use address::launched_with;
 pub use app::App;
 
 /// The app's components, for `nsh`, which describes them, and for a TSX entry, which would import them.

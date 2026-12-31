@@ -1,9 +1,33 @@
+use std::sync::OnceLock;
+
 use list_api::{Api, ApiClient};
 use nsh_core::prelude::app_url;
 use url::Url;
 
-/// The client of the server: at the address the app was built with, else at the origin of its page.
+/// The client that the binary `list` gives the app before it opens the window: of the server in its process, or of one
+/// that runs elsewhere. A static, as nsh gives the root of a window no other way in: [`App`](crate::App) takes no
+/// props but JSON values, a context would need the same global above the root, and the options of a launch are JSON.
+/// `nsh run`, `nsh package` and the web make their own runner, which never sets it.
+static LAUNCHED: OnceLock<ApiClient> = OnceLock::new();
+
+/// Gives the app `api`, the client it calls, before the window that shows it opens.
+///
+/// # Errors
+///
+/// When the app has a client already: it is launched once.
+pub fn launched_with(api: ApiClient) -> Result<(), String> {
+    LAUNCHED
+        .set(api)
+        .map_err(|_| "the app has a client already: `launched_with` is called once".into())
+}
+
+/// The client of the server: the one the app was launched with, else at the address it was built with, else at the
+/// origin of its page.
 pub(crate) async fn connect() -> Result<ApiClient, String> {
+    if let Some(api) = LAUNCHED.get() {
+        return Ok(api.clone());
+    }
+
     let page = app_url().await;
     let address = address(option_env!("LIST_URL"), page.as_deref())?;
 

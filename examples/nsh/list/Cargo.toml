@@ -1,0 +1,48 @@
+[package]
+name = "list"
+description = "The one binary of the nsh example: the server alone, or the app's window, on its server in process or on another"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+# The window, through nsh's platform crate of the system: GTK 4 on Linux. Without it, `list serve` builds and runs on a
+# machine with no display, as a container, and `list window` says how to build it.
+window = ["dep:nsh-platform-linux", "dep:nsh-platform-macos", "dep:nsh-platform-windows"]
+
+[dependencies]
+anyhow = "1"
+# The type of the router that the server in process and the MCP endpoint share.
+axum = { version = "0.8", default-features = false }
+clap = { version = "4", features = ["derive"] }
+list-api = { path = "../api", features = ["client"] }
+list-app = { path = "../app" }
+list-server = { path = "../server" }
+quoll = { workspace = true, features = ["in-process", "mcp"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# The features of the runner that `nsh run` builds for a Rust app, those that this app uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "0.12.0", default-features = false, features = ["svg", "net"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.12.0", default-features = false, features = ["svg"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.12.0", default-features = false, features = ["svg", "net"], optional = true }
+
+[dev-dependencies]
+# The MCP endpoint called as an agent and as a page would call it.
+reqwest = { version = "0.13", default-features = false }
+# The title and the id of the window, checked against `app/nsh.json`.
+serde_json = "1"
+# The app on nsh's headless engine, on its server in process.
+nsh-engine = "0.12.0"
+nsh-testing = "0.12.0"
+tokio = { version = "1", features = ["macros"] }
+
+[lints]
+workspace = true
