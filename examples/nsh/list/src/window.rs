@@ -10,7 +10,7 @@ use crate::{Window, local};
 /// The title of the window, the `name` of `app/nsh.json`, as `nsh run` names the window.
 pub const TITLE: &str = "List";
 
-/// The id of the app, the `id` of `app/nsh.json`, which Linux and Windows give the window.
+/// The id of the app, the `id` of `app/nsh.json`, which each system gives the window.
 pub const APP_ID: &str = "dev.quoll.examples.list";
 
 /// What `list window` says in a binary built without the window.
@@ -43,7 +43,7 @@ pub fn window(args: Window) -> anyhow::Result<ExitCode> {
     };
 
     // The client is made before the window opens: a URL that is not one fails here.
-    let (api, local) = match args.server {
+    let (api, _local) = match args.server {
         Some(url) => (Api::client(&url)?, None),
         None => {
             let local = local::start(args.mcp_port)?;
@@ -55,11 +55,9 @@ pub fn window(args: Window) -> anyhow::Result<ExitCode> {
 
     list_app::launched_with(api).map_err(anyhow::Error::msg)?;
 
-    let code = open();
-
-    // The server in process lives until the window is closed: its drop then cuts what still runs.
-    drop(local);
-    Ok(code)
+    // The server in process and its MCP endpoint live as long as `_local`, until the window is closed: the end of the
+    // process then stops them, as the client that the app holds keeps the server.
+    Ok(open())
 }
 
 #[cfg(feature = "window")]
@@ -70,7 +68,6 @@ fn open() -> ExitCode {
         platform::AppSource::Rust(platform::Root::of::<list_app::App>()),
         platform::AppOptions {
             title: TITLE.to_owned(),
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: APP_ID.to_owned(),
             size: (480, 640),
             ..Default::default()

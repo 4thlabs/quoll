@@ -257,7 +257,7 @@ jobs:
   nsh:
     runs-on: ubuntu-latest
     # The version, the digest of its nsh-linux-x86_64.tar.gz and the nsh-* dependencies of examples/nsh/app/Cargo.toml
-    # change together.
+    # and examples/nsh/list/Cargo.toml (nsh-base, nsh-core, nsh-engine, nsh-testing and nsh-platform-*) change together.
     env:
       NSH_VERSION: 0.12.0
       NSH_SHA256: 51bfac1ad4a0cda659142aa786fb90de2f141ef26c8c93571348c13a9a693cb0

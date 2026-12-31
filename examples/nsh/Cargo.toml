@@ -1,5 +1,5 @@
-# The nsh example, a workspace of its own as an application's is: its contract, its server, and its app in nsh,
-# native and web from one source.
+# The nsh example, a workspace of its own as an application's is: its contract, its server, its app in nsh, native and
+# web from one source, and `list`, the one binary that serves the api or opens the app's window.
 [workspace]
 members = ["api", "server", "app", "list"]
 resolver = "3"

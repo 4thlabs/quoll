@@ -285,7 +285,7 @@ cargo quoll dev
 
 ```rust,ignore
         if let Some(page) = args.page {
-            println!("the page of {} at http://{}/", page.display(), args.address);
+            tracing::info!("the page of {} at http://{}/", page.display(), args.address);
             server = server.page(page);
         }
 ```

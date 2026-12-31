@@ -24,7 +24,7 @@ pub fn serve(args: Serve) -> anyhow::Result<()> {
         // A release names `app/dist/List`, the page that `cargo quoll build` makes, in a folder named after the app,
         // to serve it beside the api on one origin, with no CORS.
         if let Some(page) = args.page {
-            println!("the page of {} at http://{}/", page.display(), args.address);
+            tracing::info!("the page of {} at http://{}/", page.display(), args.address);
             server = server.page(page);
         }
 

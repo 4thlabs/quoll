@@ -215,7 +215,8 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
   - The job `nsh`, which installs nsh's CLI from its release, checked against the digest that the workflow pins, and
     the web tools. It builds `cargo-quoll` at the root, runs clippy of the app for wasm32, installs GTK 4 and runs
     clippy of `list` with the feature `window`, then `cargo quoll build` in `examples/nsh`. Then it runs the browser
-    test of the packaged page in the runner's Chrome.
+    test of the packaged page in the runner's Chrome. Its `NSH_VERSION` and `NSH_SHA256` change with the nsh
+    dependencies of `examples/nsh/app/Cargo.toml` and `examples/nsh/list/Cargo.toml`.
   - The job `mirrors`, which checks that `quoll-macros/src/model/answers.txt` is a copy of quoll's
     `src/grammar/answers.txt`. The macro's mirror of quoll's grammar is tested on it, and each crate builds its tests
     from its own files: a change of one is copied to the other.
