@@ -11,20 +11,44 @@
 //! 3. **The cut** fills the shape: a window its items, an error its body read, no head yet the end's own answer, the
 //!    window's empty window or the deadline's 503.
 //!
+//! Each row measures from an instant taken before its call or its request is sent, so that no end comes earlier: a
+//! call ends no sooner than its end, exactly, as a timer never fires early and the call reads the clock against its
+//! end. The time has no upper bound but the waits that tell a call that never ends, 4.5 s and more: what the rule
+//! decides before the end, and that the end is not late, the route's witnesses show instead. They record whether the
+//! route gave its head, and whether its body was polled and ended. A row with an end gives its late head, and ends its
+//! body always ready, `MARGIN` after its end, counted from the route's own start: a late head the end cuts is never
+//! given, and a body always ready that it cuts never ends, so that an end later than the margin shows, and so does a
+//! reader that never yields. An output decided at the head never polls its body. An MCP server records when each
+//! request reaches its router, no earlier than its deadline's start: a server that starts its deadline late shows.
+//!
+//! On a slow machine the end may come before the call reaches what the rule decides first. The end's own outcome is
+//! then allowed only with the facts that prove it: nothing sent, at its end or later; in a handler, the layer's 503 to
+//! a handler whose call had not started, or whose route was still pending; the cut of a body that had not ended, at
+//! its end or later; over MCP, what a deadline started late gives.
+//!
+//! So no check depends on the speed of the machine, but for two assumptions on preemption. A thread is not preempted
+//! for longer than `MARGIN` between quoll's read of the clock against the end and its poll of the route just after
+//! it, or the late head or the body's end would come first. And none is preempted across a handler's deadline
+//! between the handler's read of the clock, as its call starts, and quoll's own: a call not sent fails its row then,
+//! which takes a handler that starts its call within that gap of its deadline.
+//!
 //! Each row runs on a thread and a runtime of its own, so that a row that never yields holds only itself; the rows of
 //! an entry run one after the other, the entries side by side. A call that has no end and never ends is not waited
 //! for: its rows are left out.
 
 #![cfg(feature = "mcp")]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::Path;
 use axum::response::Response;
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use http::request::Parts;
 use quoll::tools::Tools;
 use quoll::{Events, server};
@@ -43,12 +67,36 @@ quoll::api! {
 /// The window of a stream tool, in ms.
 const WINDOW: u64 = 300;
 
-/// When a late head comes, in ms: after every end.
+/// When a late head comes, in ms, for a call with no end and for a slow upload's call that is no stream.
 const LATE: u64 = 1500;
 
-/// How long a body always ready is ready, in ms, before it ends: past every end, so that a reader that never yields
-/// shows.
+/// How long a body always ready is ready, in ms, before it ends, for a call with no end and for the stuck client's
+/// items.
 const READY_FOR: u64 = 2000;
+
+/// How long after a row's end its late head comes and its body always ready ends, in ms, counted from the route's own
+/// start. The route starts after its end's start, and quoll reads the clock before each poll of it: on a correct quoll
+/// neither comes before the end, on any machine, and an end later than the margin lets them through. They come first
+/// only on a thread preempted for longer than the margin between quoll's read of the clock and its poll of the route.
+const MARGIN: u64 = 100;
+
+/// The deadline of the MCP server that answers before the body of a request, in ms.
+const PAST_DEADLINE: u64 = 200;
+
+/// When the body of `McpPast` comes after its head, in ms: past its deadline. A server that starts its deadline
+/// later than the body shows when the request reaches its router, and the row then lets its route run: the margin
+/// takes no bound on the server's speed.
+const PAST_BODY: u64 = 400;
+
+/// The deadline of the MCP server of a slow upload, in ms.
+const SLOW_DEADLINE: u64 = 2000;
+
+/// When the body of a slow upload comes after its head, in ms. Below `LATE` by 500 ms, so that the deadline, counted
+/// from the head, ends before the late head, and the late head comes before a deadline counted from the call: with
+/// `SLOW_DEADLINE - SLOW_BODY < LATE < SLOW_DEADLINE`, the late head tells the two counts apart. A server that starts
+/// its deadline later than `SLOW_BODY + LATE - SLOW_DEADLINE` after the head shows when the request reaches its
+/// router, and the row then lets the late head through.
+const SLOW_BODY: u64 = 1000;
 
 /// How a row's call is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,9 +109,10 @@ enum Entry {
     Past,
     /// A raw `tools/call` behind a `server::timeout` of this many ms.
     Mcp(u64),
-    /// MCP behind a deadline of 200 ms, the body sent 400 ms after the head: the layer answers its 503 first.
+    /// MCP behind a deadline of `PAST_DEADLINE`, the body sent `PAST_BODY` after the head: the layer answers its 503
+    /// first.
     McpPast,
-    /// MCP behind a deadline of 1 s, the body sent 600 ms after the head: 400 ms are left at the call.
+    /// MCP behind a deadline of `SLOW_DEADLINE`, the body sent `SLOW_BODY` after the head: 1 s is left at the call.
     SlowUpload,
     /// MCP, a stream tool with progress asked by a client that never reads.
     StuckClient,
@@ -107,7 +156,7 @@ enum Flow {
     Ends,
     /// A first chunk, then nothing more, ever.
     Coming,
-    /// Chunks always ready, for `READY_FOR`.
+    /// Empty chunks always ready, for `READY_FOR`.
     Ready,
     /// Items always ready, whose drop is recorded.
     Items,
@@ -123,14 +172,64 @@ struct Scenario {
     flow: Flow,
 }
 
-/// The scenario of each case, by its name, which the route reads from its path.
-static SCENARIOS: OnceLock<Mutex<HashMap<String, Scenario>>> = OnceLock::new();
+/// What a case's route did, as it did it: the witnesses of its row, which no machine's speed changes.
+#[derive(Debug, Default)]
+struct Witness {
+    /// The route returned its head.
+    head: AtomicBool,
+    /// Its body was polled.
+    polled: AtomicBool,
+    /// Its body gave its end, its `None`.
+    ended: AtomicBool,
+}
 
-/// The cases whose route ran.
-static SENT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+impl Witness {
+    fn seen(&self) -> Seen {
+        Seen {
+            head: self.head.load(Ordering::SeqCst),
+            polled: self.polled.load(Ordering::SeqCst),
+            ended: self.ended.load(Ordering::SeqCst),
+        }
+    }
+}
 
-/// What each handler's call gave, and how long it took, by case.
-static SLOTS: OnceLock<Mutex<HashMap<String, (quoll::tools::Output, Duration)>>> = OnceLock::new();
+/// What a row's witness held once its call had ended.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    head: bool,
+    polled: bool,
+    ended: bool,
+}
+
+/// A handler's call: when it started, then what it gave and when it returned.
+struct Call {
+    started: Instant,
+    given: Option<(quoll::tools::Output, Instant)>,
+}
+
+/// What a case's route does: its scenario, and in ms from its start, when its late head comes and when its body
+/// always ready ends.
+#[derive(Debug, Clone, Copy)]
+struct Case {
+    scenario: Scenario,
+    late: u64,
+    ready_for: u64,
+}
+
+/// Each case, by its name, which the route reads from its path.
+static CASES: OnceLock<Mutex<HashMap<String, Case>>> = OnceLock::new();
+
+/// When each MCP request reached its server's router, by the case its head names.
+static REACHED: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+/// When each case's route ran, for those that ran.
+static SENT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+/// The witness of each case's route.
+static WITNESSES: OnceLock<Mutex<HashMap<String, Arc<Witness>>>> = OnceLock::new();
+
+/// Each handler's call, by case.
+static CALLS: OnceLock<Mutex<HashMap<String, Call>>> = OnceLock::new();
 
 /// Who waits for the drop of a case's items, by case.
 static DROPPED: OnceLock<Mutex<HashMap<String, oneshot::Sender<Instant>>>> = OnceLock::new();
@@ -140,16 +239,26 @@ static KEPT: OnceLock<Mutex<Option<Parts>>> = OnceLock::new();
 
 static TOOLS: OnceLock<Tools> = OnceLock::new();
 
-fn scenarios() -> &'static Mutex<HashMap<String, Scenario>> {
-    SCENARIOS.get_or_init(Default::default)
+fn cases() -> &'static Mutex<HashMap<String, Case>> {
+    CASES.get_or_init(Default::default)
 }
 
-fn sent() -> &'static Mutex<HashSet<String>> {
+fn reached() -> &'static Mutex<HashMap<String, Instant>> {
+    REACHED.get_or_init(Default::default)
+}
+
+fn sent() -> &'static Mutex<HashMap<String, Instant>> {
     SENT.get_or_init(Default::default)
 }
 
-fn slots() -> &'static Mutex<HashMap<String, (quoll::tools::Output, Duration)>> {
-    SLOTS.get_or_init(Default::default)
+fn witness(case: &str) -> Arc<Witness> {
+    let mut witnesses = WITNESSES.get_or_init(Default::default).lock().unwrap();
+
+    Arc::clone(witnesses.entry(case.to_owned()).or_default())
+}
+
+fn calls() -> &'static Mutex<HashMap<String, Call>> {
+    CALLS.get_or_init(Default::default)
 }
 
 fn dropped() -> &'static Mutex<HashMap<String, oneshot::Sender<Instant>>> {
@@ -164,30 +273,46 @@ fn tools() -> &'static Tools {
     })
 }
 
-/// A body that gives `first`, then `chunk` always ready for `READY_FOR`, then `last`.
-fn ready(first: &'static [u8], chunk: &'static [u8], last: &'static [u8]) -> Body {
-    let start = Instant::now();
-    let ready = futures_util::stream::iter(std::iter::from_fn(move || {
-        (start.elapsed() < Duration::from_millis(READY_FOR)).then(|| Bytes::from_static(chunk))
-    }));
-    let all = futures_util::stream::once(async move { Bytes::from_static(first) })
-        .chain(ready)
-        .chain(futures_util::stream::once(async move {
-            Bytes::from_static(last)
-        }))
-        .map(Ok::<_, std::convert::Infallible>);
+/// `chunks` as a body whose polls and end `witness` records.
+fn witnessed(witness: Arc<Witness>, mut chunks: BoxStream<'static, Bytes>) -> Body {
+    let all = futures_util::stream::poll_fn(move |cx| {
+        witness.polled.store(true, Ordering::SeqCst);
+
+        let chunk = chunks.poll_next_unpin(cx);
+
+        if let Poll::Ready(None) = chunk {
+            witness.ended.store(true, Ordering::SeqCst);
+        }
+
+        chunk.map(|chunk| chunk.map(Ok::<_, std::convert::Infallible>))
+    });
 
     Body::from_stream(all)
 }
 
-/// A body that gives `first`, then nothing more, ever.
-fn coming(first: &'static [u8]) -> Body {
-    let all = futures_util::stream::once(async move {
-        Ok::<_, std::convert::Infallible>(Bytes::from_static(first))
-    })
-    .chain(futures_util::stream::pending());
+/// The chunks of a body whole at once: `whole`.
+fn whole(whole: &'static [u8]) -> BoxStream<'static, Bytes> {
+    futures_util::stream::iter([Bytes::from_static(whole)]).boxed()
+}
 
-    Body::from_stream(all)
+/// The chunks of a body that gives `first`, then empty chunks always ready for `ms`, then `last`. Empty, so that
+/// what a reader keeps stays small, however fast the machine spins.
+fn ready(first: &'static [u8], last: &'static [u8], ms: u64) -> BoxStream<'static, Bytes> {
+    let start = Instant::now();
+    let empties =
+        std::iter::from_fn(move || (start.elapsed() < Duration::from_millis(ms)).then(Bytes::new));
+    let all = std::iter::once(Bytes::from_static(first))
+        .chain(empties)
+        .chain(std::iter::once(Bytes::from_static(last)));
+
+    futures_util::stream::iter(all).boxed()
+}
+
+/// The chunks of a body that gives `first`, then nothing more, ever.
+fn coming(first: &'static [u8]) -> BoxStream<'static, Bytes> {
+    futures_util::stream::iter([Bytes::from_static(first)])
+        .chain(futures_util::stream::pending())
+        .boxed()
 }
 
 /// Says when it is dropped, to whoever waits for the drop of its case.
@@ -203,17 +328,30 @@ impl Drop for Guard {
 
 /// The route of every case: what its scenario says, once its head is due.
 async fn lab(Path(case): Path<String>) -> Response {
-    sent().lock().unwrap().insert(case.clone());
-    let scenario = scenarios().lock().unwrap()[&case];
+    sent().lock().unwrap().insert(case.clone(), Instant::now());
 
-    match scenario.head {
+    let this = cases().lock().unwrap()[&case];
+    let witness = witness(&case);
+
+    match this.scenario.head {
         Head::Now => {}
-        Head::Late => tokio::time::sleep(Duration::from_millis(LATE)).await,
+        Head::Late => tokio::time::sleep(Duration::from_millis(this.late)).await,
         Head::Never => std::future::pending::<()>().await,
     }
 
+    let response = respond(&case, this, Arc::clone(&witness));
+
+    witness.head.store(true, Ordering::SeqCst);
+    response
+}
+
+/// The answer of `this`, the case `case`, its body witnessed by `witness`.
+fn respond(case: &str, this: Case, witness: Arc<Witness>) -> Response {
+    let scenario = this.scenario;
+    let events = Some("text/event-stream");
+
     if scenario.flow == Flow::Items {
-        let guard = Guard(case.clone());
+        let guard = Guard(case.to_owned());
         let start = Instant::now();
         let items = futures_util::stream::iter(std::iter::from_fn(move || {
             (start.elapsed() < Duration::from_millis(READY_FOR))
@@ -221,41 +359,38 @@ async fn lab(Path(case): Path<String>) -> Response {
         }))
         .map(move |chunk| {
             let _ = &guard;
-            Ok::<_, std::convert::Infallible>(chunk)
+            chunk
         });
 
-        return answer(200, Some("text/event-stream"), Body::from_stream(items));
+        return answer(200, events, witnessed(witness, items.boxed()));
     }
 
     let problem = Some("application/problem+json");
-    let (status, content_type, body) = match (scenario.status, scenario.tool, scenario.kind) {
-        (Status::NoContent, ..) => (204, None, Body::empty()),
+    let json = Some("application/json");
+    let (status, content_type, chunks) = match (scenario.status, scenario.tool, scenario.kind) {
+        (Status::NoContent, ..) => (204, None, futures_util::stream::empty().boxed()),
         (Status::Error, ..) => match scenario.flow {
-            Flow::Ends => (500, problem, Body::from(r#"{"status":500}"#)),
+            Flow::Ends => (500, problem, whole(br#"{"status":500}"#)),
             Flow::Coming => (500, problem, coming(br#"{"status":500"#)),
-            _ => (500, problem, ready(br#"{"status":500"#, b" ", b"}")),
+            _ => (
+                500,
+                problem,
+                ready(br#"{"status":500"#, b"}", this.ready_for),
+            ),
         },
         (Status::Ok, Tool::Stream, Type::Its) => match scenario.flow {
-            Flow::Ends => (
-                200,
-                Some("text/event-stream"),
-                Body::from("data: 1\n\ndata: 2\n\n"),
-            ),
-            Flow::Coming => (200, Some("text/event-stream"), coming(b"data: 1\n\n")),
-            _ => (
-                200,
-                Some("text/event-stream"),
-                ready(b":\n\n", b":\n\n", b""),
-            ),
+            Flow::Ends => (200, events, whole(b"data: 1\n\ndata: 2\n\n")),
+            Flow::Coming => (200, events, coming(b"data: 1\n\n")),
+            _ => (200, events, ready(b":\n\n", b"", this.ready_for)),
         },
         (Status::Ok, ..) => match scenario.flow {
-            Flow::Ends => (200, Some("application/json"), Body::from("7")),
-            Flow::Coming => (200, Some("application/json"), coming(b"7")),
-            _ => (200, Some("application/json"), ready(b"7", b" ", b"")),
+            Flow::Ends => (200, json, whole(b"7")),
+            Flow::Coming => (200, json, coming(b"7")),
+            _ => (200, json, ready(b"7", b"", this.ready_for)),
         },
     };
 
-    answer(status, content_type, body)
+    answer(status, content_type, witnessed(witness, chunks))
 }
 
 /// An answer of `status`, of `content_type` when it has one.
@@ -299,7 +434,7 @@ fn arguments(tool: Tool, case: &str) -> Value {
     }
 }
 
-/// What a row observed, or expects.
+/// What a row observed.
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
     /// `{"items", "ended"}`, not an error: its count of items, and whether it ended.
@@ -310,6 +445,8 @@ enum Kind {
     Error(Option<u16>),
     /// An answer of the route's, not an error, its status, none over MCP.
     Answer(Option<u16>),
+    /// The layer's 503 to a handler, which gave back no output.
+    Layer503,
     /// No output in time.
     Hang,
     /// The route's body was dropped: the call ended.
@@ -336,27 +473,20 @@ fn kind_of(is_error: bool, status: Option<u16>, text: &str) -> Kind {
     }
 }
 
+/// What a row observed, its times from the start of its measures.
 #[derive(Debug, Clone)]
 struct Observed {
     kind: Kind,
+    /// When the call ended, unless it did not in time.
     elapsed: Option<Duration>,
-    sent: bool,
+    /// When the route ran, if it ran.
+    sent: Option<Duration>,
+    /// When a handler's call started, if it did.
+    call_started: Option<Duration>,
+    /// When an MCP request reached its server's router, no earlier than its deadline's start.
+    reached: Option<Duration>,
+    seen: Seen,
     text: String,
-}
-
-/// When the row's call should end: at once, at this many ms, or never.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum When {
-    Fast,
-    At(u64),
-    Never,
-}
-
-#[derive(Debug, Clone)]
-struct Expected {
-    kind: Kind,
-    when: When,
-    sent: bool,
 }
 
 /// What ends a call.
@@ -366,7 +496,8 @@ enum By {
     Deadline,
 }
 
-/// The call's end, rule 1: `None` for no end, `Some(None)` for an end already past, else when and by what.
+/// The call's end, rule 1, in ms from the start of the row's measures: `None` for no end, `Some(None)` for an end
+/// already past, else when and by what.
 fn end(entry: Entry, tool: Tool) -> Option<Option<(u64, By)>> {
     match (entry, tool) {
         (Entry::Free, Tool::Answer) => None,
@@ -381,113 +512,266 @@ fn end(entry: Entry, tool: Tool) -> Option<Option<(u64, By)>> {
         (Entry::Mcp(_), Tool::Stream) => Some(Some((WINDOW, By::Window))),
         // The layer answers its 503 before rmcp reads the request: no tool call starts.
         (Entry::McpPast, _) => Some(None),
-        (Entry::SlowUpload, Tool::Answer) => Some(Some((400, By::Deadline))),
-        (Entry::SlowUpload | Entry::StuckClient, Tool::Stream) => Some(Some((WINDOW, By::Window))),
+        // Counted from the head, which the measures start before.
+        (Entry::SlowUpload, Tool::Answer) => Some(Some((SLOW_DEADLINE, By::Deadline))),
+        // The window starts with the call, once the body has come.
+        (Entry::SlowUpload, Tool::Stream) => Some(Some((SLOW_BODY + WINDOW, By::Window))),
+        (Entry::StuckClient, Tool::Stream) => Some(Some((WINDOW, By::Window))),
         (Entry::StuckClient, Tool::Answer) => unreachable!("a stuck client calls a stream"),
     }
 }
 
-/// What the row gives, by rules 2 and 3.
-fn expected(entry: Entry, scenario: Scenario) -> Expected {
-    if entry == Entry::StuckClient {
-        return Expected {
-            kind: Kind::Dropped,
-            when: When::At(WINDOW),
-            sent: true,
-        };
+/// How long the call's end is after its own start, in ms: its end from the start of the measures, but for the window
+/// of a slow upload, which starts with the call once the body has come.
+fn span(entry: Entry, tool: Tool) -> Option<u64> {
+    let (ms, _) = end(entry, tool).flatten()?;
+
+    match (entry, tool) {
+        (Entry::SlowUpload, Tool::Stream) => Some(ms - SLOW_BODY),
+        _ => Some(ms),
+    }
+}
+
+/// The case of `scenario` called from `entry`: its late head and the end of its body always ready come `MARGIN`
+/// after the call's end, or at `LATE` and `READY_FOR` for a call with no end. A slow upload's late head keeps `LATE`,
+/// which tells a deadline counted from the head from one counted from the call.
+fn case_of(entry: Entry, scenario: Scenario) -> Case {
+    let witness_at = span(entry, scenario.tool).map(|span| span + MARGIN);
+
+    Case {
+        scenario,
+        late: match (entry, scenario.tool) {
+            (Entry::SlowUpload, Tool::Answer) => LATE,
+            _ => witness_at.unwrap_or(LATE),
+        },
+        ready_for: witness_at.unwrap_or(READY_FOR),
+    }
+}
+
+/// Whether the call of `scenario` from `entry` has no end and never ends: its row is left out.
+fn never_ends(entry: Entry, scenario: Scenario) -> bool {
+    end(entry, scenario.tool).is_none()
+        && (scenario.head == Head::Never || scenario.flow == Flow::Coming)
+}
+
+/// Whether `observed` is what the rule gives the call of `scenario` from `entry`: `Err` says what breaks it.
+fn check(entry: Entry, scenario: Scenario, observed: &Observed) -> Result<(), String> {
+    if observed.elapsed.is_none() {
+        return Err("no output in time".to_owned());
     }
 
+    let at_least = |ms| at_least(observed, ms);
+
+    if entry == Entry::StuckClient {
+        is(observed, &Kind::Dropped)?;
+
+        if observed.sent.is_none() || observed.seen.ended {
+            return Err("its items were not sent, or they ended".to_owned());
+        }
+
+        return at_least(WINDOW);
+    }
+
+    let end = match end(entry, scenario.tool) {
+        Some(None) => {
+            // A server that started its deadline later than the body's coming lets the route run: then the row tells
+            // only that nothing ends before the deadline.
+            let late_start = entry == Entry::McpPast
+                && observed.reached.is_some_and(|reached| {
+                    reached > Duration::from_millis(PAST_BODY - PAST_DEADLINE)
+                });
+
+            if !late_start {
+                if observed.sent.is_some() {
+                    return Err("its route ran, though its end had passed".to_owned());
+                }
+
+                is(observed, &Kind::Late503)?;
+            }
+
+            return match entry {
+                Entry::McpPast => at_least(PAST_DEADLINE),
+                _ => Ok(()),
+            };
+        }
+        end => end.flatten(),
+    };
+
+    let Entry::Handler(deadline) = entry else {
+        return check_end(entry, scenario, observed, end);
+    };
+    // A handler's deadline wins its window when the call starts less than a window before it: on a slow machine only,
+    // and only if the route ran that late, or not at all.
+    let late = observed
+        .sent
+        .is_none_or(|sent| sent + Duration::from_millis(WINDOW) > Duration::from_millis(deadline));
+
+    if observed.kind == Kind::Layer503 {
+        // tokio's timeout polls the handler before its own deadline: a call that has started gives its output first,
+        // but for a route still pending as the clock passes the deadline, in the few microseconds after quoll reads
+        // it, as `first` says.
+        let pending = scenario.head != Head::Now || scenario.flow == Flow::Coming;
+        let by_deadline = matches!(end, Some((_, By::Deadline))) || late;
+
+        if observed.call_started.is_some() && !(pending && by_deadline) {
+            return Err(
+                "the handler was dropped at its deadline after its call started".to_owned(),
+            );
+        }
+
+        return at_least(deadline);
+    }
+
+    let checked = check_end(entry, scenario, observed, end);
+
+    match (checked, end) {
+        (Err(error), Some((_, By::Window))) if late => {
+            check_end(entry, scenario, observed, Some((deadline, By::Deadline))).map_err(|_| error)
+        }
+        (checked, _) => checked,
+    }
+}
+
+/// `check` of a call whose end is `end`.
+fn check_end(
+    entry: Entry,
+    scenario: Scenario,
+    observed: &Observed,
+    end: Option<(u64, By)>,
+) -> Result<(), String> {
+    let at_least = |ms| at_least(observed, ms);
     // Over MCP, the status is not in the result.
     let status = |code| match entry {
         Entry::Mcp(_) | Entry::McpPast | Entry::SlowUpload => None,
         _ => Some(code),
     };
-    let end = match end(entry, scenario.tool) {
-        Some(None) => {
-            return Expected {
-                kind: Kind::Late503,
-                when: When::Fast,
-                sent: false,
-            };
-        }
-        Some(Some(end)) => Some(end),
-        None => None,
-    };
-    let at_end = |kind: Kind| match end {
-        None => Expected {
-            kind: Kind::Hang,
-            when: When::Never,
-            sent: true,
-        },
-        Some((ms, _)) => Expected {
-            kind,
-            when: When::At(ms),
-            sent: true,
-        },
-    };
     // The end's own answer, before any head: the window's empty window, or the deadline's 503.
-    let unanswered = match end {
-        Some((_, By::Window)) => Kind::Window(0, false),
-        _ => Kind::Late503,
+    let unanswered = |by| match by {
+        By::Window => Kind::Window(0, false),
+        By::Deadline => Kind::Late503,
     };
+    let seen = observed.seen;
 
-    match scenario.head {
-        Head::Never => return at_end(unanswered),
-        Head::Late if end.is_some() => return at_end(unanswered),
-        Head::Late | Head::Now => {}
+    if observed.sent.is_none() {
+        // The end came before the call: nothing is sent, and the end's own answer comes.
+        let Some((ms, by)) = end else {
+            return Err("its route did not run, and its call has no end".to_owned());
+        };
+
+        if observed
+            .call_started
+            .is_some_and(|started| started < Duration::from_millis(ms))
+        {
+            return Err("its route did not run, though its call started before its end".to_owned());
+        }
+
+        is(observed, &unanswered(by))?;
+
+        return at_least(ms);
     }
 
-    let at_head = |kind: Kind| Expected {
-        kind,
-        when: match scenario.head {
-            Head::Late => When::At(LATE),
-            _ => When::Fast,
-        },
-        sent: true,
-    };
-    let whole = |kind: Kind| match end {
-        None => Expected {
-            kind,
-            when: When::At(READY_FOR),
-            sent: true,
-        },
-        Some(_) => at_end(kind),
+    // A slow upload's server that started its deadline late lets the late head of its call that is no stream through.
+    let head_may_come = (entry, scenario.tool) == (Entry::SlowUpload, Tool::Answer)
+        && observed.reached.is_some_and(|reached| {
+            reached > Duration::from_millis(SLOW_BODY + LATE - SLOW_DEADLINE)
+        });
+
+    match (scenario.head, end) {
+        (Head::Never | Head::Late, Some((ms, by))) if !seen.head => {
+            is(observed, &unanswered(by))?;
+
+            return at_least(ms);
+        }
+        (Head::Late, Some(_)) if head_may_come => at_least(SLOW_BODY + LATE)?,
+        (Head::Never | Head::Late, Some(_)) => {
+            return Err("its late head was given: the call ran past its end".to_owned());
+        }
+        (Head::Late, None) => at_least(LATE)?,
+        (Head::Now | Head::Never, _) => {}
+    }
+
+    if !seen.head {
+        return Err("its route ran, and gave no head".to_owned());
+    }
+
+    let done = match (scenario.status, scenario.tool, scenario.kind) {
+        (Status::NoContent, Tool::Stream, _) => Some(Kind::Window(0, true)),
+        (Status::NoContent, Tool::Answer, _) => Some(Kind::Answer(status(204))),
+        (Status::Ok, Tool::Stream, Type::Other) => Some(Kind::Error(status(200))),
+        _ => None,
     };
 
-    match (scenario.status, scenario.tool, scenario.kind, scenario.flow) {
-        (_, _, _, Flow::Items) => unreachable!("a stuck client's row"),
-        (Status::NoContent, Tool::Stream, ..) => at_head(Kind::Window(0, true)),
-        (Status::NoContent, Tool::Answer, ..) => at_head(Kind::Answer(status(204))),
-        (Status::Error, _, _, Flow::Ends) => at_head(Kind::Error(status(500))),
-        (Status::Error, _, _, Flow::Coming) => at_end(Kind::Error(status(500))),
-        (Status::Error, _, _, Flow::Ready) => whole(Kind::Error(status(500))),
-        (Status::Ok, Tool::Stream, Type::Other, _) => at_head(Kind::Error(status(200))),
-        (Status::Ok, Tool::Stream, Type::Its, Flow::Ends) => at_head(Kind::Window(2, true)),
-        (Status::Ok, Tool::Stream, Type::Its, Flow::Coming) => at_end(Kind::Window(1, false)),
-        (Status::Ok, Tool::Stream, Type::Its, Flow::Ready) => at_end(Kind::Window(0, false)),
-        (Status::Ok, Tool::Answer, _, Flow::Ends) => at_head(Kind::Answer(status(200))),
-        (Status::Ok, Tool::Answer, _, Flow::Coming) => at_end(Kind::Late503),
-        (Status::Ok, Tool::Answer, _, Flow::Ready) => match end {
-            None => whole(Kind::Answer(status(200))),
-            Some(_) => at_end(Kind::Late503),
-        },
+    if let Some(done) = done {
+        if seen.polled {
+            return Err("its body was read, though its head decided the output".to_owned());
+        }
+
+        return is(observed, &done);
+    }
+
+    // A stream's items in the body, of its type.
+    let items = match scenario.flow {
+        Flow::Ends => 2,
+        Flow::Coming => 1,
+        Flow::Ready | Flow::Items => 0,
+    };
+
+    if seen.ended {
+        if scenario.flow == Flow::Ready && end.is_some() {
+            return Err("its body always ready was read to its end, past the call's: a reader that never yields".to_owned());
+        }
+
+        let whole = match (scenario.status, scenario.tool) {
+            (Status::Error, _) => Kind::Error(status(500)),
+            (_, Tool::Stream) => Kind::Window(items, true),
+            (_, Tool::Answer) => Kind::Answer(status(200)),
+        };
+
+        is(observed, &whole)?;
+
+        return match (scenario.flow, end) {
+            (Flow::Ready, None) => at_least(READY_FOR),
+            _ => Ok(()),
+        };
+    }
+
+    // The end cut the body, and fills the shape.
+    let Some((ms, by)) = end else {
+        return Err("its body did not end, and its call has no end".to_owned());
+    };
+
+    if scenario.flow == Flow::Ready && observed.text.contains("500}") {
+        return Err("its text holds the end of a body that did not end".to_owned());
+    }
+
+    match (&observed.kind, scenario.status, scenario.tool) {
+        (_, Status::Error, _) => is(observed, &Kind::Error(status(500)))?,
+        (Kind::Window(count, false), _, Tool::Stream) if *count <= items => {}
+        (kind, _, Tool::Stream) => {
+            return Err(format!(
+                "gave {kind:?}, not a window cut with {items} items at most"
+            ));
+        }
+        (_, _, Tool::Answer) => is(observed, &unanswered(by))?,
+    }
+
+    at_least(ms)
+}
+
+/// Whether `observed` ended no sooner than `ms` after the start of its measures.
+fn at_least(observed: &Observed, ms: u64) -> Result<(), String> {
+    match observed.elapsed >= Some(Duration::from_millis(ms)) {
+        true => Ok(()),
+        false => Err(format!("ended before its end at {ms} ms")),
     }
 }
 
-/// Whether `observed` is what `expected` says: its kind, whether its route ran, and when it ended, within 30 ms
-/// before and 250 ms after.
-fn matches(expected: &Expected, observed: &Observed) -> bool {
-    let when = match (expected.when, observed.elapsed) {
-        (When::Never, None) => true,
-        (When::Fast, Some(elapsed)) => elapsed < Duration::from_millis(120),
-        (When::At(ms), Some(elapsed)) => {
-            elapsed + Duration::from_millis(30) >= Duration::from_millis(ms)
-                && elapsed <= Duration::from_millis(ms + 250)
-        }
-        _ => false,
-    };
-
-    expected.kind == observed.kind && when && expected.sent == observed.sent
+/// Whether `observed` is of `kind`.
+fn is(observed: &Observed, kind: &Kind) -> Result<(), String> {
+    match observed.kind == *kind {
+        true => Ok(()),
+        false => Err(format!("gave {:?}, not {kind:?}", observed.kind)),
+    }
 }
 
 /// A server of `/chat`, behind a `server::timeout` of `ms`, whose handler calls the tool with its own head.
@@ -498,15 +782,25 @@ async fn chat_server(ms: u64) -> String {
             let call: Value = serde_json::from_slice(&body).unwrap();
             let case = call["case"].as_str().unwrap().to_owned();
             let started = Instant::now();
+
+            calls().lock().unwrap().insert(
+                case.clone(),
+                Call {
+                    started,
+                    given: None,
+                },
+            );
+
             let output = tools()
                 .for_request(&parts)
                 .call(call["name"].as_str().unwrap(), call["arguments"].clone())
                 .await;
+            let returned = Instant::now();
 
-            slots()
-                .lock()
-                .unwrap()
-                .insert(case, (output, started.elapsed()));
+            if let Some(call) = calls().lock().unwrap().get_mut(&case) {
+                call.given = Some((output, returned));
+            }
+
             "done"
         }),
     );
@@ -534,12 +828,31 @@ async fn keeper_server() -> String {
 
 /// A server of the lab's routes and the MCP endpoint of their tools, behind a `server::timeout` of `ms`.
 async fn mcp_server(ms: u64) -> String {
-    let api = lab_router().merge(tools().clone().mcp("/mcp").expect("served"));
+    let api = lab_router()
+        .merge(tools().clone().mcp("/mcp").expect("served"))
+        .layer(axum::middleware::from_fn(reach));
     let served = server::builder()
         .with(server::timeout(Duration::from_millis(ms)))
         .into_router(api);
 
     quoll::test::spawn(served).await
+}
+
+/// Records when a request that names its case reaches the router: inside `server::timeout`, so no earlier than the
+/// start of its deadline.
+async fn reach(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if let Some(case) = request
+        .headers()
+        .get("x-case")
+        .and_then(|case| case.to_str().ok())
+    {
+        reached()
+            .lock()
+            .unwrap()
+            .insert(case.to_owned(), Instant::now());
+    }
+
+    next.run(request).await
 }
 
 fn tools_call(name: &str, arguments: Value) -> Value {
@@ -569,19 +882,18 @@ fn result_of(body: &str) -> Option<(bool, String)> {
     ))
 }
 
-/// The head of a `tools/call` of `length` bytes to `address`.
-fn mcp_head(address: &str, length: usize, close: bool) -> String {
+/// The head of a `tools/call` of `length` bytes to `address`, for `case`.
+fn mcp_head(address: &str, length: usize, close: bool, case: &str) -> String {
     let close = if close { "Connection: close\r\n" } else { "" };
 
     format!(
         "POST /mcp HTTP/1.1\r\nHost: {address}\r\nAccept: application/json, text/event-stream\r\n\
-         Content-Type: application/json\r\nContent-Length: {length}\r\n{close}\r\n"
+         Content-Type: application/json\r\nContent-Length: {length}\r\nX-Case: {case}\r\n{close}\r\n"
     )
 }
 
-/// Posts `body` over raw TCP, its body `delay` after its head, as a slow upload: its result, and the time from the
-/// body's send to the answer.
-async fn raw_post(url: &str, body: &Value, delay: Duration) -> (Option<(bool, String)>, Duration) {
+/// Posts `body` for `case` over raw TCP, its body `delay` after its head, as a slow upload: its result.
+async fn raw_post(url: &str, body: &Value, delay: Duration, case: &str) -> Option<(bool, String)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let address = url.trim_start_matches("http://");
@@ -589,14 +901,11 @@ async fn raw_post(url: &str, body: &Value, delay: Duration) -> (Option<(bool, St
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
 
     stream
-        .write_all(mcp_head(address, body.len(), true).as_bytes())
+        .write_all(mcp_head(address, body.len(), true, case).as_bytes())
         .await
         .unwrap();
     // The scenario: a client whose body comes late.
     tokio::time::sleep(delay).await;
-
-    let started = Instant::now();
-
     stream.write_all(body.as_bytes()).await.unwrap();
 
     let mut answer = Vec::new();
@@ -604,24 +913,21 @@ async fn raw_post(url: &str, body: &Value, delay: Duration) -> (Option<(bool, St
 
     loop {
         let read = match stream.read(&mut buffer).await {
-            Ok(0) | Err(_) => return (None, started.elapsed()),
+            Ok(0) | Err(_) => return None,
             Ok(read) => read,
         };
 
         answer.extend_from_slice(&buffer[..read]);
 
         if answer.starts_with(b"HTTP/1.1 503") {
-            return (
-                Some((true, "{\"status\":503}".to_owned())),
-                started.elapsed(),
-            );
+            return Some((true, "{\"status\":503}".to_owned()));
         }
 
         // An event ends with a blank line: parse only then, as an answer may be large.
         if String::from_utf8_lossy(&buffer[..read]).contains("\n\n")
             && let Some(result) = result_of(&String::from_utf8_lossy(&answer))
         {
-            return (Some(result), started.elapsed());
+            return Some(result);
         }
     }
 }
@@ -633,50 +939,68 @@ struct Servers {
     keeper: String,
 }
 
-/// What a call gave: whether it is an error, its status and its text.
-type Given = (bool, Option<u16>, String);
+/// What a call gave: its kind, its text, and when it ended.
+struct Given {
+    kind: Kind,
+    text: String,
+    at: Instant,
+}
 
-/// `call`, the output of `Tools::call`, and how long it took, unless it takes longer than 4.5 s.
-async fn timed(
-    call: impl Future<Output = quoll::tools::Output>,
-) -> (Option<Given>, Option<Duration>) {
-    let started = Instant::now();
-
-    match tokio::time::timeout(Duration::from_millis(4500), call).await {
-        Ok(output) => {
-            let status = output.status().map(|status| status.as_u16());
-
-            (
-                Some((output.is_error(), status, output.into_text())),
-                Some(started.elapsed()),
-            )
+impl Given {
+    fn of(is_error: bool, status: Option<u16>, text: String, at: Instant) -> Self {
+        Self {
+            kind: kind_of(is_error, status, &text),
+            text,
+            at,
         }
-        Err(_) => (None, None),
     }
+
+    fn output(output: quoll::tools::Output, at: Instant) -> Self {
+        let status = output.status().map(|status| status.as_u16());
+
+        Self::of(output.is_error(), status, output.into_text(), at)
+    }
+}
+
+/// `call`, the output of `Tools::call`, unless it takes longer than 4.5 s.
+async fn timed(call: impl Future<Output = quoll::tools::Output>) -> Option<Given> {
+    let output = tokio::time::timeout(Duration::from_millis(4500), call)
+        .await
+        .ok()?;
+
+    Some(Given::output(output, Instant::now()))
 }
 
 /// What an MCP row gave: its result, which carries no status.
-fn mcp_given(
-    answer: Option<(Option<(bool, String)>, Duration)>,
-) -> (Option<Given>, Option<Duration>) {
-    match answer {
-        Some((Some((is_error, text)), elapsed)) => (Some((is_error, None, text)), Some(elapsed)),
-        _ => (None, None),
-    }
+fn mcp_given(answer: Option<Option<(bool, String)>>) -> Option<Given> {
+    let (is_error, text) = answer.flatten()?;
+
+    Some(Given::of(is_error, None, text, Instant::now()))
 }
 
-/// Runs the row of `case`, `tool` called from `entry`: what it gave, and whether its route ran.
+/// Runs the row of `case`, `tool` called from `entry`: what it gave, and what its route did.
 async fn observe(entry: Entry, tool: Tool, case: String, servers: &Servers) -> Observed {
     let name = tool_name(tool);
     let arguments = arguments(tool, &case);
     let message = tools_call(name, arguments.clone());
     let within = |extra: u64, call| tokio::time::timeout(Duration::from_millis(4500 + extra), call);
-    let (given, elapsed) = match entry {
-        Entry::Free => timed(tools().call(name, arguments)).await,
+
+    match entry {
+        Entry::StuckClient => return stuck_client(name, arguments, case, servers).await,
         Entry::Past => {
             reqwest::get(format!("{}/keep", servers.keeper))
                 .await
                 .unwrap();
+        }
+        _ => {}
+    }
+
+    // The start of the row's measures, before its call or its request is sent: no end of the call comes earlier.
+    let start = Instant::now();
+    let mut call_started = None;
+    let given = match entry {
+        Entry::Free => timed(tools().call(name, arguments)).await,
+        Entry::Past => {
             let parts = KEPT.get().unwrap().lock().unwrap().clone().expect("kept");
 
             timed(tools().for_request(&parts).call(name, arguments)).await
@@ -688,60 +1012,74 @@ async fn observe(entry: Entry, tool: Tool, case: String, servers: &Servers) -> O
                 .post(url)
                 .body(call.to_string())
                 .send();
-            let _ = tokio::time::timeout(Duration::from_millis(4500), post).await;
+            let status = tokio::time::timeout(Duration::from_millis(4500), post)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|answer| answer.status());
+            let answered = Instant::now();
+            let call = calls().lock().unwrap().remove(&case);
 
-            // The handler's answer is the layer's 503 when the call outlived its deadline: then the slot is empty.
-            match slots().lock().unwrap().remove(&case) {
-                Some((output, elapsed)) => {
-                    let status = output.status().map(|status| status.as_u16());
+            call_started = call.as_ref().map(|call| call.started.duration_since(start));
 
-                    (
-                        Some((output.is_error(), status, output.into_text())),
-                        Some(elapsed),
-                    )
-                }
-                None => (
-                    Some((
-                        true,
-                        None,
-                        "the handler was dropped at its deadline before the call ended".to_owned(),
-                    )),
-                    None,
-                ),
+            match (call.and_then(|call| call.given), status) {
+                (Some((output, at)), _) => Some(Given::output(output, at)),
+                (None, Some(http::StatusCode::SERVICE_UNAVAILABLE)) => Some(Given {
+                    kind: Kind::Layer503,
+                    text: String::new(),
+                    at: answered,
+                }),
+                (None, _) => None,
             }
         }
         Entry::Mcp(ms) => {
-            let call = raw_post(&servers.mcp[&ms], &message, Duration::ZERO);
+            let call = raw_post(&servers.mcp[&ms], &message, Duration::ZERO, &case);
 
             mcp_given(within(0, call).await.ok())
         }
         Entry::McpPast => {
-            let late = Duration::from_millis(400);
-            let call = raw_post(&servers.mcp[&200], &message, late);
+            let late = Duration::from_millis(PAST_BODY);
+            let call = raw_post(&servers.mcp[&PAST_DEADLINE], &message, late, &case);
 
-            mcp_given(within(400, call).await.ok())
+            mcp_given(within(PAST_BODY, call).await.ok())
         }
         Entry::SlowUpload => {
-            let late = Duration::from_millis(600);
-            let call = raw_post(&servers.mcp[&1000], &message, late);
+            let late = Duration::from_millis(SLOW_BODY);
+            let call = raw_post(&servers.mcp[&SLOW_DEADLINE], &message, late, &case);
 
-            mcp_given(within(600, call).await.ok())
+            mcp_given(within(SLOW_BODY, call).await.ok())
         }
-        Entry::StuckClient => return stuck_client(name, arguments, case, servers).await,
+        Entry::StuckClient => unreachable!("observed above"),
     };
-    let sent = sent().lock().unwrap().contains(&case);
+    let sent = sent()
+        .lock()
+        .unwrap()
+        .get(&case)
+        .map(|sent| sent.duration_since(start));
+    let reached = reached()
+        .lock()
+        .unwrap()
+        .get(&case)
+        .map(|reached| reached.duration_since(start));
+    let seen = witness(&case).seen();
 
     match given {
-        Some((is_error, status, text)) => Observed {
-            kind: kind_of(is_error, status, &text),
-            elapsed,
+        Some(given) => Observed {
+            kind: given.kind,
+            elapsed: Some(given.at.duration_since(start)),
             sent,
-            text,
+            call_started,
+            reached,
+            seen,
+            text: given.text,
         },
         None => Observed {
             kind: Kind::Hang,
             elapsed: None,
             sent,
+            call_started,
+            reached,
+            seen,
             text: String::new(),
         },
     }
@@ -769,10 +1107,10 @@ async fn stuck_client(name: &str, arguments: Value, case: String, servers: &Serv
 
     dropped().lock().unwrap().insert(case.clone(), waiting);
 
-    let started = Instant::now();
+    let start = Instant::now();
 
     stream
-        .write_all(mcp_head(&address.to_string(), body.len(), false).as_bytes())
+        .write_all(mcp_head(&address.to_string(), body.len(), false, &case).as_bytes())
         .await
         .unwrap();
     stream.write_all(body.as_bytes()).await.unwrap();
@@ -782,8 +1120,12 @@ async fn stuck_client(name: &str, arguments: Value, case: String, servers: &Serv
     let elapsed = at
         .ok()
         .and_then(Result::ok)
-        .map(|at| at.duration_since(started));
-    let sent = sent().lock().unwrap().contains(&case);
+        .map(|at| at.duration_since(start));
+    let sent = sent()
+        .lock()
+        .unwrap()
+        .get(&case)
+        .map(|sent| sent.duration_since(start));
 
     drop(stream);
 
@@ -795,6 +1137,9 @@ async fn stuck_client(name: &str, arguments: Value, case: String, servers: &Serv
         },
         elapsed,
         sent,
+        call_started: None,
+        reached: None,
+        seen: witness(&case).seen(),
         text: String::new(),
     }
 }
@@ -862,7 +1207,7 @@ fn rows() -> Vec<Vec<Row>> {
             let mut rows = Vec::new();
 
             for tool in [Tool::Answer, Tool::Stream] {
-                let cases = match entry {
+                let scenarios = match entry {
                     Entry::StuckClient if tool == Tool::Answer => Vec::new(),
                     Entry::StuckClient => vec![Scenario {
                         tool,
@@ -874,8 +1219,8 @@ fn rows() -> Vec<Vec<Row>> {
                     _ => scenarios_of(tool),
                 };
 
-                for scenario in cases {
-                    if expected(entry, scenario).when == When::Never {
+                for scenario in scenarios {
+                    if never_ends(entry, scenario) {
                         continue;
                     }
 
@@ -887,7 +1232,10 @@ fn rows() -> Vec<Vec<Row>> {
                         scenario.head, scenario.status, scenario.kind, scenario.flow
                     );
 
-                    scenarios().lock().unwrap().insert(case.clone(), scenario);
+                    cases()
+                        .lock()
+                        .unwrap()
+                        .insert(case.clone(), case_of(entry, scenario));
                     rows.push(Row {
                         entry,
                         tool,
@@ -903,9 +1251,16 @@ fn rows() -> Vec<Vec<Row>> {
         .collect()
 }
 
-/// Runs `row` on a thread and a runtime of its own: what it observed, against what it expects, or why it did not
-/// end.
-fn run(row: Row, servers: Arc<Servers>) -> Result<(String, Expected, Observed), String> {
+/// What a row observed, with what it needs to be checked.
+struct Done {
+    label: String,
+    entry: Entry,
+    scenario: Scenario,
+    observed: Observed,
+}
+
+/// Runs `row` on a thread and a runtime of its own: what it observed, or why it did not end.
+fn run(row: Row, servers: Arc<Servers>) -> Result<Done, String> {
     let (sender, receiver) = std::sync::mpsc::channel();
     let label = row.label.clone();
 
@@ -916,7 +1271,12 @@ fn run(row: Row, servers: Arc<Servers>) -> Result<(String, Expected, Observed), 
             .unwrap();
         let observed = local.block_on(observe(row.entry, row.tool, row.case, &servers));
 
-        let _ = sender.send((row.label, expected(row.entry, row.scenario), observed));
+        let _ = sender.send(Done {
+            label: row.label,
+            entry: row.entry,
+            scenario: row.scenario,
+            observed,
+        });
     });
 
     receiver
@@ -940,7 +1300,7 @@ fn lane_servers() -> (tokio::runtime::Runtime, Arc<Servers>) {
             chat.insert(ms, chat_server(ms).await);
         }
 
-        for ms in [150, 200, 1000] {
+        for ms in [150, PAST_DEADLINE, 1000, SLOW_DEADLINE] {
             mcp.insert(ms, mcp_server(ms).await);
         }
 
@@ -976,25 +1336,27 @@ fn a_calls_end_and_shape_are_each_decided_once() {
         for result in lane.join().expect("a lane") {
             total += 1;
 
-            let (label, expected, observed) = match result {
-                Ok(row) => row,
+            let done = match result {
+                Ok(done) => done,
                 Err(error) => {
                     failed.push(error);
                     continue;
                 }
             };
+            let observed = &done.observed;
 
-            if !matches(&expected, &observed) {
+            if let Err(error) = check(done.entry, done.scenario, observed) {
                 let text: String = observed.text.chars().take(80).collect();
+                let ms = |duration: Option<Duration>| duration.map(|duration| duration.as_millis());
 
                 failed.push(format!(
-                    "{label}\n  expected {:?} {:?} sent={}\n  observed {:?} {:?} sent={} {text:?}",
-                    expected.kind,
-                    expected.when,
-                    expected.sent,
+                    "{}\n  {error}\n  observed {:?} at {:?} ms, sent at {:?} ms, call at {:?} ms, {:?} {text:?}",
+                    done.label,
                     observed.kind,
-                    observed.elapsed.map(|elapsed| elapsed.as_millis()),
-                    observed.sent,
+                    ms(observed.elapsed),
+                    ms(observed.sent),
+                    ms(observed.call_started),
+                    observed.seen,
                 ));
             }
         }

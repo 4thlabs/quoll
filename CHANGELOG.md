@@ -17,6 +17,11 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.20.0" }
 
 ## [Unreleased]
 
+### Fixed
+
+- A tool call in a handler behind `server::timeout`, whose route's body is always ready, gives its output at the
+  deadline: the layer no longer drops the handler first ([#219](https://github.com/4thlabs/quoll/issues/219)).
+
 ## [0.20.0] - 2026-12-31
 
 ### Added
