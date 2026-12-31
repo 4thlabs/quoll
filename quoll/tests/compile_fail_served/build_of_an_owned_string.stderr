@@ -1,5 +1,5 @@
 error[E0277]: `String` is not where an api is served
-  --> tests/compile_fail_client/build_of_an_owned_string.rs:13:44
+  --> tests/compile_fail_served/build_of_an_owned_string.rs:13:44
    |
 13 |     let _ = client::builder().build::<Api>(url);
    |                               -----        ^^^ the trait `Served` is not implemented for `String`

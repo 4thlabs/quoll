@@ -26,7 +26,7 @@ use crate::__private::known::{
 };
 use crate::__private::read::{Deserialized, Read};
 use crate::__private::write::{Body, Parts, Writer};
-use crate::client::{CallTimeout, KeepsDeadline, Served};
+use crate::client::{CallTimeout, KeepsDeadline, Served, served};
 use crate::error::BODY_LIMIT;
 use crate::{Error, ErrorKind, Problem, Result, Route};
 
@@ -86,7 +86,9 @@ impl Client {
             Error::misuse("the http client cannot be built", Some(Box::new(error)))
         })?;
 
-        Self::with(http.into(), served.url())
+        let http = served::chain_to(reqwest_middleware::ClientBuilder::new(http), &served);
+
+        Self::with(http, served.url())
     }
 
     /// A client of the api at `url`, sending its requests through `http`.

@@ -1,0 +1,581 @@
+//! `server::Builder::in_process`: a server that the contract's client calls in the process, with no port. Its calls
+//! run on the server's threads, its streams stop with their answers, its stop waits for them up to the grace, the
+//! layers and the page of the builder apply, a deadline of the client bounds a call, and the drop of its last holder
+//! never panics.
+
+#![cfg(feature = "in-process")]
+
+use std::error::Error as _;
+use std::io;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::thread;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::middleware::{self, Next};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use futures_util::{StreamExt, stream};
+use http::header::{CONTENT_TYPE, LOCATION};
+use http::{Extensions, HeaderName, StatusCode};
+use quoll::server::{InProcess, RequestId};
+use quoll::{Call, Error, ErrorKind, Events, JsonLines, Response, Result, Text, client, server};
+use reqwest_middleware::Middleware;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, mpsc};
+
+/// The name of the threads of a server's own runtime.
+const THREADS: &str = "quoll-in-process";
+
+/// A deadline that a call never meets.
+const SHORT: Duration = Duration::from_millis(100);
+
+/// A grace that a test never waits out.
+const LONG: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+struct NewNote {
+    text: String,
+}
+
+quoll::api! {
+    api Api = "/api";
+
+    group Notes {
+        GET  "/notes"      => list() -> Vec<String>;
+        POST "/notes"      => add(note: NewNote) -> Vec<String>;
+        GET  "/thread"     => thread() -> String;
+        GET  "/threads"    => threads() -> JsonLines<String>;
+        GET  "/quiet"      => quiet() -> JsonLines<String>;
+        GET  "/held"       => held() -> Events<String>;
+        GET  "/slow"       => slow() -> String;
+        GET  "/flaky"      => flaky() -> String;
+        GET  "/request-id" => request_id() -> String;
+        GET  "/guarded"    => guarded() -> String;
+    }
+}
+
+quoll::api! {
+    /// The files of the page and the routes of axum's own beside the api, which the server does not write.
+    #[server(none)]
+    api Site = "";
+
+    group Files {
+        GET "/hello.txt" => hello() -> Text;
+        GET "/panicking" => panicking() -> Text;
+        GET "/trickle"   => trickle() -> Text;
+        GET "/away"      => away() -> Text;
+    }
+}
+
+/// The service: the notes it holds, and what it says of its routes on `said`.
+#[derive(Clone)]
+struct App {
+    notes: Arc<Mutex<Vec<String>>>,
+    said: mpsc::UnboundedSender<&'static str>,
+    /// What lets `slow` answer.
+    release: Arc<Notify>,
+    /// The calls of `flaky`, whose first is a 503.
+    attempts: Arc<AtomicU32>,
+}
+
+/// Says on `said` that what holds it was dropped.
+struct Dropped(mpsc::UnboundedSender<&'static str>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        // The test may be gone already: nothing is left to tell then.
+        let _ = self.0.send("dropped");
+    }
+}
+
+fn thread_name() -> String {
+    thread::current().name().unwrap_or_default().to_owned()
+}
+
+impl NotesServer for App {
+    async fn list(&self) -> Result<Response<Vec<String>>> {
+        Ok(Response::new(self.notes.lock().unwrap().clone()))
+    }
+
+    async fn add(&self, note: NewNote) -> Result<Response<Vec<String>>> {
+        let mut notes = self.notes.lock().unwrap();
+
+        notes.push(note.text);
+
+        Ok(Response::new(notes.clone()))
+    }
+
+    async fn thread(&self) -> Result<Response<String>> {
+        Ok(Response::new(thread_name()))
+    }
+
+    async fn threads(&self) -> Result<Response<JsonLines<String>>> {
+        let names = stream::iter(0..2).map(|_| thread_name());
+
+        Ok(Response::new(JsonLines::new(names)))
+    }
+
+    async fn quiet(&self) -> Result<Response<JsonLines<String>>> {
+        let dropped = Dropped(self.said.clone());
+        let quiet = stream::pending().map(move |line: String| {
+            let _ = &dropped;
+            line
+        });
+
+        Ok(Response::new(JsonLines::new(quiet)))
+    }
+
+    async fn held(&self) -> Result<Response<Events<String>>> {
+        let held = stream::once(async { "first".to_owned() }).chain(stream::pending());
+
+        Ok(Response::new(Events::new(held)))
+    }
+
+    async fn slow(&self) -> Result<Response<String>> {
+        let _ = self.said.send("slow");
+
+        self.release.notified().await;
+
+        Ok(Response::new("released".to_owned()))
+    }
+
+    async fn flaky(&self) -> Result<Response<String>> {
+        if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(Error::new(StatusCode::SERVICE_UNAVAILABLE, "busy"));
+        }
+
+        Ok(Response::new("up".to_owned()))
+    }
+
+    async fn request_id(&self) -> Result<Response<String>> {
+        let id = RequestId::current().map(|id| id.as_str().to_owned());
+
+        Ok(Response::new(id.unwrap_or_default()))
+    }
+
+    async fn guarded(&self) -> Result<Response<String>> {
+        Ok(Response::new("reached".to_owned()))
+    }
+}
+
+/// The api's router, with the routes of axum's own beside it, and its service, whose sayings come on the receiver.
+fn router() -> (Router, App, mpsc::UnboundedReceiver<&'static str>) {
+    let (said, sayings) = mpsc::unbounded_channel();
+    let app = App {
+        notes: Arc::default(),
+        said,
+        release: Arc::default(),
+        attempts: Arc::default(),
+    };
+    let router = Api::router(ApiServices { notes: app.clone() })
+        .route("/panicking", get(panicking))
+        .route("/trickle", get(trickle))
+        .route("/away", get(away));
+
+    (router, app, sayings)
+}
+
+/// The content type of a `Text`.
+const TEXT: [(HeaderName, &str); 1] = [(CONTENT_TYPE, "text/plain; charset=utf-8")];
+
+/// A text whose stream panics.
+async fn panicking() -> impl IntoResponse {
+    let body = Body::from_stream(stream::poll_fn(|_| -> Poll<Option<io::Result<String>>> {
+        panic!("a bug of the stream")
+    }));
+
+    (TEXT, body)
+}
+
+/// A text of one chunk, then nothing, for ever.
+async fn trickle() -> impl IntoResponse {
+    let first = stream::once(async { Ok::<_, io::Error>("a".to_owned()) });
+
+    (TEXT, Body::from_stream(first.chain(stream::pending())))
+}
+
+/// A redirect to another site.
+async fn away() -> impl IntoResponse {
+    (
+        StatusCode::TEMPORARY_REDIRECT,
+        [(LOCATION, "https://example.com/away")],
+    )
+}
+
+/// The api served in the process by `builder`.
+fn served(builder: server::Builder) -> (InProcess, App, mpsc::UnboundedReceiver<&'static str>) {
+    let (router, app, sayings) = router();
+    let server = builder.in_process(router).expect("the runtime starts");
+
+    (server, app, sayings)
+}
+
+/// The messages of `error` and of each of its sources.
+fn chain(error: &Error) -> Vec<String> {
+    let mut messages = vec![error.to_string()];
+    let mut source = error.source();
+
+    while let Some(cause) = source {
+        messages.push(cause.to_string());
+        source = cause.source();
+    }
+
+    messages
+}
+
+/// Counts the requests that reach it, as a middleware of the application's.
+struct Counting(Arc<AtomicU32>);
+
+/// The signature reqwest-middleware's `Middleware` has, as the `async-trait` it is written with spells it out.
+impl Middleware for Counting {
+    fn handle<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        request: reqwest::Request,
+        extensions: &'life1 mut Extensions,
+        next: reqwest_middleware::Next<'life2>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = reqwest_middleware::Result<reqwest::Response>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.0.fetch_add(1, Ordering::SeqCst);
+
+        next.run(request, extensions)
+    }
+}
+
+#[tokio::test]
+async fn handlers_and_streams_run_on_the_servers_threads() {
+    let (server, _, _) = served(server::builder());
+    let api = Api::client(&server).unwrap();
+
+    let handler = api.notes().thread().await.unwrap();
+    let lines = api.notes().threads().await.unwrap();
+    let streamed: Vec<String> = lines.map(|line| line.unwrap()).collect().await;
+
+    assert_eq!(handler, THREADS);
+    assert_eq!(streamed, [THREADS, THREADS]);
+    assert_ne!(thread_name(), THREADS);
+}
+
+#[tokio::test]
+async fn an_answer_dropped_stops_its_stream_even_a_quiet_one() {
+    let (server, _, mut sayings) = served(server::builder());
+    let api = Api::client(&server).unwrap();
+
+    let lines = api.notes().quiet().await.unwrap();
+
+    drop(lines);
+
+    assert_eq!(sayings.recv().await, Some("dropped"));
+}
+
+#[tokio::test]
+async fn a_stream_that_panics_is_an_error_not_a_clean_end() {
+    let (server, _, _) = served(server::builder());
+    let site = Site::client(&server).unwrap();
+
+    let error = site.files().panicking().await.unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Body);
+    assert!(
+        chain(&error)
+            .iter()
+            .any(|message| message == "a handler of the server of this process panicked"),
+        "{:?}",
+        chain(&error)
+    );
+}
+
+#[tokio::test]
+async fn the_middleware_given_still_run_and_retry_keeps_its_place() {
+    let (server, app, _) = served(server::builder());
+    let outside = Arc::new(AtomicU32::new(0));
+    let inside = Arc::new(AtomicU32::new(0));
+    let api = client::builder()
+        .with(Counting(Arc::clone(&outside)))
+        .with(client::retry(2))
+        .with(client::timeout(LONG))
+        .with(Counting(Arc::clone(&inside)))
+        .build::<Api>(&server)
+        .unwrap();
+
+    let answer = api.notes().flaky().await.unwrap();
+
+    assert_eq!(answer, "up");
+    assert_eq!(app.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(outside.load(Ordering::SeqCst), 1);
+    assert_eq!(inside.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn the_stop_waits_for_a_running_handler_within_the_grace() {
+    let (server, app, mut sayings) = served(server::builder().grace(LONG));
+    let api = Api::client(&server).unwrap();
+
+    let call = tokio::spawn(async move { api.notes().slow().await });
+
+    assert_eq!(sayings.recv().await, Some("slow"));
+
+    let stop = tokio::spawn(server.stop());
+
+    app.release.notify_one();
+
+    assert_eq!(call.await.unwrap().unwrap(), "released");
+    stop.await.unwrap();
+}
+
+#[tokio::test]
+async fn the_stop_cuts_a_handler_past_the_grace() {
+    let (server, _, mut sayings) = served(server::builder().grace(SHORT));
+    let api = Api::client(&server).unwrap();
+
+    let call = tokio::spawn(async move { api.notes().slow().await });
+
+    assert_eq!(sayings.recv().await, Some("slow"));
+
+    server.stop().await;
+
+    let error = call.await.unwrap().unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Middleware);
+    assert_eq!(
+        error.source().unwrap().to_string(),
+        "the server of this process is stopped"
+    );
+}
+
+#[tokio::test]
+async fn an_events_in_flight_ends_cleanly_on_stop() {
+    let (server, _, _) = served(server::builder().grace(LONG));
+    let api = Api::client(&server).unwrap();
+
+    let mut events = api.notes().held().await.unwrap();
+
+    assert_eq!(events.next().await.unwrap().unwrap(), "first");
+
+    let stop = tokio::spawn(server.stop());
+
+    assert!(events.next().await.is_none());
+    stop.await.unwrap();
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn an_agent_over_mcp_and_the_app_share_the_same_state() {
+    use quoll::tools::Tools;
+    use rmcp::ServiceExt;
+    use rmcp::model::CallToolRequestParams;
+    use rmcp::transport::StreamableHttpClientTransport;
+
+    let (router, _, _) = router();
+    let server = server::builder().in_process(router.clone()).unwrap();
+    let tools = Tools::new(Api::openapi(), router)
+        .only(["notes_add"])
+        .unwrap()
+        .mcp("/mcp")
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+
+    listener.set_nonblocking(true).unwrap();
+
+    // The tools on the server's runtime, as an app serves them beside it.
+    let listener = {
+        let _inside = server.runtime().enter();
+
+        tokio::net::TcpListener::from_std(listener).unwrap()
+    };
+
+    server.runtime().spawn(
+        server::builder()
+            .shutdown(std::future::pending())
+            .serve_on(listener, tools),
+    );
+
+    let agent = ()
+        .serve(StreamableHttpClientTransport::from_uri(format!(
+            "http://{address}/mcp"
+        )))
+        .await
+        .unwrap();
+    let arguments = serde_json::json!({ "body": { "text": "milk" } });
+    let added = agent
+        .call_tool(
+            CallToolRequestParams::new("notes_add")
+                .with_arguments(arguments.as_object().cloned().unwrap()),
+        )
+        .await
+        .unwrap();
+
+    assert_ne!(added.is_error, Some(true), "{added:?}");
+
+    let api = Api::client(&server).unwrap();
+
+    assert_eq!(api.notes().list().await.unwrap(), ["milk"]);
+
+    agent.cancel().await.unwrap();
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_dropped_on_a_thread_of_a_runtime_does_not_panic() {
+    let (server, _, _) = served(server::builder());
+    let api = Api::client(&server).unwrap();
+
+    api.notes().thread().await.unwrap();
+    drop(server);
+
+    // The last holder, dropped on a thread of the test's runtime: the server's own runtime ends without waiting.
+    tokio::spawn(async move { drop(api) }).await.unwrap();
+
+    let (server, _, _) = served(server::builder());
+    let api = Api::client(&server).unwrap();
+    let runtime = server.runtime().clone();
+
+    api.notes().thread().await.unwrap();
+    drop(server);
+
+    // The last holder, dropped on a thread of the server's own runtime, which it ends.
+    let dropped = runtime.spawn(async move { drop(api) }).await;
+
+    assert!(!dropped.is_err_and(|error| error.is_panic()));
+}
+
+#[tokio::test]
+async fn the_layers_and_the_page_of_the_builder_apply_in_process() {
+    let page = tempfile::tempdir().unwrap();
+
+    std::fs::write(page.path().join("hello.txt"), "hello").unwrap();
+
+    let builder = server::builder()
+        .with(server::request_id())
+        .with(middleware::from_fn(guard))
+        .page(page.path());
+    let (server, _, _) = served(builder);
+    let api = Api::client(&server).unwrap();
+    let site = Site::client(&server).unwrap();
+
+    let id = api.notes().request_id().await.unwrap();
+    let refused = api.notes().guarded().await.unwrap_err();
+    let hello = site.files().hello().await.unwrap();
+
+    assert!(!id.is_empty());
+    assert_eq!(refused.status(), Some(StatusCode::FORBIDDEN));
+    assert_eq!(hello.0, "hello");
+}
+
+/// A layer of the application's, which refuses `/api/guarded`.
+async fn guard(request: Request, next: Next) -> axum::response::Response {
+    if request.uri().path() == "/api/guarded" {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    next.run(request).await
+}
+
+#[tokio::test]
+async fn a_deadline_of_the_client_fails_a_slow_call_as_a_timeout() {
+    let (server, _, _) = served(server::builder());
+    let bounded = client::builder()
+        .with(client::timeout(SHORT))
+        .build::<Api>(&server)
+        .unwrap();
+    let api = Api::client(&server).unwrap();
+    let site = Site::client(&server).unwrap();
+
+    let of_the_builder = bounded.notes().slow().await.unwrap_err();
+    let of_the_call = api.notes().slow().timeout(SHORT).await.unwrap_err();
+    let of_the_body = site.files().trickle().timeout(SHORT).await.unwrap_err();
+
+    assert_eq!(
+        of_the_builder.kind(),
+        ErrorKind::Timeout,
+        "{of_the_builder:?}"
+    );
+    assert_eq!(of_the_call.kind(), ErrorKind::Timeout, "{of_the_call:?}");
+    assert_eq!(of_the_body.kind(), ErrorKind::Timeout, "{of_the_body:?}");
+}
+
+#[tokio::test]
+async fn a_call_after_the_stop_fails_and_is_not_tried_again() {
+    let (server, _, _) = served(server::builder());
+    let api = client::builder()
+        .with(client::retry(3))
+        .build::<Api>(&server)
+        .unwrap();
+
+    server.stop().await;
+
+    let error = api.notes().thread().await.unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Middleware);
+    assert_eq!(error.to_string(), "the call `notes_thread` got no response");
+    assert_eq!(
+        error.source().unwrap().to_string(),
+        "the server of this process is stopped"
+    );
+}
+
+#[tokio::test]
+async fn a_request_to_another_origin_is_refused() {
+    let (server, _, _) = served(server::builder());
+    let site = client::builder()
+        .with(client::redirects(3))
+        .build::<Site>(&server)
+        .unwrap();
+
+    let error = site.files().away().await.unwrap_err();
+
+    assert!(
+        chain(&error).iter().any(|message| message
+            == "the server of this process answers `http://in-process.invalid` alone, not `https://example.com`"),
+        "{:?}",
+        chain(&error)
+    );
+}
+
+#[test]
+fn a_server_on_a_runtime_given_runs_there_and_its_stop_leaves_it_running() {
+    let given = tokio::runtime::Builder::new_multi_thread()
+        .thread_name("the-apps")
+        .enable_all()
+        .build()
+        .unwrap();
+    let caller = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (router, _, _) = router();
+    let server = server::builder().in_process_on(given.handle().clone(), router);
+    let api = Api::client(&server).unwrap();
+
+    caller.block_on(async {
+        assert_eq!(api.notes().thread().await.unwrap(), "the-apps");
+
+        server.stop().await;
+
+        assert_eq!(given.spawn(async { 7 }).await.unwrap(), 7);
+    });
+}
+
+#[test]
+fn a_server_is_send_and_sync() {
+    fn is_send_and_sync<T: Send + Sync>() {}
+
+    is_send_and_sync::<InProcess>();
+}

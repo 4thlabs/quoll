@@ -10,7 +10,7 @@ use reqwest::redirect::Policy;
 use reqwest_middleware::{ClientWithMiddleware, Middleware};
 use sync_wrapper::SyncWrapper;
 
-use super::{Helper, KeepsDeadline, Rank, Retrying, Served, calls_timeout, redirects};
+use super::{Helper, KeepsDeadline, Rank, Retrying, Served, calls_timeout, redirects, served};
 use crate::order::arrange;
 use crate::{Error, Result};
 
@@ -147,11 +147,16 @@ impl Builder {
     /// requests through the middleware: what `Api::client_with` gives from the `ClientWithMiddleware` of
     /// [`build_http`](Self::build_http).
     ///
+    /// With the feature `in-process`, `served` may be `&server`, a `server::InProcess`: its middleware, which answers
+    /// each request in the process, goes last in the chain, after every middleware given, whatever their order.
+    ///
     /// # Errors
     ///
     /// When reqwest cannot build its client, or the URL of `served` is not an `http` or `https` URL with no query.
     pub fn build<A: Contract>(self, served: impl Served) -> Result<A::Client> {
-        A::client_with(self.build_http()?, served.url())
+        let http = served::chain_to(self.chained()?, &served);
+
+        A::client_with(http, served.url())
     }
 
     /// Builds the `ClientWithMiddleware`, which `Api::client_with` takes: one for the clients of several contracts,
@@ -161,6 +166,11 @@ impl Builder {
     ///
     /// When reqwest cannot build its client, as when its TLS cannot be set up.
     pub fn build_http(self) -> Result<ClientWithMiddleware> {
+        Ok(self.chained()?.build())
+    }
+
+    /// The chain of the middleware in their places, on the reqwest client, which a middleware may still end.
+    fn chained(self) -> Result<reqwest_middleware::ClientBuilder> {
         let given = |wanted: Rank| {
             self.middleware
                 .iter()
@@ -209,7 +219,7 @@ impl Builder {
             |built, (_, middleware)| built.with_arc(middleware),
         );
 
-        Ok(built.build())
+        Ok(built)
     }
 }
 

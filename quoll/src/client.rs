@@ -99,7 +99,7 @@ mod follow;
 mod redirects;
 mod request;
 mod retry;
-mod served;
+pub(crate) mod served;
 pub(crate) mod time;
 mod token;
 mod trace;
@@ -476,9 +476,11 @@ fn own_route<'a>(request: &Request, extensions: &'a Extensions) -> Option<&'a Ro
 /// as they wrap that one. The condition is reqwest-middleware's own, `target_arch = "wasm32"`, rather than the cfg
 /// `browser`, reqwest's, which `build.rs` writes.
 #[cfg(not(target_arch = "wasm32"))]
-type Handled<'a> = Pin<Box<dyn Future<Output = reqwest_middleware::Result<Response>> + Send + 'a>>;
+pub(crate) type Handled<'a> =
+    Pin<Box<dyn Future<Output = reqwest_middleware::Result<Response>> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
-type Handled<'a> = Pin<Box<dyn Future<Output = reqwest_middleware::Result<Response>> + 'a>>;
+pub(crate) type Handled<'a> =
+    Pin<Box<dyn Future<Output = reqwest_middleware::Result<Response>> + 'a>>;
 
 /// A helper of quoll's, ranked: a closure given the signature reqwest-middleware takes, for every lifetime of its
 /// request.

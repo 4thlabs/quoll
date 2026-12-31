@@ -505,7 +505,8 @@ fn api_client(api: &Api) -> TokenStream {
 
         impl #name {
             /// A client of the api served at `url`, a `quoll::client::Served` as `"http://localhost:8080"` or
-            /// `&url`, with no middleware. Each route's path is written after the path of its URL.
+            /// `&url`, or `&server` for a `server::InProcess`, with no middleware but the server's. Each route's
+            /// path is written after the path of its URL.
             ///
             /// # Errors
             ///

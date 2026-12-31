@@ -60,6 +60,16 @@ client = [
     "dep:url",
     "dep:wasmtimer",
 ]
+# `server::Builder::in_process`: a server that the contract's client calls in the process, with no port, on a runtime
+# of its own. Not for wasm32, where `server` does not build.
+in-process = [
+    "client",
+    "server",
+    # The body of an answer, which the server's threads send to the client's as it comes.
+    "reqwest/stream",
+    # The runtime of its own, whose threads run the handlers and their streams.
+    "tokio/rt-multi-thread",
+]
 # `tools::Tools::mcp` and `stdio`: the tools of a contract served as MCP, over streamable HTTP, on the server's own
 # router, or on stdin and stdout.
 mcp = [

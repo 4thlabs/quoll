@@ -1,5 +1,5 @@
 error[E0277]: `{integer}` is not where an api is served
-  --> tests/compile_fail_client/client_of_a_port.rs:10:25
+  --> tests/compile_fail_in_process/client_of_a_port.rs:10:25
    |
 10 |     let _ = Api::client(8080);
    |             ----------- ^^^^ not the URL of an api
@@ -7,7 +7,7 @@ error[E0277]: `{integer}` is not where an api is served
    |             required by a bound introduced by this call
    |
    = help: the trait `Served` is not implemented for `{integer}`
-   = note: give its URL, as `"http://localhost:8080"` or `&url`, or `&*url` when it derefs to one
+   = note: give its URL, as `"http://localhost:8080"` or `&url`, `&*url` when it derefs to one, or `&server` for a `server::InProcess`
 help: the following other types implement trait `Served`
   --> src/client/served.rs
    |
@@ -17,7 +17,7 @@ help: the following other types implement trait `Served`
    | impl<T: sealed::Place + ?Sized> Served for &mut T {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `&mut T`
 note: required by a bound in `Api::client`
-  --> tests/compile_fail_client/client_of_a_port.rs:1:1
+  --> tests/compile_fail_in_process/client_of_a_port.rs:1:1
    |
  1 | / quoll::api! {
  2 | |     pub api Api = "/api";

@@ -753,6 +753,8 @@
 //!   reads. `Api::client_with` keeps the reqwest client the application built, with its own settings. The client
 //!   also builds for wasm32-unknown-unknown, for a page in a browser, with the same API and `Send` futures: the
 //!   docs of the items that a browser changes say how.
+//! - `in-process`: `client` and `server`, and `server::Builder::in_process`, a server that the contract's client calls
+//!   in the process, with no port, on threads of its own. It does not build for wasm32.
 //!
 //! Built without a feature, these docs leave out its modules, and the links to them lead to this section.
 //!
