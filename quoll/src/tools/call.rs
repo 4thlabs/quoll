@@ -468,8 +468,10 @@ impl Read {
 ///
 /// The clock is read after a pending poll too, and the sleep only wakes the task: a sleep is ready once the time
 /// driver fires it, not once the clock passes it. A body always ready is read until the clock passes `until`, within
-/// one poll; meanwhile another worker may fire the deadline of the `server::timeout` around the handler, which is not
-/// earlier. The call ends in that same poll, before the layer looks at its own deadline and drops the handler.
+/// one poll, while another worker may fire the deadline of the `server::timeout` around the handler, which is not
+/// earlier. When the clock passes `until` during the call's poll, the call ends in that poll, before the layer looks
+/// at its own deadline. A call still pending when the clock passes `until` in the few microseconds between this read
+/// and the layer's look can still lose to the layer's 503.
 async fn first<F: Future>(until: Instant, call: F) -> Option<F::Output> {
     let mut sleep = pin!(tokio::time::sleep_until(until));
     let mut call = pin!(call);
