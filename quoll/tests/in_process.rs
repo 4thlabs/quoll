@@ -78,6 +78,7 @@ quoll::api! {
         GET "/understated" => understated() -> Text;
         GET "/buffered"  => buffered() -> Text;
         GET "/late"      => late() -> Text;
+        GET "/late-no-content" => late_no_content();
         POST "/unread"   => unread(note: NewNote) -> Text;
         GET "/host"      => host() -> Text;
         GET "/no-content" => no_content() -> ByteStream;
@@ -1071,4 +1072,42 @@ async fn an_answer_to_a_head_has_no_body_whatever_its_route_gives() {
         tokio::time::timeout(LONG, sayings.recv()).await,
         Ok(Some("dropped"))
     );
+}
+
+/// On a runtime of one thread whose time is paused, as the server's: time passes only as the test says.
+#[tokio::test(start_paused = true)]
+async fn an_answer_with_no_body_whose_head_comes_past_the_deadline_is_a_timeout() {
+    let (router, app, mut sayings) = router();
+    let (release, said) = (Arc::clone(&app.release), app.said.clone());
+    let router = router.route(
+        "/late-no-content",
+        get(move || {
+            let (release, said) = (Arc::clone(&release), said.clone());
+
+            async move {
+                let _ = said.send("late");
+
+                release.notified().await;
+
+                StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let server = server::builder().in_process_on(tokio::runtime::Handle::current(), router);
+    let site = client::builder()
+        .with(client::timeout(SHORT))
+        .build::<Site>(&server)
+        .unwrap();
+
+    let call = tokio::spawn(async move { site.files().late_no_content().await });
+
+    assert_eq!(sayings.recv().await, Some("late"));
+
+    // The handler answers once the deadline has passed, before the call sees it.
+    app.release.notify_one();
+    tokio::time::advance(LONG).await;
+
+    let error = call.await.unwrap().unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Timeout, "{error:?}");
 }

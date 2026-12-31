@@ -104,15 +104,20 @@ impl Calls {
             Err(error) => return Err(reqwest_middleware::Error::middleware(Gone::from(error))),
         };
 
+        // `timeout_at` takes a head that is ready over a deadline that has passed: a caller that was not polled in
+        // time would get it late, whatever its body.
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            self.dropped_there((answer, running));
+
+            return Err(reqwest_middleware::Error::middleware(HeadTimedOut));
+        }
+
         let (mut head, body) = answer.into_parts();
 
         head.extensions.extend(answered_at(url));
 
         if bodiless(head_only, head.status) {
-            // Dropped on the server's threads, as a dropped answer's stream is, so that the stream stops there.
-            self.shared.runtime.spawn(async move {
-                drop((body, running));
-            });
+            self.dropped_there((body, running));
 
             return Ok(http::Response::from_parts(head, reqwest::Body::from(Bytes::new())).into());
         }
@@ -121,6 +126,13 @@ impl Calls {
         let body = self.body(body, size, running, deadline);
 
         Ok(http::Response::from_parts(head, reqwest::Body::wrap(body)).into())
+    }
+
+    /// Drops `value` on the server's threads, as a dropped answer's stream is, so that what it holds stops there.
+    fn dropped_there(&self, value: impl Send + 'static) {
+        self.shared.runtime.spawn(async move {
+            drop(value);
+        });
     }
 
     /// The body of an answer, whose chunks the server's threads send as they come, holding `running`, and the caller
