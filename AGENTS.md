@@ -47,8 +47,8 @@ cargo test -p quoll-guides                                         # the Rust bl
 cargo install --path quoll-cli                                     # `cargo quoll`
 ```
 
-Each example is its own workspace, with its own `Cargo.lock`. Build and test it from its directory, `examples/notes`
-or `examples/docker`, with the same `cargo fmt`, `clippy`, `test` and `doc` as at the root, but without
+Each example is its own workspace, with its own `Cargo.lock`. Build and test it from its directory, `examples/notes`,
+`examples/docker` or `examples/nsh`, with the same `cargo fmt`, `clippy`, `test` and `doc` as at the root, but without
 `--all-features`. In `examples/notes`:
 
 ```bash
@@ -57,6 +57,19 @@ npm ci --prefix web                                                # the page's 
 cargo quoll build                                                  # the notes document, orval, then the page's build
 npm test --prefix web                                              # the page's tests, once orval has written its hooks
 cargo quoll dev                                                    # the notes server, orval and Vite, until Ctrl-C
+```
+
+In `examples/nsh`, `cargo test` runs the app on nsh's headless engine, with no other tool. Its page needs nsh's CLI,
+from the release of the version that `app/Cargo.toml` names, and the web tools of
+[the nsh guide](docs/guides/nsh.md#the-web-tools): the wasm32 target, a clang with its `llvm-ar`, and the pinned
+`wasm-bindgen` CLI. In development the app runs with `nsh run`, never `nsh package`, which is the release's:
+
+```bash
+cargo quoll dev                                                    # `list serve` and `nsh run`, until Ctrl-C
+cargo quoll build                                                  # `nsh package` of the page, into app/dist/List
+cargo run -p list -- serve --page app/dist/List                    # the server alone, the page beside the api
+cargo run -p list --features window -- window                      # the window on its server in process, with GTK 4
+CHROME=google-chrome cargo test -p list-server --test browser -- --ignored  # the page in a browser
 ```
 
 The client on wasm32 has two checks of its own, which CI's job `wasm32` runs. `quoll/tests/wasm32/check.sh` builds a
@@ -117,6 +130,18 @@ CHROME=google-chrome quoll/tests/browser/run.sh                   # or the path 
   the TypeScript.
 - `examples/docker/`: a contract of the Docker Engine API, which the example only calls, and a command line that uses
   it. Its test against a real daemon is skipped when no daemon answers, except in CI.
+- `examples/nsh/`: an app in Rust on nsh, native and web from one source, on the contract's own client. Its four
+  crates are the contract, its server, `app/`, with its `nsh.json`, and `list/`, and its guide is
+  `docs/guides/nsh.md`. The app and the server are libraries. `list` is the one binary, its command line in clap:
+  `list serve`, the server alone, and `list window`, the app's window on a server in process, whose tools it serves as
+  MCP on 127.0.0.1, or on the server that `--server` names. The window is behind the feature `window`, off by default,
+  which needs GTK 4 on Linux: the binary builds with no GTK, and its tests run there. The app takes the binary's client
+  through `launched_with`, a static, which nsh's own runners never set. The config of `cargo quoll` has no `api`: its
+  server is `list serve`, by `args`, `web.dev` is `nsh run` and `web.build` is `nsh package`. nsh writes its builds
+  into `app/target`, `app/.nsh` and `app/dist`, which are gitignored. The app's tests run it headless as a page of the
+  server, on port 0, and `list/tests/window.rs` runs it on the server in process. `server/tests/browser.rs`, ignored
+  by default, runs the packaged page in `CHROME`. The guide's Rust and TOML blocks are excerpts, which
+  `app/tests/guide.rs` checks.
 - `quoll/tests/wasm32/`: a contract whose client is built for `wasm32-unknown-unknown`, with every helper, and its
   futures checked `Send`. It is a workspace of its own, excluded from the root's, whose `Cargo.lock` is gitignored.
   `check.sh` builds it, then builds it with the feature `tunnel`, a route `-> TcpTunnel`, which must fail once, with
@@ -187,6 +212,11 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
   - The job `web`, which builds `cargo-quoll` at the root and runs `cargo quoll build` in `examples/notes`. That
     writes the notes document, runs orval and bundles the page. Then the job runs the page's `npm test`. A change of
     the contract that breaks the page breaks the pull request.
+  - The job `nsh`, which installs nsh's CLI from its release, checked against the digest that the workflow pins, and
+    the web tools. It builds `cargo-quoll` at the root, runs clippy of the app for wasm32, installs GTK 4 and runs
+    clippy of `list` with the feature `window`, then `cargo quoll build` in `examples/nsh`. Then it runs the browser
+    test of the packaged page in the runner's Chrome. Its `NSH_VERSION` and `NSH_SHA256` change with the nsh
+    dependencies of `examples/nsh/app/Cargo.toml` and `examples/nsh/list/Cargo.toml`.
   - The job `mirrors`, which checks that `quoll-macros/src/model/answers.txt` is a copy of quoll's
     `src/grammar/answers.txt`. The macro's mirror of quoll's grammar is tested on it, and each crate builds its tests
     from its own files: a change of one is copied to the other.
@@ -207,8 +237,8 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
   - moves the entries of `[Unreleased]` under the new version and its date, and updates the links at the bottom;
   - sets `version` in the root's `Cargo.toml`, then runs `cargo update --workspace` at the root and
     `cargo update -p quoll -p quoll-macros -p quoll-redact` in each example and in `quoll/tests/browser`, with
-    `-p quoll-cache` in the notes example and in `quoll/tests/browser`, whose `Cargo.lock` holds it through the
-    feature `server`, and `cargo update -p quoll-cache` in `benches/cache`;
+    `-p quoll-cache` in the notes and nsh examples and in `quoll/tests/browser`, whose `Cargo.lock` holds it through
+    the feature `server`, and `cargo update -p quoll-cache` in `benches/cache`;
   - raises every tag written in the docs, the README and the examples' comments, those of `quoll-cache` included.
     This command finds them all:
 

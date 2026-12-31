@@ -1,0 +1,19 @@
+[package]
+name = "list-api"
+description = "The contract of the nsh example: a shared list, its changes and an answer streamed"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+server = ["quoll/server"]
+client = ["quoll/client"]
+
+[dependencies]
+quoll.workspace = true
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

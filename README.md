@@ -289,6 +289,17 @@ cd examples/docker
 cargo run -p docker-cli -- ps -a
 ```
 
+[`examples/nsh`](examples/nsh) is an app written in Rust with [nsh](https://github.com/longbridge/nsh), native and
+web from one source, on the contract's own client. Its page follows a shared list live and reads a summary as it
+streams. Its one binary, `list`, runs the server alone, or the app's window on a server in its process, whose tools
+an agent calls as MCP. [An app in nsh](docs/guides/nsh.md) shows how it is built. Its page needs nsh's CLI and the
+web tools that the guide lists:
+
+```bash
+cd examples/nsh
+cargo quoll dev
+```
+
 ## Agent ready
 
 The contract is checked when it compiles: a route without its handler, a call with the wrong arguments, or a client

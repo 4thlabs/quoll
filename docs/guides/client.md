@@ -743,7 +743,8 @@ fn pages() -> Result<server::Builder, server::InvalidOrigin> {
 }
 ```
 
-A page of another origin needs `server::cors` on the server: [Layers](server.md#layers) shows it.
+A page of another origin needs `server::cors` on the server: [Layers](server.md#layers) shows it. [An app in
+nsh](nsh.md) shows a whole page in Rust, native and web from one source, that follows a stream and reads another.
 
 What a browser does otherwise, and what to do:
 

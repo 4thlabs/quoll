@@ -21,6 +21,8 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.19.0" }
 
 - **A server in process**: `server::Builder::in_process` and `in_process_on` serve a router that `Api::client(&server)`
   calls with no port, behind the feature `in-process` ([#225](https://github.com/4thlabs/quoll/issues/225)).
+- **The nsh example**, `examples/nsh`: an app in Rust, native and web from one source, and one binary, `list serve` or
+  `list window` on a server in process, with its guide [An app in nsh](docs/guides/nsh.md) ([#223](https://github.com/4thlabs/quoll/issues/223)).
 
 ### Changed
 

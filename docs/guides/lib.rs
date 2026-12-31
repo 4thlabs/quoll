@@ -57,6 +57,12 @@ mod openapi {}
 #[doc = include_str!("typescript.md")]
 mod typescript {}
 
+// Its Rust blocks are `rust,ignore`, excerpts of the nsh example, which no doctest compiles: the example's test
+// `app/tests/guide.rs` checks that each one is in its file.
+#[cfg(doctest)]
+#[doc = include_str!("nsh.md")]
+mod nsh {}
+
 #[cfg(doctest)]
 #[doc = include_str!("../cache.md")]
 mod cache {}
