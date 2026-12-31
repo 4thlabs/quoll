@@ -1803,6 +1803,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "http",
+ "http-body",
  "httpdate",
  "hyper",
  "hyper-util",

@@ -366,19 +366,37 @@ impl Builder {
             None => terminated()?,
         };
         let (stopping, told) = watch::channel(false);
-
-        // Around the router, inside every other layer: they see the events' body end as when its handler's stream
-        // ends.
-        let router = with_page(page, router).layer(map_response(move |response: Response| {
-            let response = ended_on_stop(response, &told);
-
-            async move { response }
-        }));
-
-        let router = layered(layers, router);
+        let router = serving(layers, page, router, told);
 
         run(listener, router, signals, stopping, grace, send_timeout).await
     }
+
+    /// The router that serves in the process, as [`serve_on`](Self::serve_on) makes it, and the grace of its stop.
+    #[cfg(feature = "in-process")]
+    pub(super) fn in_process_parts(
+        self,
+        router: Router,
+        told: watch::Receiver<bool>,
+    ) -> (Router, Duration) {
+        (serving(self.layers, self.page, router, told), self.grace)
+    }
+}
+
+/// `router` as a server serves it: with the page, the `Events` that end once `told` is `true`, and the layers around.
+fn serving(
+    layers: Vec<(Option<Rank>, Box<Add>)>,
+    page: Option<PathBuf>,
+    router: Router,
+    told: watch::Receiver<bool>,
+) -> Router {
+    // Around the router, inside every other layer: they see the events' body end as when its handler's stream ends.
+    let router = with_page(page, router).layer(map_response(move |response: Response| {
+        let response = ended_on_stop(response, &told);
+
+        async move { response }
+    }));
+
+    layered(layers, router)
 }
 
 /// An address [`Builder::serve`] binds: a `&str` or a `String`, as `"0.0.0.0:8080"` or `"localhost:8080"`, whose host

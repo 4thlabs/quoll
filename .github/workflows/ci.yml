@@ -52,7 +52,7 @@ jobs:
           - { name: server, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: server }
           - { name: client, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: client }
           - { name: mcp, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: mcp }
-          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client,mcp" }
+          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client,mcp,in-process" }
           - { name: redact, packages: "--package quoll-redact", features: "" }
           - { name: cache, packages: "--package quoll-cache", features: "" }
           - { name: guides, packages: "--package quoll-guides", features: "" }
@@ -76,7 +76,7 @@ jobs:
           - { name: server, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: server }
           - { name: client, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: client }
           - { name: mcp, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: mcp }
-          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client,mcp" }
+          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client,mcp,in-process" }
           - { name: redact, packages: "--package quoll-redact", features: "" }
           - { name: cache, packages: "--package quoll-cache", features: "" }
           - { name: guides, packages: "--package quoll-guides", features: "" }
@@ -98,7 +98,7 @@ jobs:
           - { name: server, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: server }
           - { name: client, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: client }
           - { name: mcp, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: mcp }
-          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client,mcp" }
+          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client,mcp,in-process" }
           - { name: redact, packages: "--package quoll-redact", features: "" }
           - { name: cache, packages: "--package quoll-cache", features: "" }
           - { name: guides, packages: "--package quoll-guides", features: "" }
@@ -129,7 +129,7 @@ jobs:
           - { name: server, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: server }
           - { name: client, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: client }
           - { name: mcp, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: mcp }
-          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client,mcp" }
+          - { name: all, packages: "--workspace --exclude quoll-guides --exclude quoll-cli", features: "server,client,mcp,in-process" }
           - { name: redact, packages: "--package quoll-redact", features: "" }
           - { name: cache, packages: "--package quoll-cache", features: "" }
           - { name: guides, packages: "--package quoll-guides", features: "" }

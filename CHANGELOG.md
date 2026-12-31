@@ -17,6 +17,16 @@ quoll = { git = "https://github.com/4thlabs/quoll", tag = "v0.19.0" }
 
 ## [Unreleased]
 
+### Added
+
+- **A server in process**: `server::Builder::in_process` and `in_process_on` serve a router that `Api::client(&server)`
+  calls with no port, behind the feature `in-process` ([#225](https://github.com/4thlabs/quoll/issues/225)).
+
+### Changed
+
+- **`Api::client` and `client::Builder::build`** take an `impl client::Served` in the place of `&str`: write `&*url` for
+  a type that derefs to `str` or a generic `&U`, and a closure for a `fn(&str)` ([#225](https://github.com/4thlabs/quoll/issues/225)).
+
 ## [0.19.0] - 2026-12-28
 
 ### Added

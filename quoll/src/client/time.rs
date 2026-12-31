@@ -4,7 +4,12 @@
 use std::time::{Duration, SystemTime};
 
 #[cfg(not(browser))]
-pub(crate) use tokio::time::{Instant, sleep, sleep_until, timeout_at};
+pub(crate) use tokio::time::Instant;
+#[cfg(all(not(browser), not(feature = "in-process")))]
+pub(crate) use tokio::time::{sleep, sleep_until, timeout_at};
+
+#[cfg(all(not(browser), feature = "in-process"))]
+pub(crate) use anywhere::{sleep, sleep_until, timeout_at};
 
 #[cfg(browser)]
 pub(crate) use browser::{Instant, sleep, sleep_until, timeout_at};
@@ -36,6 +41,68 @@ pub(crate) fn request_deadline(duration: Duration) -> Duration {
 
     #[cfg(browser)]
     return duration.min(browser::LONGEST);
+}
+
+/// Tokio's timers, on a thread with no tokio runtime too.
+///
+/// A call to a server in the process may be awaited on any executor, as a desktop app's, where a timer of tokio's
+/// panics as it is made. There, it is made on a runtime of quoll's own, which only keeps time. The server's runtime
+/// would not do: it ends with the stop, and a timer polled past the end of its runtime panics.
+#[cfg(all(not(browser), feature = "in-process"))]
+mod anywhere {
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    use tokio::runtime::{Builder, EnterGuard, Handle, Runtime};
+    use tokio::time::{Instant, Sleep, Timeout};
+
+    /// The runtime that keeps the time of the threads that have none, on one thread, started by the first timer made
+    /// there.
+    static CLOCK: OnceLock<Runtime> = OnceLock::new();
+
+    /// [`CLOCK`], started unless it is already. It panics when the system gives no thread, as `std::thread::spawn`
+    /// does, and the next timer tries again.
+    fn clock() -> &'static Runtime {
+        if let Some(clock) = CLOCK.get() {
+            return clock;
+        }
+
+        let started = Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("quoll-clock")
+            .enable_time()
+            .build()
+            .unwrap_or_else(|error| panic!("the thread `quoll-clock` cannot start: {error}"));
+
+        CLOCK.get_or_init(|| started)
+    }
+
+    /// The context a timer is made in: the caller's own runtime, whose clock a test may pause, or else [`clock`].
+    fn entered() -> Option<EnterGuard<'static>> {
+        if Handle::try_current().is_ok() {
+            return None;
+        }
+
+        Some(clock().enter())
+    }
+
+    pub(crate) fn sleep(wait: Duration) -> Sleep {
+        let _entered = entered();
+
+        tokio::time::sleep(wait)
+    }
+
+    pub(crate) fn sleep_until(at: Instant) -> Sleep {
+        let _entered = entered();
+
+        tokio::time::sleep_until(at)
+    }
+
+    pub(crate) fn timeout_at<F: IntoFuture>(at: Instant, future: F) -> Timeout<F::IntoFuture> {
+        let _entered = entered();
+
+        tokio::time::timeout_at(at, future)
+    }
 }
 
 /// The browser's timers, wasmtimer's, and its clock.

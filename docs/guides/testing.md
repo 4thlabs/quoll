@@ -113,6 +113,35 @@ async fn the_server_answers_with_its_layers() -> anyhow::Result<()> {
 }
 ```
 
+### With no port
+
+With the feature `in-process`, a test serves the router [in the process](server.md#in-process), with the server's
+layers, and opens no port:
+
+```rust,test_harness
+# use quoll::{Response, Result, server};
+# quoll::api! {
+#     pub api Api = "/api";
+#     pub group Health {
+#         GET "/health" => health() -> String;
+#     }
+# }
+# struct App;
+# impl HealthServer for App {
+#     async fn health(&self) -> Result<Response<String>> {
+#         Ok(Response::new("ok".into()))
+#     }
+# }
+#[tokio::test]
+async fn the_server_answers_in_the_process() -> anyhow::Result<()> {
+    let server = server::builder().in_process(Api::router(ApiServices { health: App }))?;
+    let api = Api::client(&server)?;
+
+    assert_eq!(api.health().health().await?, "ok");
+    Ok(())
+}
+```
+
 ## Fakes
 
 The trait of a group, `Notes`, is the one that the client implements. Code written for `&impl Notes` takes the

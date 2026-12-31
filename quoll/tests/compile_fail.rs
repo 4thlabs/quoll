@@ -35,6 +35,11 @@
 //!   `#[client(none)]` built, in `client_none_has_no_client`, or its trait faked, in `client_none_has_no_fake`, each
 //!   rustc's own error, as the contract writes none; and a fan-out whose calls a `.map` of the stream makes, which
 //!   rustc refuses as not `Send` (rust-lang/rust#64552), in `fan_out_mapped_on_the_stream`.
+//! - `tests/compile_fail_served/`, built with the feature `client` and not `in-process`: `Api::client` or `build`
+//!   given what is not where an api is served, a port, a `String` by value or a type of the user's own that derefs
+//!   to a `str`.
+//! - `tests/compile_fail_in_process/`, built with the feature `in-process`: the same port, whose note names
+//!   `&server` too.
 //! - `tests/compile_fail_neither/`, built with neither feature: what each side would repeat a message of its own for.
 //!   A type the contract names `Created`, `Accepted`, `Form`, `Text`, `Bytes`, `Events`, `JsonLines`, `ByteStream` or
 //!   `TcpTunnel` that is not quoll's; a scheme of an api or a `quoll::group!` that serves that does not implement
@@ -93,6 +98,22 @@ fn a_fake_implements_every_route_as_the_client_does() {
 
     cases.pass("tests/pass_client/*.rs");
     cases.compile_fail("tests/compile_fail_client/*.rs");
+}
+
+#[cfg(all(feature = "client", not(feature = "in-process")))]
+#[test]
+fn what_is_not_where_an_api_is_served_says_to_give_its_url() {
+    let cases = trybuild::TestCases::new();
+
+    cases.compile_fail("tests/compile_fail_served/*.rs");
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn what_is_not_where_an_api_is_served_says_to_give_its_url_or_the_server() {
+    let cases = trybuild::TestCases::new();
+
+    cases.compile_fail("tests/compile_fail_in_process/*.rs");
 }
 
 #[cfg(not(feature = "client"))]

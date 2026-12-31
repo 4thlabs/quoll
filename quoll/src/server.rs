@@ -52,11 +52,16 @@
 //! count the answers of each operation.
 //!
 //! [`Builder::page`] serves the page a bundler builds beside the api, on the same origin.
+//!
+//! With the feature `in-process`, `Builder::in_process` serves the router in the process, with its layers and its
+//! page: the contract's client calls it as `Api::client(&server)`, in the place of a URL, and no port is open.
 
 pub(crate) mod body_limit;
 mod builder;
 mod compression;
 mod cors;
+#[cfg(feature = "in-process")]
+pub(crate) mod in_process;
 pub(crate) mod no_delay;
 mod page;
 mod request_id;
@@ -70,6 +75,8 @@ pub use builder::{Address, Builder, builder};
 pub use compression::compression;
 pub(crate) use cors::Origins;
 pub use cors::{InvalidOrigin, cors};
+#[cfg(feature = "in-process")]
+pub use in_process::InProcess;
 pub use request_id::{RequestId, request_id};
 pub use timeout::timeout;
 pub use trace::trace;
