@@ -238,6 +238,3 @@ Building the page needs, beside nsh's CLI:
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130 --locked
 ```
-
-Until a version of nsh defines it, `app/src/random.rs` holds the hook through which getrandom asks nsh's web runtime
-for random bytes: it is temporary.

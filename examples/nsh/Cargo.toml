@@ -16,9 +16,7 @@ rust-version = "1.97"
 quoll = { path = "../../quoll" }
 
 [workspace.lints.rust]
-# `deny` rather than `forbid`, so that the hook of `app/src/random.rs` alone may be unsafe, until the nsh version that
-# defines it: then `forbid` again.
-unsafe_code = "deny"
+unsafe_code = "forbid"
 
 # The config of `cargo quoll`, run from this directory, its paths relative to it. It has no `api`: the app calls the
 # contract's own client, and nothing reads the OpenAPI document.

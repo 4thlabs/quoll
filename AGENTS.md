@@ -133,8 +133,7 @@ CHROME=google-chrome quoll/tests/browser/run.sh                   # or the path 
   `cargo quoll` has no `api`: `web.dev` is `nsh run` and `web.build` is `nsh package`. nsh writes its builds into
   `app/target`, `app/.nsh` and `app/dist`, which are gitignored. The app's tests run it headless as a page of the
   server, on port 0. `server/tests/browser.rs`, ignored by default, runs the packaged page in `CHROME`. The guide's
-  Rust and TOML blocks are excerpts, which `app/tests/guide.rs` checks. `app/src/random.rs`, getrandom's hook on nsh's
-  web runtime, is the one unsafe code, under a `deny`, until the nsh version that defines the hook.
+  Rust and TOML blocks are excerpts, which `app/tests/guide.rs` checks.
 - `quoll/tests/wasm32/`: a contract whose client is built for `wasm32-unknown-unknown`, with every helper, and its
   futures checked `Send`. It is a workspace of its own, excluded from the root's, whose `Cargo.lock` is gitignored.
   `check.sh` builds it, then builds it with the feature `tunnel`, a route `-> TcpTunnel`, which must fail once, with
