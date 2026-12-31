@@ -36,10 +36,14 @@ impl Builder {
     /// bounds the call as over the network: the head, and the body of a route whose result is not a stream, fail with
     /// an error of [`ErrorKind::Timeout`](crate::ErrorKind::Timeout) once it has passed.
     ///
-    /// The server answers the requests of its own URL alone: a request to another origin, as a redirect to another
-    /// site, is an error of the call, and its router never sees it. What a connection gives does not come in process:
-    /// a route `-> TcpTunnel`, which needs an upgrade, fails, and reqwest's own settings, its redirects among them, are
-    /// not applied, whereas [`client::redirects`](crate::client::redirects) and every other middleware are.
+    /// A client of the server follows its redirects as reqwest does over the network, ten at most: with no
+    /// [`client::redirects`](crate::client::redirects) given, its chain gets `redirects(10)`, and a `redirects(n)` given
+    /// is kept. The server answers the requests of its own URL alone: a request to another origin, as a redirect to
+    /// another site, is an error of the call, and its router never sees it.
+    ///
+    /// What only a connection gives does not come in process. A route `-> TcpTunnel` asks for an upgrade: its call
+    /// fails before the router sees it, with an error whose source says that a tunnel needs a connection. The other
+    /// settings of reqwest's own client, as its proxy and its TLS, are not applied, whereas every middleware is.
     ///
     /// [`page`](Self::page) serves its files, but its directory is not checked for an `index.html`, as
     /// [`serve_on`](Self::serve_on) checks it. [`shutdown`](Self::shutdown), [`send_timeout`](Self::send_timeout),

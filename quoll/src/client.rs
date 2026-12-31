@@ -99,11 +99,12 @@ mod follow;
 mod redirects;
 mod request;
 mod retry;
-pub(crate) mod served;
+mod served;
 pub(crate) mod time;
 mod token;
 mod trace;
 
+pub(crate) use builder::Chain;
 pub use builder::{Builder, Contract, builder};
 pub use follow::{Followed, Following, Reconnect, follow};
 pub use redirects::redirects;

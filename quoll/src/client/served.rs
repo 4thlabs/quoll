@@ -48,23 +48,6 @@ impl<T: sealed::Place + ?Sized> Served for &T {}
 
 impl<T: sealed::Place + ?Sized> Served for &mut T {}
 
-/// The chain `built` of a client of the api at `served`: with, last, the middleware that calls the server in the
-/// process when `served` is one, whatever the middleware before, so that the request never reaches the network.
-pub(crate) fn chain_to(
-    built: reqwest_middleware::ClientBuilder,
-    served: &impl Served,
-) -> reqwest_middleware::ClientWithMiddleware {
-    #[cfg(feature = "in-process")]
-    if let Some(server) = served.server() {
-        return built.with_arc(server).build();
-    }
-
-    #[cfg(not(feature = "in-process"))]
-    let _ = served;
-
-    built.build()
-}
-
 mod sealed {
     use std::borrow::Cow;
     use std::cell::{Ref, RefMut};

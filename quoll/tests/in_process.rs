@@ -23,7 +23,9 @@ use futures_util::{StreamExt, stream};
 use http::header::{CONTENT_TYPE, LOCATION};
 use http::{Extensions, HeaderName, StatusCode};
 use quoll::server::{InProcess, RequestId};
-use quoll::{Call, Error, ErrorKind, Events, JsonLines, Response, Result, Text, client, server};
+use quoll::{
+    Call, Error, ErrorKind, Events, JsonLines, Response, Result, TcpTunnel, Text, client, server,
+};
 use reqwest_middleware::Middleware;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -70,6 +72,8 @@ quoll::api! {
         GET "/panicking" => panicking() -> Text;
         GET "/trickle"   => trickle() -> Text;
         GET "/away"      => away() -> Text;
+        GET "/moved"     => moved() -> Text;
+        POST "/tunnel"   => tunnel() -> TcpTunnel;
     }
 }
 
@@ -176,7 +180,9 @@ fn router() -> (Router, App, mpsc::UnboundedReceiver<&'static str>) {
     let router = Api::router(ApiServices { notes: app.clone() })
         .route("/panicking", get(panicking))
         .route("/trickle", get(trickle))
-        .route("/away", get(away));
+        .route("/away", get(away))
+        .route("/moved", get(moved))
+        .route("/landing", get(landing));
 
     (router, app, sayings)
 }
@@ -206,6 +212,16 @@ async fn away() -> impl IntoResponse {
         StatusCode::TEMPORARY_REDIRECT,
         [(LOCATION, "https://example.com/away")],
     )
+}
+
+/// A redirect to another route of the server.
+async fn moved() -> impl IntoResponse {
+    (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, "/landing")])
+}
+
+/// Where `moved` leads.
+async fn landing() -> impl IntoResponse {
+    (TEXT, "landed")
 }
 
 /// The api served in the process by `builder`.
@@ -578,4 +594,40 @@ fn a_server_is_send_and_sync() {
     fn is_send_and_sync<T: Send + Sync>() {}
 
     is_send_and_sync::<InProcess>();
+}
+
+#[tokio::test]
+async fn a_client_follows_redirects_as_over_the_network() {
+    let (server, _, _) = served(server::builder());
+    let site = Site::client(&server).unwrap();
+    let held = client::builder()
+        .with(client::redirects(0))
+        .build::<Site>(&server)
+        .unwrap();
+
+    let followed = site.files().moved().await.unwrap();
+    let refused = held.files().moved().await.unwrap_err();
+
+    assert_eq!(followed.0, "landed");
+    assert!(
+        chain(&refused)
+            .iter()
+            .any(|message| message == "the call was redirected more than 0 times"),
+        "{:?}",
+        chain(&refused)
+    );
+}
+
+#[tokio::test]
+async fn a_tunnel_says_it_needs_a_connection() {
+    let (server, _, _) = served(server::builder());
+    let site = Site::client(&server).unwrap();
+
+    let error = site.files().tunnel().await.unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Middleware);
+    assert_eq!(
+        error.source().unwrap().to_string(),
+        "a tunnel needs a connection, which the server of this process does not have"
+    );
 }

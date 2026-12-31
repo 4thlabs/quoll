@@ -9,6 +9,7 @@ use std::sync::Arc;
 use futures_util::future::{Either, select};
 use futures_util::{StreamExt, stream};
 use http::Extensions;
+use http::header::UPGRADE;
 use reqwest::{Request, Response, ResponseBuilderExt, Url};
 use reqwest_middleware::{Middleware, Next};
 use tokio::sync::mpsc;
@@ -48,6 +49,11 @@ impl Calls {
             return Err(reqwest_middleware::Error::middleware(OtherOrigin(
                 url.origin().ascii_serialization(),
             )));
+        }
+
+        // An upgrade switches a connection to another protocol, and a call in the process has none.
+        if request.headers().contains_key(UPGRADE) {
+            return Err(reqwest_middleware::Error::middleware(NoConnection));
         }
 
         let Some(running) = self.shared.running().clone() else {
@@ -267,6 +273,18 @@ impl fmt::Display for OtherOrigin {
 }
 
 impl std::error::Error for OtherOrigin {}
+
+/// A request for an upgrade, a route `-> TcpTunnel`, which switches a connection to another protocol.
+#[derive(Debug)]
+struct NoConnection;
+
+impl fmt::Display for NoConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a tunnel needs a connection, which the server of this process does not have")
+    }
+}
+
+impl std::error::Error for NoConnection {}
 
 /// The body of an answer that did not end by the deadline of the call.
 #[derive(Debug)]
