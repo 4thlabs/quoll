@@ -4,9 +4,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::Request;
 use axum::http::Method;
 use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
 use list_api::{Api, ApiClient, Items, NewItem};
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
@@ -74,14 +77,65 @@ impl Served {
     }
 }
 
-/// The api, but its stream of changes, which answers a 404: calling it again would fail the same way, so `follow`
-/// stops.
-fn without_changes() -> axum::Router {
-    let refused = axum::routing::get(|| async { quoll::Error::not_found("no changes here") });
+/// The answer of a stream of changes that is refused: calling it again would fail the same way, so `follow` stops.
+fn no_changes() -> quoll::Error {
+    quoll::Error::not_found("no changes here")
+}
 
+/// The api, but its stream of changes, which is refused.
+fn without_changes() -> axum::Router {
     axum::Router::new()
-        .route("/api/items/events", refused)
+        .route(
+            "/api/items/events",
+            axum::routing::get(|| async { no_changes() }),
+        )
         .fallback_service(list_server::router(Duration::ZERO))
+}
+
+/// The api, whose stream of changes the test cuts: the stream open then ends, and each call after is refused.
+#[derive(Clone)]
+struct Cut {
+    cut: watch::Sender<bool>,
+}
+
+impl Cut {
+    fn not_yet() -> Self {
+        Self {
+            cut: watch::Sender::new(false),
+        }
+    }
+
+    fn router(&self) -> axum::Router {
+        let cut = self.cut.clone();
+
+        list_server::router(Duration::ZERO).layer(middleware::from_fn(
+            move |request: Request, next: Next| {
+                let mut cut = cut.subscribe();
+
+                async move {
+                    if request.uri().path() != "/api/items/events" {
+                        return next.run(request).await;
+                    }
+
+                    if *cut.borrow() {
+                        return no_changes().into_response();
+                    }
+
+                    let (head, body) = next.run(request).await.into_parts();
+                    let until_cut = async move {
+                        let _ = cut.wait_for(|cut| *cut).await;
+                    };
+                    let body = body.into_data_stream().take_until(until_cut);
+
+                    Response::from_parts(head, Body::from_stream(body))
+                }
+            },
+        ))
+    }
+
+    fn now(&self) {
+        self.cut.send_replace(true);
+    }
 }
 
 /// The api, whose server holds each add and toggle until the test lets it through, and counts them.
@@ -264,6 +318,39 @@ fn a_stream_that_stops_says_so() -> Result<(), String> {
     app.wait_for(
         "text:Not live any more: 404 Not Found: no changes here. Reload to follow the list again.",
     )
+}
+
+#[test]
+fn a_row_takes_no_press_while_the_list_is_not_live() -> Result<(), String> {
+    let cut = Cut::not_yet();
+    let served = Served::start_with(cut.router());
+
+    served.add("Milk");
+
+    let mut app = served.open();
+
+    app.wait_for("label:Milk")?;
+    cut.now();
+    app.wait_for(
+        "text:Not live any more: 404 Not Found: no changes here. Reload to follow the list again.",
+    )?;
+
+    let pressed = app.press("label:Milk");
+
+    assert!(
+        pressed
+            .as_ref()
+            .is_err_and(|error| error.contains("is disabled")),
+        "the row took the press: {pressed:?}"
+    );
+
+    let items = served
+        .runtime
+        .block_on(async { served.api.items().list().await })
+        .map_err(|error| error.to_string())?;
+
+    assert!(!items[0].done, "no toggle reached the server");
+    Ok(())
 }
 
 #[test]

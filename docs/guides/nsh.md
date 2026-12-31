@@ -120,8 +120,18 @@ async fn read_list(api: &ApiClient, items: Signal<Option<Vec<Item>>>, feed: Sign
 ```
 
 A press of a row sends `toggle(id)`, not the value that the row shows. The server turns the item under its lock, so
-two quick presses are two turns, in its order, and the row is back as it was. While the stream is live, the page
-leaves the answer aside, as the stream brings each turn in order.
+two quick presses are two turns, in its order, and the row is back as it was.
+
+The stream is the one source of a row: the answer of a toggle only clears or shows the error of the last action, so two
+answers that come out of order cannot leave a row wrong. While the stream is not live, the rows take no press, and a
+screen reader says they are disabled:
+
+[`examples/nsh/app/src/screen.rs`](../../examples/nsh/app/src/screen.rs)
+
+```rust,ignore
+        // No press, no press feedback, and a screen reader says so, until the stream is live.
+        .disabled(move || feed.with(|feed| *feed != Feed::Live))
+```
 
 The task is the screen's. It ends when the screen goes, and the stream with it.
 

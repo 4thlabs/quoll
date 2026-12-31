@@ -184,16 +184,19 @@ fn list(
         .child(each(
             rows,
             |item| item.id,
-            move |item, index| row(api.clone(), item, index, items, feed, failed),
+            move |item, index| row(api.clone(), item, index, feed, failed),
         ))
 }
 
-/// An item, which a press turns done or not done.
+/// An item, which a press turns done or not done while the list is live.
+///
+/// The row shows what the stream says, and nothing else: the answer of a toggle only clears or shows the error of the
+/// last action. With one source, two answers that come out of order cannot leave the row wrong, and without the stream
+/// a press could not show its turn: the row takes no press then.
 fn row(
     api: ApiClient,
     item: ReadSignal<Item>,
     index: ReadSignal<usize>,
-    items: Signal<Option<Vec<Item>>>,
     feed: Signal<Feed>,
     failed: Signal<Option<String>>,
 ) -> impl IntoElement {
@@ -206,25 +209,7 @@ fn row(
 
         spawn(async move {
             match api.items().toggle(id).await {
-                Ok(toggled) => {
-                    failed.set(None);
-
-                    // A live stream brings each turn in the server's order: the answer, on another connection, may
-                    // come after a newer one. Without the stream, the answer is all the page has, and the list read
-                    // when the stream is back puts the rest right.
-                    if feed.get_untracked() != Feed::Live {
-                        items.update(|items| {
-                            if let Some(items) = items {
-                                let change = Change::Ticked {
-                                    id,
-                                    done: toggled.done,
-                                };
-
-                                apply(items, change);
-                            }
-                        });
-                    }
-                }
+                Ok(_) => failed.set(None),
                 Err(error) => failed.set(Some(said(&error))),
             }
         });
@@ -250,6 +235,9 @@ fn row(
             _ => style.border_t_1().border_t_color(theme().border),
         })
         .active(|style| style.bg(move || theme().accent))
+        // No press, no press feedback, and a screen reader says so, until the stream is live.
+        .disabled(move || feed.with(|feed| *feed != Feed::Live))
+        .disabled_style(|style| style.opacity(0.5))
         .on_press(toggle)
         .child(
             view()
