@@ -1455,6 +1455,11 @@ impl StateMachineTest for CacheTest {
             .start_paused(true)
             .build()
             .unwrap();
+        // Off a runtime, `Instant::now()` is the real clock. The paused one starts an hour ahead of it, more than a case
+        // takes, so that a time taken there is always past for the runtime: else, on a slow machine, a load asked there
+        // is due at a time that the runtime never reaches.
+        runtime.block_on(tokio::time::advance(secs(3600)));
+
         let registry: Shared<Registry> = Arc::default();
         let cache = {
             let _entered = runtime.enter();
