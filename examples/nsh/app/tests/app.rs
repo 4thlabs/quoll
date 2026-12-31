@@ -16,6 +16,13 @@ use nsh_testing::Headless;
 use tokio::runtime::Runtime;
 use tokio::sync::{Semaphore, watch};
 
+/// What the header says once the stream of changes stopped for good, refused.
+const STOPPED: &str =
+    "text:Not live any more: 404 Not Found: no changes here. Reload to follow the list again.";
+
+/// The problem of an add whose text is blank.
+const BLANK: &str = "text:400 Bad Request: the text of an item is blank";
+
 /// What the answer about Milk, done, and Bread shows: its Markdown's texts end to end, a bullet before each item.
 const ANSWER: &str = "The list•Milk, done•Bread, to do1 of 2 done.";
 
@@ -28,7 +35,7 @@ struct Served {
 
 impl Served {
     fn start() -> Self {
-        Self::start_with(list_server::router(Duration::ZERO))
+        Self::start_with(api())
     }
 
     fn start_with(router: axum::Router) -> Self {
@@ -77,6 +84,11 @@ impl Served {
     }
 }
 
+/// The api, with no pause between the pieces of an answer.
+fn api() -> axum::Router {
+    list_server::router(Duration::ZERO)
+}
+
 /// The answer of a stream of changes that is refused: calling it again would fail the same way, so `follow` stops.
 fn no_changes() -> quoll::Error {
     quoll::Error::not_found("no changes here")
@@ -89,10 +101,10 @@ fn without_changes() -> axum::Router {
             "/api/items/events",
             axum::routing::get(|| async { no_changes() }),
         )
-        .fallback_service(list_server::router(Duration::ZERO))
+        .fallback_service(api())
 }
 
-/// The api, whose stream of changes the test cuts: the stream open then ends, and each call after is refused.
+/// The stream of changes of a router, which the test cuts: the stream opens, then ends, and each call after is refused.
 #[derive(Clone)]
 struct Cut {
     cut: watch::Sender<bool>,
@@ -105,32 +117,29 @@ impl Cut {
         }
     }
 
-    fn router(&self) -> axum::Router {
+    fn around(&self, router: axum::Router) -> axum::Router {
         let cut = self.cut.clone();
 
-        list_server::router(Duration::ZERO).layer(middleware::from_fn(
-            move |request: Request, next: Next| {
-                let mut cut = cut.subscribe();
+        router.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let mut cut = cut.subscribe();
 
-                async move {
-                    if request.uri().path() != "/api/items/events" {
-                        return next.run(request).await;
-                    }
-
-                    if *cut.borrow() {
-                        return no_changes().into_response();
-                    }
-
-                    let (head, body) = next.run(request).await.into_parts();
-                    let until_cut = async move {
-                        let _ = cut.wait_for(|cut| *cut).await;
-                    };
-                    let body = body.into_data_stream().take_until(until_cut);
-
-                    Response::from_parts(head, Body::from_stream(body))
+            async move {
+                if request.uri().path() != "/api/items/events" {
+                    return next.run(request).await;
                 }
-            },
-        ))
+
+                if *cut.borrow() {
+                    return no_changes().into_response();
+                }
+
+                let (head, body) = next.run(request).await.into_parts();
+                // The test's end, which drops the sender, ends the stream too.
+                let until_cut = async move { cut.wait_for(|cut| *cut).await.is_ok() };
+                let body = body.into_data_stream().take_until(until_cut);
+
+                Response::from_parts(head, Body::from_stream(body))
+            }
+        }))
     }
 
     fn now(&self) {
@@ -138,7 +147,7 @@ impl Cut {
     }
 }
 
-/// The api, whose server holds each add and toggle until the test lets it through, and counts them.
+/// The adds and toggles of a router, which it holds until the test lets them through, and counts.
 #[derive(Clone)]
 struct Gate {
     open: Arc<Semaphore>,
@@ -158,28 +167,26 @@ impl Gate {
         }
     }
 
-    fn router(&self) -> axum::Router {
+    fn around(&self, router: axum::Router) -> axum::Router {
         let gate = self.clone();
 
-        list_server::router(Duration::ZERO).layer(middleware::from_fn(
-            move |request: Request, next: Next| {
-                let gate = gate.clone();
+        router.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let gate = gate.clone();
 
-                async move {
-                    if request.method() == Method::GET {
-                        return next.run(request).await;
-                    }
-
-                    gate.writes.send_modify(|writes| *writes += 1);
-                    gate.open.acquire().await.expect("the gate stays").forget();
-
-                    let response = next.run(request).await;
-
-                    gate.answered.send_modify(|answered| *answered += 1);
-                    response
+            async move {
+                if request.method() == Method::GET {
+                    return next.run(request).await;
                 }
-            },
-        ))
+
+                gate.writes.send_modify(|writes| *writes += 1);
+                gate.open.acquire().await.expect("the gate stays").forget();
+
+                let response = next.run(request).await;
+
+                gate.answered.send_modify(|answered| *answered += 1);
+                response
+            }
+        }))
     }
 
     /// Lets `count` adds or toggles through, the ones held first.
@@ -230,7 +237,7 @@ fn a_blank_item_shows_the_problem() -> Result<(), String> {
     let mut app = served.open();
 
     app.press("Add")?;
-    app.wait_for("text:400 Bad Request: the text of an item is blank")?;
+    app.wait_for(BLANK)?;
     // The add failed, not the stream: the header still says the list is live.
     app.wait_for("text:Shared and live: every page sees each change.")?;
 
@@ -238,10 +245,7 @@ fn a_blank_item_shows_the_problem() -> Result<(), String> {
     app.type_text("label:New item", "Bread")?;
     app.press("Add")?;
     app.wait_for("label:Bread")?;
-    app.wait_for_gone(
-        "text:400 Bad Request: the text of an item is blank",
-        Duration::from_secs(5),
-    )
+    app.wait_for_gone(BLANK, Duration::from_secs(5))
 }
 
 #[test]
@@ -315,33 +319,87 @@ fn a_stream_that_stops_says_so() -> Result<(), String> {
     let served = Served::start_with(without_changes());
     let mut app = served.open_page();
 
-    app.wait_for(
-        "text:Not live any more: 404 Not Found: no changes here. Reload to follow the list again.",
-    )
+    app.wait_for(STOPPED)
 }
 
 #[test]
-fn a_row_takes_no_press_while_the_list_is_not_live() -> Result<(), String> {
+fn nothing_takes_a_press_while_the_list_is_not_live() -> Result<(), String> {
     let cut = Cut::not_yet();
-    let served = Served::start_with(cut.router());
+    let served = Served::start_with(cut.around(api()));
 
     served.add("Milk");
 
     let mut app = served.open();
 
     app.wait_for("label:Milk")?;
+    app.type_text("label:New item", "Bread")?;
     cut.now();
-    app.wait_for(
-        "text:Not live any more: 404 Not Found: no changes here. Reload to follow the list again.",
-    )?;
+    app.wait_for(STOPPED)?;
 
-    let pressed = app.press("label:Milk");
+    for selector in ["label:Milk", "Add"] {
+        let pressed = app.press(selector);
 
-    assert!(
-        pressed
-            .as_ref()
-            .is_err_and(|error| error.contains("is disabled")),
-        "the row took the press: {pressed:?}"
+        assert!(
+            pressed
+                .as_ref()
+                .is_err_and(|error| error.contains("is disabled")),
+            "`{selector}` took the press: {pressed:?}"
+        );
+    }
+
+    // The draft stays, for when the list is live again.
+    app.wait_for("text:Bread")
+}
+
+#[test]
+fn the_answer_of_a_toggle_leaves_the_row_to_the_stream() -> Result<(), String> {
+    let gate = Gate::closed();
+    let cut = Cut::not_yet();
+    let served = Served::start_with(cut.around(gate.around(api())));
+
+    // Milk, and a blank add, whose error the toggle's answer takes away.
+    gate.let_through(2);
+    served.add("Milk");
+
+    let mut app = served.open();
+
+    app.wait_for("label:Milk")?;
+    app.press("Add")?;
+    app.wait_for(BLANK)?;
+    app.press("label:Milk")?;
+    cut.now();
+    app.wait_for(STOPPED)?;
+    gate.let_through(1);
+    app.wait_for_gone(BLANK, Duration::from_secs(5))?;
+
+    assert_eq!(
+        app.screen().count("label:Milk, done")?,
+        0,
+        "the answer turned the row"
+    );
+    assert!(app.screen().matches("label:Milk")?);
+    Ok(())
+}
+
+#[test]
+fn the_answer_of_an_add_leaves_the_list_to_the_stream() -> Result<(), String> {
+    let gate = Gate::closed();
+    let cut = Cut::not_yet();
+    let served = Served::start_with(cut.around(gate.around(api())));
+    let mut app = served.open();
+
+    app.type_text("label:New item", "Bread")?;
+    app.press("Add")?;
+    cut.now();
+    app.wait_for(STOPPED)?;
+    gate.let_through(1);
+    // The answer clears the draft: the text is gone once it came, as no row shows it.
+    app.wait_for_gone("text:Bread", Duration::from_secs(5))?;
+
+    assert_eq!(
+        app.screen().count("label:Bread")?,
+        0,
+        "the answer added the row"
     );
 
     let items = served
@@ -349,14 +407,14 @@ fn a_row_takes_no_press_while_the_list_is_not_live() -> Result<(), String> {
         .block_on(async { served.api.items().list().await })
         .map_err(|error| error.to_string())?;
 
-    assert!(!items[0].done, "no toggle reached the server");
+    assert_eq!(items.len(), 1, "the server added Bread");
     Ok(())
 }
 
 #[test]
 fn an_add_on_its_way_takes_no_other() -> Result<(), String> {
     let gate = Gate::closed();
-    let served = Served::start_with(gate.router());
+    let served = Served::start_with(gate.around(api()));
     let mut app = served.open();
 
     app.type_text("label:New item", "Milk")?;
@@ -376,7 +434,7 @@ fn an_add_on_its_way_takes_no_other() -> Result<(), String> {
 #[test]
 fn two_presses_turn_an_item_back() -> Result<(), String> {
     let gate = Gate::closed();
-    let served = Served::start_with(gate.router());
+    let served = Served::start_with(gate.around(api()));
 
     gate.let_through(1);
     served.add("Milk");

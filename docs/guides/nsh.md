@@ -92,6 +92,8 @@ fn follow(api: ApiClient, items: Signal<Option<Vec<Item>>>, feed: Signal<Feed>) 
 }
 ```
 
+The task is the screen's. It ends when the screen goes, and the stream with it.
+
 Each time the stream connects, the list is read again. A change made while the stream was down is then on the page.
 A failure that calling again would not change, as a 404, stops `follow`: the header then says that the list is no
 longer live, and that a reload follows it again.
@@ -122,18 +124,21 @@ async fn read_list(api: &ApiClient, items: Signal<Option<Vec<Item>>>, feed: Sign
 A press of a row sends `toggle(id)`, not the value that the row shows. The server turns the item under its lock, so
 two quick presses are two turns, in its order, and the row is back as it was.
 
-The stream is the one source of a row: the answer of a toggle only clears or shows the error of the last action, so two
-answers that come out of order cannot leave a row wrong. While the stream is not live, the rows take no press, and a
-screen reader says they are disabled:
+The rows are what the stream and the list read at each connection say, and nothing else. The answer of an add or a
+toggle only clears the draft, or clears or shows the error of the last action: an added item shows when the stream
+brings it, as a turn does. With one source, no answer that comes out of order can leave a row wrong, nor the items in
+another order than on the other pages. While the stream is not live, a press could not show what it did: the rows and
+Add take no press, Enter adds nothing, the draft stays, and a screen reader says they are disabled:
 
 [`examples/nsh/app/src/screen.rs`](../../examples/nsh/app/src/screen.rs)
 
 ```rust,ignore
-        // No press, no press feedback, and a screen reader says so, until the stream is live.
-        .disabled(move || feed.with(|feed| *feed != Feed::Live))
+/// Whether the page takes no change to the list: until the stream is live, as the rows are what the stream and the list
+/// read at each connection say, and nothing else.
+fn closed(feed: Signal<Feed>) -> impl Fn() -> bool + Copy {
+    move || feed.with(|feed| *feed != Feed::Live)
+}
 ```
-
-The task is the screen's. It ends when the screen goes, and the stream with it.
 
 ## The answer, read once
 

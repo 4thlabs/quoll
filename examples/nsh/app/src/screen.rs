@@ -54,7 +54,7 @@ pub(crate) fn screen(api: ApiClient) -> impl IntoElement {
             },
         ))
         .child(list(api.clone(), items, feed, failed))
-        .child(add_field(api.clone(), items, failed))
+        .child(add_field(api.clone(), feed, failed))
         .child(answer(api))
 }
 
@@ -103,6 +103,12 @@ async fn read_list(api: &ApiClient, items: Signal<Option<Vec<Item>>>, feed: Sign
             }
         }
     }
+}
+
+/// Whether the page takes no change to the list: until the stream is live, as the rows are what the stream and the list
+/// read at each connection say, and nothing else.
+fn closed(feed: Signal<Feed>) -> impl Fn() -> bool + Copy {
+    move || feed.with(|feed| *feed != Feed::Live)
 }
 
 /// A change, once: the list read when the stream connected may already hold it.
@@ -190,9 +196,9 @@ fn list(
 
 /// An item, which a press turns done or not done while the list is live.
 ///
-/// The row shows what the stream says, and nothing else: the answer of a toggle only clears or shows the error of the
-/// last action. With one source, two answers that come out of order cannot leave the row wrong, and without the stream
-/// a press could not show its turn: the row takes no press then.
+/// The row shows what the stream and the list read at each connection say, and nothing else: the answer of a toggle
+/// only clears or shows the error of the last action. With one source, no answer that comes out of order can leave the
+/// row wrong, and without the stream a press could not show its turn: the row takes no press then.
 fn row(
     api: ApiClient,
     item: ReadSignal<Item>,
@@ -236,7 +242,7 @@ fn row(
         })
         .active(|style| style.bg(move || theme().accent))
         // No press, no press feedback, and a screen reader says so, until the stream is live.
-        .disabled(move || feed.with(|feed| *feed != Feed::Live))
+        .disabled(closed(feed))
         .disabled_style(|style| style.opacity(0.5))
         .on_press(toggle)
         .child(
@@ -281,16 +287,20 @@ fn row(
 }
 
 /// The field and its button. A blank text is sent as it is: the server refuses it, and the page shows why. Add and
-/// Enter do nothing while an add is on its way.
+/// Enter do nothing while an add is on its way, nor while the list is not live, and the draft stays.
+///
+/// The item shows when the stream brings it, as a row's turn does: the answer of an add only clears the draft and the
+/// error of the last action, or shows the error. So every page shows the items in the server's order.
 fn add_field(
     api: ApiClient,
-    items: Signal<Option<Vec<Item>>>,
+    feed: Signal<Feed>,
     failed: Signal<Option<String>>,
 ) -> impl IntoElement {
     let draft = signal(String::new());
     let sending = signal(false);
+    let closed = closed(feed);
     let add = move || {
-        if sending.get_untracked() {
+        if sending.get_untracked() || closed() {
             return;
         }
 
@@ -301,20 +311,13 @@ fn add_field(
         sending.set(true);
         spawn(async move {
             match api.items().add(item).await {
-                Ok(added) => {
+                Ok(_) => {
                     // What was typed meanwhile stays.
                     if draft.get_untracked() == text {
                         draft.set(String::new());
                     }
 
                     failed.set(None);
-                    // At once, whatever the stream: an item added is never undone, and applied twice it is there
-                    // once.
-                    items.update(|items| {
-                        if let Some(items) = items {
-                            apply(items, Change::Added(added));
-                        }
-                    });
                 }
                 Err(error) => failed.set(Some(said(&error))),
             }
@@ -345,7 +348,7 @@ fn add_field(
                 .border_color(move || theme().input)
                 .rounded(move || theme().radius),
         )
-        .child(primary("Add", add))
+        .child(primary("Add", closed, add))
 }
 
 /// The answer about the list, asked for by its button and shown as it comes.
@@ -431,8 +434,15 @@ fn answer(api: ApiClient) -> impl IntoElement {
         ))
 }
 
-fn primary(label: &'static str, press: impl Fn() + 'static) -> impl IntoElement {
+/// The button of the main action, which takes no press while `disabled` says so.
+fn primary(
+    label: &'static str,
+    disabled: impl Fn() -> bool + 'static,
+    press: impl Fn() + 'static,
+) -> impl IntoElement {
     button()
+        .disabled(disabled)
+        .disabled_style(|style| style.opacity(0.5))
         .px_4()
         .h(px(40.0))
         .justify_center()
