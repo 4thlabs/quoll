@@ -170,8 +170,8 @@ Hosted on GitHub: [`4thlabs/quoll`](https://github.com/4thlabs/quoll), MIT.
     `cargo doc --workspace --no-deps`. The last three run once per feature combination of `quoll`: none, `server`,
     `client`, `mcp` and all four, with `in-process`, and build and test `quoll-cache` and `quoll-redact` each time.
     Two more rows run `quoll-redact` and `quoll-cache` alone, outside the unification of features. They leave the
-    guides out, with `--exclude quoll-guides`. The guides turn on `quoll`'s features, and cargo would unify them into the whole
-    build. So a local `cargo test --workspace` builds `quoll` with all four features.
+    guides out, with `--exclude quoll-guides`. The guides turn on `quoll`'s features, and cargo would unify them into
+    the whole build. So a local `cargo test --workspace` builds `quoll` with all four features.
   - The same three for the guides, with `--package quoll-guides`.
   - The same three for `quoll-cli`, with `--package quoll-cli`, which does not depend on `quoll`. Its clippy and
     tests also run on macOS and Windows, in the job `cli`, where `cargo quoll dev` stops its children in other ways.

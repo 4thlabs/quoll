@@ -32,14 +32,15 @@ impl Builder {
     /// answer dropped stops its stream, as a connection closed does. A handler or a stream that panics is an error of
     /// the call, never a clean end.
     ///
-    /// A deadline of the client, [`client::timeout`](crate::client::timeout) or [`Call::timeout`](crate::Call::timeout),
-    /// bounds the call as over the network: the head, and the body of a route whose result is not a stream, fail with
-    /// an error of [`ErrorKind::Timeout`](crate::ErrorKind::Timeout) once it has passed.
+    /// A deadline of the client, [`client::timeout`](crate::client::timeout) or
+    /// [`Call::timeout`](crate::Call::timeout), bounds the call as over the network: the head, and the body of a route
+    /// whose result is not a stream, fail with an error of [`ErrorKind::Timeout`](crate::ErrorKind::Timeout) once it
+    /// has passed.
     ///
     /// A client of the server follows its redirects as reqwest does over the network, ten at most: with no
-    /// [`client::redirects`](crate::client::redirects) given, its chain gets `redirects(10)`, and a `redirects(n)` given
-    /// is kept. The server answers the requests of its own URL alone: a request to another origin, as a redirect to
-    /// another site, is an error of the call, and its router never sees it.
+    /// [`client::redirects`](crate::client::redirects) given, its chain gets `redirects(10)`, and a `redirects(n)`
+    /// given is kept. The server answers the requests of its own URL alone: a request to another origin, as a
+    /// redirect to another site, is an error of the call, and its router never sees it.
     ///
     /// What only a connection gives does not come in process. A route `-> TcpTunnel` asks for an upgrade: its call
     /// fails before the router sees it, with an error whose source says that a tunnel needs a connection. The other
@@ -53,18 +54,25 @@ impl Builder {
     /// A task of the application's beside the server, as the MCP server of its tools, is spawned on
     /// [`InProcess::runtime`], once the server is made.
     ///
-    /// ```no_run
+    /// ```
     /// use quoll::server;
-    /// # quoll::api! { pub api Api = "/api"; pub group Notes { GET "/notes" => list() -> String; } }
-    /// # fn api_router() -> axum::Router { axum::Router::new() }
+    /// # quoll::api! { pub api Api = "/api"; pub group Notes { GET "/notes" => list() -> Vec<String>; } }
+    /// # struct App;
+    /// # impl NotesServer for App {
+    /// #     async fn list(&self) -> quoll::Result<quoll::Response<Vec<String>>> {
+    /// #         Ok(quoll::Response::new(vec!["Milk".into()]))
+    /// #     }
+    /// # }
+    /// # fn api_router() -> axum::Router { Api::router(ApiServices { notes: App }) }
     ///
-    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let server = server::builder()
     ///     .with(server::request_id())
     ///     .in_process(api_router())?;
     /// let api = Api::client(&server)?;
     ///
-    /// let notes = api.notes().list().await?;
+    /// assert_eq!(api.notes().list().await?, ["Milk"]);
     ///
     /// server.stop().await;
     /// # Ok(())
@@ -91,17 +99,26 @@ impl Builder {
     /// The stop, and the drop of the server, cut the server's own work alone, the calls and their streams: the
     /// runtime is left running, with every task of the application's.
     ///
-    /// ```no_run
+    /// ```
     /// use quoll::server;
     /// use tokio::runtime::Handle;
-    /// # quoll::api! { pub api Api = "/api"; pub group Notes { GET "/notes" => list() -> String; } }
-    /// # fn api_router() -> axum::Router { axum::Router::new() }
+    /// # quoll::api! { pub api Api = "/api"; pub group Notes { GET "/notes" => list() -> Vec<String>; } }
+    /// # struct App;
+    /// # impl NotesServer for App {
+    /// #     async fn list(&self) -> quoll::Result<quoll::Response<Vec<String>>> {
+    /// #         Ok(quoll::Response::new(vec!["Milk".into()]))
+    /// #     }
+    /// # }
+    /// # fn api_router() -> axum::Router { Api::router(ApiServices { notes: App }) }
     ///
-    /// # async fn run() -> quoll::Result<()> {
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> quoll::Result<()> {
     /// let server = server::builder().in_process_on(Handle::current(), api_router());
     /// let api = Api::client(&server)?;
     ///
-    /// let notes = api.notes().list().await?;
+    /// assert_eq!(api.notes().list().await?, ["Milk"]);
+    ///
+    /// server.stop().await;
     /// # Ok(())
     /// # }
     /// ```
@@ -118,14 +135,25 @@ impl Builder {
 /// holder with no stop cuts every call and every stream at once, with no grace, and ends its own runtime without
 /// waiting, so that it may be dropped anywhere, on a thread of a tokio runtime too.
 ///
-/// ```no_run
+/// A client of the server held by a task on its [`runtime`](Self::runtime), or by the state of its router, keeps it
+/// running until [`stop`](Self::stop): the task holds the server, which holds the runtime that runs the task, so that
+/// with no stop its own runtime never ends.
+///
+/// ```
 /// use std::time::Duration;
 ///
 /// use quoll::{client, server};
-/// # quoll::api! { pub api Api = "/api"; pub group Notes { GET "/notes" => list() -> String; } }
-/// # fn api_router() -> axum::Router { axum::Router::new() }
+/// # quoll::api! { pub api Api = "/api"; pub group Notes { GET "/notes" => list() -> Vec<String>; } }
+/// # struct App;
+/// # impl NotesServer for App {
+/// #     async fn list(&self) -> quoll::Result<quoll::Response<Vec<String>>> {
+/// #         Ok(quoll::Response::new(vec!["Milk".into()]))
+/// #     }
+/// # }
+/// # fn api_router() -> axum::Router { Api::router(ApiServices { notes: App }) }
 ///
-/// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let server = server::builder()
 ///     .grace(Duration::from_secs(2))
 ///     .in_process(api_router())?;
@@ -133,7 +161,7 @@ impl Builder {
 ///     .with(client::trace())
 ///     .build::<Api>(&server)?;
 ///
-/// let notes = api.notes().list().await?;
+/// assert_eq!(api.notes().list().await?, ["Milk"]);
 ///
 /// server.stop().await;
 /// # Ok(())
@@ -186,16 +214,27 @@ impl InProcess {
     /// The runtime the handlers run on, its own or the one given, where the application spawns its tasks beside the
     /// server, as the MCP server of its tools. Its own runtime ends with the stop.
     ///
-    /// ```no_run
-    /// use quoll::server;
-    /// # fn api_router() -> axum::Router { axum::Router::new() }
+    /// A task on it that holds a client of the same server keeps the server running until [`stop`](Self::stop), and
+    /// with no stop its own runtime never ends: the task holds the server, which holds the runtime that runs the task.
     ///
-    /// # fn run() -> std::io::Result<()> {
+    /// ```
+    /// use quoll::server;
+    /// # quoll::api! { pub api Api = "/api"; pub group Notes { GET "/notes" => list() -> Vec<String>; } }
+    /// # struct App;
+    /// # impl NotesServer for App {
+    /// #     async fn list(&self) -> quoll::Result<quoll::Response<Vec<String>>> {
+    /// #         Ok(quoll::Response::new(vec!["Milk".into()]))
+    /// #     }
+    /// # }
+    /// # fn api_router() -> axum::Router { Api::router(ApiServices { notes: App }) }
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let server = server::builder().in_process(api_router())?;
     ///
-    /// server.runtime().spawn(async {
-    ///     // A task of the application's, on the server's threads.
-    /// });
+    /// // A task of the application's, on the server's threads.
+    /// let job = server.runtime().spawn(async { "done" });
+    ///
+    /// assert_eq!(server.runtime().block_on(job)?, "done");
     /// # Ok(())
     /// # }
     /// ```
@@ -213,14 +252,27 @@ impl InProcess {
     /// A call after the stop fails with an error of [`ErrorKind::Middleware`](crate::ErrorKind::Middleware), which
     /// [`client::retry`](crate::client::retry) does not try again, whose source says that the server is stopped.
     ///
-    /// ```no_run
-    /// use quoll::server;
-    /// # fn api_router() -> axum::Router { axum::Router::new() }
+    /// ```
+    /// use quoll::{ErrorKind, server};
+    /// # quoll::api! { pub api Api = "/api"; pub group Notes { GET "/notes" => list() -> Vec<String>; } }
+    /// # struct App;
+    /// # impl NotesServer for App {
+    /// #     async fn list(&self) -> quoll::Result<quoll::Response<Vec<String>>> {
+    /// #         Ok(quoll::Response::new(vec!["Milk".into()]))
+    /// #     }
+    /// # }
+    /// # fn api_router() -> axum::Router { Api::router(ApiServices { notes: App }) }
     ///
-    /// # async fn run() -> std::io::Result<()> {
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> std::io::Result<()> {
     /// let server = server::builder().in_process(api_router())?;
+    /// let api = Api::client(&server).expect("the server is where the api is served");
     ///
     /// server.stop().await;
+    ///
+    /// let error = api.notes().list().await.unwrap_err();
+    ///
+    /// assert_eq!(error.kind(), ErrorKind::Middleware);
     /// # Ok(())
     /// # }
     /// ```

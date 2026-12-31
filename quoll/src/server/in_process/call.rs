@@ -2,22 +2,27 @@
 //! request with the server's router, on the server's runtime, and never sends it.
 
 use std::fmt;
+use std::future::Future;
 use std::io;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
+use bytes::Bytes;
+use futures_util::StreamExt;
 use futures_util::future::{Either, select};
-use futures_util::{StreamExt, stream};
 use http::Extensions;
-use http::header::UPGRADE;
+use http::header::{CONTENT_LENGTH, TRANSFER_ENCODING, UPGRADE};
+use http_body::{Body as _, Frame, SizeHint};
 use reqwest::{Request, Response, ResponseBuilderExt, Url};
 use reqwest_middleware::{Middleware, Next};
 use tokio::sync::mpsc;
 use tokio::task::{JoinError, JoinSet};
+use tokio::time::Sleep;
 use tower_service::Service;
 
 use super::{ADDRESS, Shared};
-use crate::client::time::{Instant, after, timeout_at};
+use crate::client::time::{Instant, after, sleep_until, timeout_at};
 use crate::client::{Handled, HeadTimedOut};
 
 /// The chunks of an answer that wait for the caller: the handler's stream waits once there are as many.
@@ -44,6 +49,7 @@ impl Calls {
     /// threads send it.
     async fn call(&self, request: Request) -> reqwest_middleware::Result<Response> {
         let url = request.url().clone();
+        let head_only = request.method() == http::Method::HEAD;
 
         if url.origin() != self.origin {
             return Err(reqwest_middleware::Error::middleware(OtherOrigin(
@@ -95,21 +101,23 @@ impl Calls {
         };
 
         let (mut head, body) = answer.into_parts();
-        let body = self.body(body, running, deadline);
+        let size = size_of(&head, &body, head_only);
+        let body = self.body(body, size, running, deadline);
 
         head.extensions.extend(answered_at(url));
 
-        Ok(http::Response::from_parts(head, reqwest::Body::wrap_stream(body)).into())
+        Ok(http::Response::from_parts(head, reqwest::Body::wrap(body)).into())
     }
 
-    /// The chunks of `body`, which the server's threads send as they come, holding `running`, and the caller reads by
-    /// `deadline`. Dropped, it stops the stream, even one with nothing to send.
+    /// The body of an answer, whose chunks the server's threads send as they come, holding `running`, and the caller
+    /// reads by `deadline`, of `size`. Dropped, it stops the stream, even one with nothing to send.
     fn body(
         &self,
         body: axum::body::Body,
+        size: SizeHint,
         running: mpsc::Sender<()>,
         deadline: Option<Instant>,
-    ) -> impl futures_core::Stream<Item = io::Result<bytes::Bytes>> + Send + 'static {
+    ) -> Read {
         let (send, chunks) = mpsc::channel(CHUNKS);
         let mut cut = self.shared.cut.subscribe();
         let mut sending = JoinSet::new();
@@ -128,28 +136,44 @@ impl Calls {
             &self.shared.runtime,
         );
 
-        let read = Read {
+        Read {
             chunks,
             sending,
-            deadline,
+            size,
+            deadline: deadline.map(|at| Box::pin(sleep_until(at))),
+            ended: false,
             _server: Arc::clone(&self.shared),
-        };
-
-        stream::unfold(Some(read), |read| async move {
-            let mut read = read?;
-            let chunk = match read.next().await {
-                Some(Ok(chunk)) => chunk,
-                Some(Err(error)) => return Some((Err(error), None)),
-                None => return None,
-            };
-
-            Some((Ok(chunk), Some(read)))
-        })
+        }
     }
 }
 
+/// The size of the body of an answer of `head`, as hyper frames it over HTTP: the exact size of `body`, or else its
+/// `Content-Length`, as a `ByteStream` of a known length says it beside a stream. An answer to a `HEAD`, a 1xx, a 204
+/// and a 304 have no body, whatever their header says.
+fn size_of(head: &http::response::Parts, body: &axum::body::Body, head_only: bool) -> SizeHint {
+    let size = body.size_hint();
+    let status = head.status;
+    let bodiless = head_only
+        || status.is_informational()
+        || status == http::StatusCode::NO_CONTENT
+        || status == http::StatusCode::NOT_MODIFIED;
+
+    if size.exact().is_some() || bodiless || head.headers.contains_key(TRANSFER_ENCODING) {
+        return size;
+    }
+
+    let mut lengths = head.headers.get_all(CONTENT_LENGTH).iter();
+    let length = lengths
+        .next()
+        .filter(|_| lengths.next().is_none())
+        .and_then(|length| length.to_str().ok())
+        .and_then(|length| length.parse::<u64>().ok());
+
+    length.map_or(size, SizeHint::with_exact)
+}
+
 /// Sends each chunk of `body` to `send`, until the body ends or the caller drops its end.
-async fn sent(body: axum::body::Body, send: mpsc::Sender<io::Result<bytes::Bytes>>) {
+async fn sent(body: axum::body::Body, send: mpsc::Sender<io::Result<Bytes>>) {
     let mut body = body.into_data_stream();
 
     while let Some(chunk) = body.next().await {
@@ -159,36 +183,75 @@ async fn sent(body: axum::body::Body, send: mpsc::Sender<io::Result<bytes::Bytes
     }
 }
 
-/// What the caller reads of an answer's body. It holds the server, so that a stream outlives its client.
+/// The body of an answer as the caller reads it. It holds the server, so that a stream outlives its client.
 struct Read {
-    chunks: mpsc::Receiver<io::Result<bytes::Bytes>>,
+    chunks: mpsc::Receiver<io::Result<Bytes>>,
     /// The task that sends the chunks: dropped, it stops it.
     sending: JoinSet<io::Result<()>>,
-    deadline: Option<Instant>,
+    /// The size of the router's body, which reqwest gives as the answer's length.
+    size: SizeHint,
+    /// The deadline of the call, past which the body is an error.
+    deadline: Option<Pin<Box<Sleep>>>,
+    /// Whether the body has ended, cleanly or with its error.
+    ended: bool,
     _server: Arc<Shared>,
 }
 
 impl Read {
     /// The next chunk, or the error that ends the body: a stream that panicked or was cut is an error, not a clean
     /// end, and so is a deadline that passed.
-    async fn next(&mut self) -> Option<io::Result<bytes::Bytes>> {
-        let received = match self.deadline {
-            Some(at) => match timeout_at(at, self.chunks.recv()).await {
-                Ok(received) => received,
-                Err(_) => return Some(Err(io::Error::new(io::ErrorKind::TimedOut, BodyTimedOut))),
-            },
-            None => self.chunks.recv().await,
-        };
+    fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
+        match self.chunks.poll_recv(cx) {
+            Poll::Ready(Some(received)) => return Poll::Ready(Some(received)),
+            Poll::Ready(None) => {}
+            Poll::Pending => {
+                let Some(deadline) = &mut self.deadline else {
+                    return Poll::Pending;
+                };
 
-        if received.is_some() {
-            return received;
+                ready!(deadline.as_mut().poll(cx));
+
+                let timed_out = io::Error::new(io::ErrorKind::TimedOut, BodyTimedOut);
+
+                return Poll::Ready(Some(Err(timed_out)));
+            }
         }
 
-        match self.sending.join_next().await? {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(Err(error)),
-            Err(error) => Some(Err(io::Error::other(Gone::from(error)))),
+        Poll::Ready(match ready!(self.sending.poll_join_next(cx)) {
+            None | Some(Ok(Ok(()))) => None,
+            Some(Ok(Err(error))) => Some(Err(error)),
+            Some(Err(error)) => Some(Err(io::Error::other(Gone::from(error)))),
+        })
+    }
+}
+
+impl http_body::Body for Read {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        let read = self.get_mut();
+
+        if read.ended {
+            return Poll::Ready(None);
         }
+
+        let chunk = ready!(read.poll_chunk(cx));
+
+        read.ended = !matches!(chunk, Some(Ok(_)));
+
+        Poll::Ready(chunk.map(|chunk| chunk.map(Frame::data)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.ended
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.size
     }
 }
 

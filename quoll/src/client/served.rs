@@ -39,7 +39,8 @@
     diagnostic::on_unimplemented(
         message = "`{Self}` is not where an api is served",
         label = "not the URL of an api",
-        note = "give its URL, as `\"http://localhost:8080\"` or `&url`, `&*url` when it derefs to one, or `&server` for a `server::InProcess`"
+        note = "give its URL, as `\"http://localhost:8080\"` or `&url`, `&*url` when it derefs to one, \
+                or `&server` for a `server::InProcess`"
     )
 )]
 pub trait Served: sealed::Target {}
@@ -104,7 +105,8 @@ mod sealed {
         diagnostic::on_unimplemented(
             message = "`{Self}` is not where an api is served",
             label = "not the URL of an api",
-            note = "give its URL, as `\"http://localhost:8080\"` or `&url`, `&*url` when it derefs to one, or `&server` for a `server::InProcess`"
+            note = "give its URL, as `\"http://localhost:8080\"` or `&url`, `&*url` when it derefs to one, \
+                    or `&server` for a `server::InProcess`"
         )
     )]
     pub trait Place {

@@ -732,11 +732,35 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 that cannot be made. `.in_process_on(handle, router)` serves on a runtime of the app's instead, as `serve_on` stands
 beside `serve`, and cannot fail:
 
-```rust,no_run
-# use quoll::server;
-# fn router() -> axum::Router { axum::Router::new() }
-# async fn run() {
-let server = server::builder().in_process_on(tokio::runtime::Handle::current(), router());
+```rust
+use quoll::server;
+use tokio::runtime::Handle;
+# use quoll::{Response, Result};
+# quoll::api! {
+#     pub api Api = "/api";
+#     pub group Notes {
+#         GET "/notes" => list() -> Vec<String>;
+#     }
+# }
+# struct App;
+# impl NotesServer for App {
+#     async fn list(&self) -> Result<Response<Vec<String>>> {
+#         Ok(Response::new(vec!["Milk".into()]))
+#     }
+# }
+# fn router() -> axum::Router {
+#     Api::router(ApiServices { notes: App })
+# }
+
+# #[tokio::main]
+# async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+let server = server::builder().in_process_on(Handle::current(), router());
+let api = Api::client(&server)?;
+
+assert_eq!(api.notes().list().await?, ["Milk"]);
+
+server.stop().await;
+# Ok(())
 # }
 ```
 
@@ -777,18 +801,40 @@ anywhere, on a thread of a tokio runtime too.
 A task of the app's runs on `server.runtime()`, the server's runtime, once the server is made: a job that the app
 starts, or the [MCP endpoint](agents.md#beside-a-server-in-process) of the same router, for the agents of the machine.
 
-```rust,no_run
-# use quoll::server;
-# fn router() -> axum::Router { axum::Router::new() }
-# fn main() -> std::io::Result<()> {
-let server = server::builder().in_process(router())?;
+```rust
+use quoll::server;
+# use quoll::{Response, Result};
+# quoll::api! {
+#     pub api Api = "/api";
+#     pub group Notes {
+#         GET "/notes" => list() -> Vec<String>;
+#     }
+# }
+# struct App;
+# impl NotesServer for App {
+#     async fn list(&self) -> Result<Response<Vec<String>>> {
+#         Ok(Response::new(vec!["Milk".into()]))
+#     }
+# }
+# fn router() -> axum::Router {
+#     Api::router(ApiServices { notes: App })
+# }
 
-server.runtime().spawn(async {
-    // A task of the app's, on the server's threads.
-});
+# fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+let server = server::builder().in_process(router())?;
+let api = Api::client(&server)?;
+
+// A job of the app's, on the server's threads, which calls the server.
+let job = server.runtime().spawn(async move { api.notes().list().await });
+
+assert_eq!(server.runtime().block_on(job)??, ["Milk"]);
 # Ok(())
 # }
 ```
+
+A client of the same server keeps it running as long as it is held. A task on `server.runtime()` that holds one, or
+state of the router that holds one, keeps the server running until `stop`: the task holds the server, which holds the
+runtime that runs the task, so that with no stop the server's own runtime never ends.
 
 ## Logs
 

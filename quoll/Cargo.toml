@@ -65,8 +65,8 @@ client = [
 in-process = [
     "client",
     "server",
-    # The body of an answer, which the server's threads send to the client's as it comes.
-    "reqwest/stream",
+    # The body of an answer, which the server's threads send to the client's as it comes, with its length.
+    "dep:http-body",
     # The runtime of its own, whose threads run the handlers and their streams.
     "tokio/rt-multi-thread",
 ]
@@ -97,6 +97,8 @@ futures-core = { version = "0.3", default-features = false }
 # What each side builds its streams with.
 futures-util = { version = "0.3", default-features = false, optional = true }
 http = "1"
+# The body of an answer of a server in process, which keeps the length its router's body says.
+http-body = { version = "1", optional = true }
 # The HTTP date of a `Retry-After`, which `client::Attempt::retry_after` reads.
 httpdate = { version = "1", optional = true }
 # The key of a query scheme, which the server reads with neither feature.

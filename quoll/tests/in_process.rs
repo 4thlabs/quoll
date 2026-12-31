@@ -24,7 +24,8 @@ use http::header::{CONTENT_TYPE, LOCATION};
 use http::{Extensions, HeaderName, StatusCode};
 use quoll::server::{InProcess, RequestId};
 use quoll::{
-    Call, Error, ErrorKind, Events, JsonLines, Response, Result, TcpTunnel, Text, client, server,
+    ByteStream, Call, Error, ErrorKind, Events, JsonLines, Response, Result, TcpTunnel, Text,
+    client, server,
 };
 use reqwest_middleware::Middleware;
 use schemars::JsonSchema;
@@ -59,6 +60,7 @@ quoll::api! {
         GET  "/flaky"      => flaky() -> String;
         GET  "/request-id" => request_id() -> String;
         GET  "/guarded"    => guarded() -> String;
+        GET  "/sized"      => sized() -> ByteStream;
     }
 }
 
@@ -70,6 +72,7 @@ quoll::api! {
     group Files {
         GET "/hello.txt" => hello() -> Text;
         GET "/panicking" => panicking() -> Text;
+        GET "/broken"    => broken() -> Text;
         GET "/trickle"   => trickle() -> Text;
         GET "/away"      => away() -> Text;
         GET "/moved"     => moved() -> Text;
@@ -142,6 +145,9 @@ impl NotesServer for App {
     }
 
     async fn slow(&self) -> Result<Response<String>> {
+        // Says `dropped` when the handler ends, or is cut.
+        let _ended = Dropped(self.said.clone());
+
         let _ = self.said.send("slow");
 
         self.release.notified().await;
@@ -166,6 +172,12 @@ impl NotesServer for App {
     async fn guarded(&self) -> Result<Response<String>> {
         Ok(Response::new("reached".to_owned()))
     }
+
+    async fn sized(&self) -> Result<Response<ByteStream>> {
+        let chunks = stream::iter([b"milk ".to_vec(), b"eggs".to_vec()]);
+
+        Ok(Response::new(ByteStream::new(chunks).with_length(9)))
+    }
 }
 
 /// The api's router, with the routes of axum's own beside it, and its service, whose sayings come on the receiver.
@@ -179,6 +191,7 @@ fn router() -> (Router, App, mpsc::UnboundedReceiver<&'static str>) {
     };
     let router = Api::router(ApiServices { notes: app.clone() })
         .route("/panicking", get(panicking))
+        .route("/broken", get(broken))
         .route("/trickle", get(trickle))
         .route("/away", get(away))
         .route("/moved", get(moved))
@@ -197,6 +210,11 @@ async fn panicking() -> impl IntoResponse {
     }));
 
     (TEXT, body)
+}
+
+/// A handler that panics before its head.
+async fn broken() -> axum::response::Response {
+    panic!("a bug of the handler")
 }
 
 /// A text of one chunk, then nothing, for ever.
@@ -318,6 +336,23 @@ async fn a_stream_that_panics_is_an_error_not_a_clean_end() {
 }
 
 #[tokio::test]
+async fn a_handler_that_panics_before_its_head_is_an_error() {
+    let (server, _, _) = served(server::builder());
+    let site = Site::client(&server).unwrap();
+
+    let error = site.files().broken().await.unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Middleware);
+    assert!(
+        chain(&error)
+            .iter()
+            .any(|message| message == "a handler of the server of this process panicked"),
+        "{:?}",
+        chain(&error)
+    );
+}
+
+#[tokio::test]
 async fn the_middleware_given_still_run_and_retry_keeps_its_place() {
     let (server, app, _) = served(server::builder());
     let outside = Arc::new(AtomicU32::new(0));
@@ -338,10 +373,15 @@ async fn the_middleware_given_still_run_and_retry_keeps_its_place() {
     assert_eq!(inside.load(Ordering::SeqCst), 2);
 }
 
+/// On the test's own runtime, of one thread: once the stop has begun, each task it wakes runs before the test goes on.
 #[tokio::test]
 async fn the_stop_waits_for_a_running_handler_within_the_grace() {
-    let (server, app, mut sayings) = served(server::builder().grace(LONG));
+    let (router, app, mut sayings) = router();
+    let server = server::builder()
+        .grace(LONG)
+        .in_process_on(tokio::runtime::Handle::current(), router);
     let api = Api::client(&server).unwrap();
+    let probe = Api::client(&server).unwrap();
 
     let call = tokio::spawn(async move { api.notes().slow().await });
 
@@ -349,9 +389,23 @@ async fn the_stop_waits_for_a_running_handler_within_the_grace() {
 
     let stop = tokio::spawn(server.stop());
 
+    // The stop has begun once a new call fails.
+    while probe.notes().thread().await.is_ok() {
+        tokio::task::yield_now().await;
+    }
+
+    // A stop that did not wait would cut the handler within these turns of the runtime.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(sayings.try_recv().is_err(), "the handler was cut");
+    assert!(!stop.is_finished());
+
     app.release.notify_one();
 
     assert_eq!(call.await.unwrap().unwrap(), "released");
+    assert_eq!(sayings.recv().await, Some("dropped"));
     stop.await.unwrap();
 }
 
@@ -630,4 +684,18 @@ async fn a_tunnel_says_it_needs_a_connection() {
         error.source().unwrap().to_string(),
         "a tunnel needs a connection, which the server of this process does not have"
     );
+}
+
+#[tokio::test]
+async fn a_byte_stream_keeps_the_length_the_server_sends() {
+    let (server, _, _) = served(server::builder());
+    let api = Api::client(&server).unwrap();
+
+    let bytes = api.notes().sized().await.unwrap();
+
+    assert_eq!(bytes.length(), Some(9));
+
+    let read: Vec<u8> = bytes.map(|chunk| chunk.unwrap()).concat().await;
+
+    assert_eq!(read, b"milk eggs");
 }
