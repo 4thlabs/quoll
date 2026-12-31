@@ -252,7 +252,8 @@ jobs:
 
   # The nsh example's page: nsh's CLI, of the release that `NSH_VERSION` names, builds it for the web with
   # `cargo quoll build`. The server then serves it beside the api on one origin, as in a release, and the browser test
-  # drives it in the runner's Chrome: the list, an item added while it shows, and the streamed answer.
+  # drives it in the runner's Chrome: the list, an item added while it shows, and the streamed answer. The job also
+  # lints the window of the binary `list`, which needs GTK 4 and which the job `examples` leaves out.
   nsh:
     runs-on: ubuntu-latest
     # The version, the digest of its nsh-linux-x86_64.tar.gz and the nsh-* dependencies of examples/nsh/app/Cargo.toml
@@ -297,6 +298,12 @@ jobs:
           echo "$PWD/target/debug" >> "$GITHUB_PATH"
       # The app's code for the web, which the job `examples` does not build.
       - run: cargo clippy --package list-app --target wasm32-unknown-unknown --locked -- -D warnings
+        working-directory: examples/nsh
+      # The window of `list`, behind its feature `window`: nsh's platform crate of Linux links GTK 4.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev
+      - run: cargo clippy --package list --features window --locked -- -D warnings
         working-directory: examples/nsh
       - run: cargo quoll build
         working-directory: examples/nsh
