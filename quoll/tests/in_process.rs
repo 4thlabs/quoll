@@ -20,7 +20,7 @@ use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use futures_util::{StreamExt, stream};
-use http::header::{CONTENT_TYPE, LOCATION};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use http::{Extensions, HeaderName, StatusCode};
 use quoll::server::{InProcess, RequestId};
 use quoll::{
@@ -61,6 +61,7 @@ quoll::api! {
         GET  "/request-id" => request_id() -> String;
         GET  "/guarded"    => guarded() -> String;
         GET  "/sized"      => sized() -> ByteStream;
+        GET  "/short"      => short() -> ByteStream;
     }
 }
 
@@ -73,6 +74,8 @@ quoll::api! {
         GET "/hello.txt" => hello() -> Text;
         GET "/panicking" => panicking() -> Text;
         GET "/broken"    => broken() -> Text;
+        GET "/overstated" => overstated() -> Text;
+        GET "/understated" => understated() -> Text;
         GET "/trickle"   => trickle() -> Text;
         GET "/away"      => away() -> Text;
         GET "/moved"     => moved() -> Text;
@@ -178,6 +181,12 @@ impl NotesServer for App {
 
         Ok(Response::new(ByteStream::new(chunks).with_length(9)))
     }
+
+    async fn short(&self) -> Result<Response<ByteStream>> {
+        let chunks = stream::iter([b"milk ".to_vec(), b"eggs".to_vec()]);
+
+        Ok(Response::new(ByteStream::new(chunks).with_length(12)))
+    }
 }
 
 /// The api's router, with the routes of axum's own beside it, and its service, whose sayings come on the receiver.
@@ -192,6 +201,8 @@ fn router() -> (Router, App, mpsc::UnboundedReceiver<&'static str>) {
     let router = Api::router(ApiServices { notes: app.clone() })
         .route("/panicking", get(panicking))
         .route("/broken", get(broken))
+        .route("/overstated", get(overstated))
+        .route("/understated", get(understated))
         .route("/trickle", get(trickle))
         .route("/away", get(away))
         .route("/moved", get(moved))
@@ -215,6 +226,26 @@ async fn panicking() -> impl IntoResponse {
 /// A handler that panics before its head.
 async fn broken() -> axum::response::Response {
     panic!("a bug of the handler")
+}
+
+/// A text whose header says more bytes than its stream gives.
+async fn overstated() -> impl IntoResponse {
+    let chunks = stream::iter([Ok::<_, io::Error>("short")]);
+
+    (
+        [(CONTENT_TYPE, TEXT[0].1), (CONTENT_LENGTH, "10")],
+        Body::from_stream(chunks),
+    )
+}
+
+/// A text whose stream gives more bytes than its header says.
+async fn understated() -> impl IntoResponse {
+    let chunks = stream::iter([Ok::<_, io::Error>("longer")]);
+
+    (
+        [(CONTENT_TYPE, TEXT[0].1), (CONTENT_LENGTH, "3")],
+        Body::from_stream(chunks),
+    )
 }
 
 /// A text of one chunk, then nothing, for ever.
@@ -426,6 +457,31 @@ async fn the_stop_cuts_a_handler_past_the_grace() {
     assert_eq!(
         error.source().unwrap().to_string(),
         "the server of this process is stopped"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_given_up_still_cuts_at_the_end_of_the_grace() {
+    let (server, _, mut sayings) = served(server::builder().grace(SHORT));
+    let api = Api::client(&server).unwrap();
+    let probe = Api::client(&server).unwrap();
+
+    let call = tokio::spawn(async move { api.notes().slow().await });
+
+    assert_eq!(sayings.recv().await, Some("slow"));
+
+    // Polled once, the stop begins, then is dropped.
+    let given_up = tokio::time::timeout(Duration::ZERO, server.stop()).await;
+
+    assert!(given_up.is_err());
+    assert!(probe.notes().thread().await.is_err());
+
+    let cut = tokio::time::timeout(LONG, sayings.recv()).await;
+
+    assert_eq!(cut, Ok(Some("dropped")), "the handler was never cut");
+    assert_eq!(
+        call.await.unwrap().unwrap_err().kind(),
+        ErrorKind::Middleware
     );
 }
 
@@ -698,4 +754,71 @@ async fn a_byte_stream_keeps_the_length_the_server_sends() {
     let read: Vec<u8> = bytes.map(|chunk| chunk.unwrap()).concat().await;
 
     assert_eq!(read, b"milk eggs");
+}
+
+#[tokio::test]
+async fn a_byte_stream_short_of_its_length_is_an_error() {
+    let (server, _, _) = served(server::builder());
+    let api = Api::client(&server).unwrap();
+
+    let bytes = api.notes().short().await.unwrap();
+    let chunks: Vec<Result<Vec<u8>>> = bytes.collect().await;
+    let error = chunks.last().unwrap().as_ref().unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Body, "{error}");
+}
+
+#[tokio::test]
+async fn a_body_short_of_its_content_length_is_an_error() {
+    let (server, _, _) = served(server::builder());
+    let site = Site::client(&server).unwrap();
+
+    let error = site.files().overstated().await.unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Body, "{error}");
+    assert!(
+        chain(&error)
+            .iter()
+            .any(|message| message
+                == "the answer ended after 5 of the 10 bytes of its `Content-Length`"),
+        "{:?}",
+        chain(&error)
+    );
+}
+
+#[tokio::test]
+async fn a_body_past_its_content_length_is_an_error() {
+    let (server, _, _) = served(server::builder());
+    let site = Site::client(&server).unwrap();
+
+    let error = site.files().understated().await.unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::Body, "{error}");
+    assert!(
+        chain(&error)
+            .iter()
+            .any(|message| message
+                == "the answer gave more than the 3 bytes of its `Content-Length`"),
+        "{:?}",
+        chain(&error)
+    );
+}
+
+#[tokio::test]
+async fn a_server_behind_a_pointer_is_where_its_api_is_served() {
+    let (server, _, _) = served(server::builder());
+    let server = Arc::new(server);
+
+    let api = Api::client(&server).unwrap();
+    let traced = client::builder()
+        .with(client::trace())
+        .build::<Api>(&server)
+        .unwrap();
+
+    assert_eq!(api.notes().thread().await.unwrap(), THREADS);
+    assert_eq!(traced.notes().thread().await.unwrap(), THREADS);
+
+    let server = Arc::into_inner(server).expect("the clients hold the server, not its `Arc`");
+
+    server.stop().await;
 }

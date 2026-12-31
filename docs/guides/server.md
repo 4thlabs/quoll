@@ -790,7 +790,8 @@ What does not apply:
 `server.stop().await` stops the server with the builder's grace, 5 s unless `.grace(duration)` says otherwise. A call
 that begins after it fails with an error of `ErrorKind::Middleware`, which `client::retry` does not try again. The
 `Events` in flight end at once, as on a [shutdown](#shutdown). The other calls and streams are waited for up to the
-grace, then cut, which is logged at `WARN`. The server's own runtime then ends. A runtime given is left running.
+grace, then cut, which is logged at `WARN`. The server's own runtime then ends. A runtime given is left running. A
+stop that is given up once it has begun, by a timeout or a `select!`, still cuts at the end of the grace.
 
 The server lives as long as its last holder: the server itself, a client of it, or the body of an answer. Dropped
 with no stop, it cuts every call and every stream at once, with no grace. The drop never waits, so it may happen

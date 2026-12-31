@@ -247,7 +247,8 @@ impl InProcess {
     /// waited for, up to the [`grace`](Builder::grace) of the builder, then cut, which is logged at `WARN`. Its own
     /// runtime then ends, without waiting, and a runtime given is left running.
     ///
-    /// The grace is timed on the server's runtime: the stop may be awaited on any executor.
+    /// The grace is timed on the server's runtime: the stop may be awaited on any executor. A stop whose future is
+    /// dropped once it has begun, as by a timeout or a `select!`, still cuts what runs at the end of the grace.
     ///
     /// A call after the stop fails with an error of [`ErrorKind::Middleware`](crate::ErrorKind::Middleware), which
     /// [`client::retry`](crate::client::retry) does not try again, whose source says that the server is stopped.
@@ -283,23 +284,28 @@ impl InProcess {
         shared.stopping.send_replace(true);
 
         let grace = shared.grace;
-        let (done, waited) = oneshot::channel();
+        let (done, cut) = oneshot::channel();
+        let server = Arc::clone(&shared);
 
+        // The task cuts, not the stop, so that a stop given up still cuts. Its own runtime may end on one of its own
+        // threads: `shutdown_background` neither blocks nor joins one.
         shared.runtime.spawn(async move {
-            let ended = tokio::time::timeout(grace, ended.recv()).await.is_ok();
+            if tokio::time::timeout(grace, ended.recv()).await.is_err() {
+                tracing::warn!(
+                    ?grace,
+                    "the grace ran out with calls of the server in the process still running: they are cut"
+                );
+            }
 
-            let _ = done.send(ended);
+            server.cut();
+
+            let _ = done.send(());
         });
 
-        // A runtime given that ends first drops the wait: what still runs is cut with it.
-        if !waited.await.unwrap_or(false) {
-            tracing::warn!(
-                ?grace,
-                "the grace ran out with calls of the server in the process still running: they are cut"
-            );
+        // A runtime given that ends first drops the task: what still runs is cut with it.
+        if cut.await.is_err() {
+            shared.cut();
         }
-
-        shared.cut();
     }
 
     /// The middleware that calls the server, the last of a client's chain.

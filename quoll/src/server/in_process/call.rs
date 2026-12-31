@@ -114,7 +114,7 @@ impl Calls {
     fn body(
         &self,
         body: axum::body::Body,
-        size: SizeHint,
+        size: Size,
         running: mpsc::Sender<()>,
         deadline: Option<Instant>,
     ) -> Read {
@@ -139,7 +139,9 @@ impl Calls {
         Read {
             chunks,
             sending,
-            size,
+            size: size.hint,
+            said: size.said,
+            given: 0,
             deadline: deadline.map(|at| Box::pin(sleep_until(at))),
             ended: false,
             _server: Arc::clone(&self.shared),
@@ -147,29 +149,39 @@ impl Calls {
     }
 }
 
+/// The size of an answer's body, and the length its header says when the size is that length.
+struct Size {
+    hint: SizeHint,
+    /// The `Content-Length` the size was read from, which the body is held to.
+    said: Option<u64>,
+}
+
 /// The size of the body of an answer of `head`, as hyper frames it over HTTP: the exact size of `body`, or else its
 /// `Content-Length`, as a `ByteStream` of a known length says it beside a stream. An answer to a `HEAD`, a 1xx, a 204
 /// and a 304 have no body, whatever their header says.
-fn size_of(head: &http::response::Parts, body: &axum::body::Body, head_only: bool) -> SizeHint {
-    let size = body.size_hint();
+fn size_of(head: &http::response::Parts, body: &axum::body::Body, head_only: bool) -> Size {
+    let hint = body.size_hint();
     let status = head.status;
     let bodiless = head_only
         || status.is_informational()
         || status == http::StatusCode::NO_CONTENT
         || status == http::StatusCode::NOT_MODIFIED;
 
-    if size.exact().is_some() || bodiless || head.headers.contains_key(TRANSFER_ENCODING) {
-        return size;
+    if hint.exact().is_some() || bodiless || head.headers.contains_key(TRANSFER_ENCODING) {
+        return Size { hint, said: None };
     }
 
     let mut lengths = head.headers.get_all(CONTENT_LENGTH).iter();
-    let length = lengths
+    let said = lengths
         .next()
         .filter(|_| lengths.next().is_none())
         .and_then(|length| length.to_str().ok())
         .and_then(|length| length.parse::<u64>().ok());
 
-    length.map_or(size, SizeHint::with_exact)
+    Size {
+        hint: said.map_or(hint, SizeHint::with_exact),
+        said,
+    }
 }
 
 /// Sends each chunk of `body` to `send`, until the body ends or the caller drops its end.
@@ -190,6 +202,10 @@ struct Read {
     sending: JoinSet<io::Result<()>>,
     /// The size of the router's body, which reqwest gives as the answer's length.
     size: SizeHint,
+    /// The `Content-Length` that `size` was read from, which the bytes given are held to, as hyper holds them.
+    said: Option<u64>,
+    /// How many bytes the body has given.
+    given: u64,
     /// The deadline of the call, past which the body is an error.
     deadline: Option<Pin<Box<Sleep>>>,
     /// Whether the body has ended, cleanly or with its error.
@@ -223,6 +239,36 @@ impl Read {
             Some(Err(error)) => Some(Err(io::Error::other(Gone::from(error)))),
         })
     }
+
+    /// `chunk`, or the error of a body that goes past the `Content-Length` it was read by, or ends short of it.
+    fn measured(&mut self, chunk: Option<io::Result<Bytes>>) -> Option<io::Result<Bytes>> {
+        let Some(length) = self.said else {
+            return chunk;
+        };
+
+        match chunk {
+            Some(Ok(bytes)) => {
+                self.given = self.given.saturating_add(bytes.len() as u64);
+
+                if self.given > length {
+                    let past = NotItsLength::Past { length };
+
+                    return Some(Err(io::Error::new(io::ErrorKind::InvalidData, past)));
+                }
+
+                Some(Ok(bytes))
+            }
+            None if self.given < length => {
+                let short = NotItsLength::Short {
+                    given: self.given,
+                    length,
+                };
+
+                Some(Err(io::Error::new(io::ErrorKind::UnexpectedEof, short)))
+            }
+            chunk => chunk,
+        }
+    }
 }
 
 impl http_body::Body for Read {
@@ -240,6 +286,7 @@ impl http_body::Body for Read {
         }
 
         let chunk = ready!(read.poll_chunk(cx));
+        let chunk = read.measured(chunk);
 
         read.ended = !matches!(chunk, Some(Ok(_)));
 
@@ -352,6 +399,32 @@ impl std::error::Error for NoConnection {}
 /// The body of an answer that did not end by the deadline of the call.
 #[derive(Debug)]
 struct BodyTimedOut;
+
+/// A body that its `Content-Length` does not describe.
+#[derive(Debug)]
+enum NotItsLength {
+    Past { length: u64 },
+    Short { given: u64, length: u64 },
+}
+
+impl fmt::Display for NotItsLength {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Past { length } => {
+                write!(
+                    f,
+                    "the answer gave more than the {length} bytes of its `Content-Length`"
+                )
+            }
+            Self::Short { given, length } => write!(
+                f,
+                "the answer ended after {given} of the {length} bytes of its `Content-Length`"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NotItsLength {}
 
 impl fmt::Display for BodyTimedOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
