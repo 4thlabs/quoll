@@ -465,16 +465,26 @@ impl Read {
 /// `call`, unless `until` comes first: the clock is read before each poll of `call`, so that a call whose end has
 /// passed is not polled again, as tower-http's timeout and reqwest's total timeout do. tokio's polls its future
 /// first: a route ready at once would run past an end already passed.
+///
+/// The clock is read after a pending poll too, and the sleep only wakes the task: a sleep is ready once the time
+/// driver fires it, not once the clock passes it. A body always ready is read until the clock passes `until`, within
+/// one poll; meanwhile another worker may fire the deadline of the `server::timeout` around the handler, which is not
+/// earlier. The call ends in that same poll, before the layer looks at its own deadline and drops the handler.
 async fn first<F: Future>(until: Instant, call: F) -> Option<F::Output> {
     let mut sleep = pin!(tokio::time::sleep_until(until));
     let mut call = pin!(call);
+    let passed = || Instant::now() >= until;
 
     poll_fn(|cx| {
-        if sleep.as_mut().poll(cx).is_ready() {
+        if sleep.as_mut().poll(cx).is_ready() || passed() {
             return Poll::Ready(None);
         }
 
-        call.as_mut().poll(cx).map(Some)
+        match call.as_mut().poll(cx) {
+            Poll::Ready(output) => Poll::Ready(Some(output)),
+            Poll::Pending if passed() => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
     })
     .await
 }
